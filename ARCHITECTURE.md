@@ -571,8 +571,10 @@ sm701 改为**外接算法**接入（`external/sm701_ext.py`，`init_host(global
   `_sm701_available(market)` = 本地模型 or 云 Key，供多市场直出与缓存策略
   可用性判定；非 cn 无本地模型时标签标「仅最新一日；本地模型未装」。
 - 可靠性：401/402/429/503 转中文提示（不回显 Key），429 按 `Retry-After`
-  重试一次，结果按标的缓存避免界面刷新重复扣费；设置→外部策略「测试连接」
-  调 `/v1/balance` 显示余额/限流，未填 Key 时只探活 `/health`。
+  重试一次，结果按标的缓存避免界面刷新重复扣费；首次调用前用 `/v1/balance`
+  读账号 `rate_limit_seconds` 自适应节流（管理员 0=不限，普通 2 秒/次）；
+  设置→外部策略「测试连接」调 `/v1/balance` 显示余额/限流，未填 Key 时只探活
+  `/health`；「试算当前股票」真调 `/v1/predict`（¥0.10）显示概率/模型/时点。
 
 ### 3.5 筹码分布
 逐日按换手衰减历史筹码（换手率 ≈ 量/中位量 ×2%，限幅），当日筹码在 [low, high] 均匀摊到价格桶；
@@ -1527,6 +1529,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.22**<br>（2026-11-29） | **sm701 云 API 限流自适应**：`predict()` 首次调用前用 `/v1/balance`（免费）读取账号 `rate_limit_seconds`——管理员（0=不限）不等待，普通账号仍 2 秒/次；实测管理员 Key 连续两次预测间隔 0.08s、缓存命中 0ms；设置页「试算当前股票」真调 `/v1/predict`（¥0.10）显示概率/数据时点/模型/阈值；`APP_VERSION=7.5.22`，`stock_predict.py` 重新生成 |
 | **v7.5.21**<br>（2026-11-28） | **sm701 云 API 接入 + Key 支持**：新增 `external/sm701_cloud.py`——`POST /v1/predict`（≤50 标的、Bearer `sk-sm-…`、¥0.10/次、失败不计费、2 秒/次）、`GET /v1/balance`、`GET /health`；编码同构（sh600519/hk:00700/us:AAPL/crypto:BTC/USDT/fut:RB0/小时 BTCUSDT）；**仅作本地无模型兜底**——`sm701_prob_map` 在该市场无本地模型时补最新一日概率（历史回测仍需本地模型，有模型时零云端调用），非 cn 无模型也能直出并标注「仅最新一日」；`_sm701_available`=本地模型 or 云 Key；2 秒节流 + 5 分钟结果缓存（`sm701_cloud_ttl`）、429 按 Retry-After 重试、401/402/503 中文提示且不回显 Key；设置→外部策略新增云兜底开关/Key/地址/测试连接（`/v1/balance` 显示余额；无 Key 时探活 `/health`）/试算当前股票（真调 `/v1/predict`），环境变量 `SM701_API_KEY`/`SM701_API_URL` 优先；`APP_VERSION=7.5.21`，`stock_predict.py` 重新生成；3.4 节与 README/CHANGELOG 同步 |
 | **v7.5.20**<br>（2026-11-28） | **工具→信号胜率「点了没结果」修复**：①根因——同股重分析替换 `res` 对象（tick 跨快照重分析 / 应用 quant 策略后重分析 / 15 分钟自动刷新），`run_bt` 完成回调按 `self.res is res` 判等，同股结果被整批丢弃、页面停在「后台计算中…」（quant 批次重分析更频繁更易命中）；②改按「代码 + 策略签名（`_strat_sig`：算法/标签/档位/落库时间）」比对，签名未变照常渲染、已变自动重跑；③分析前打开工具窗给提示，`_loaded()`→`_maybe_refresh_tools_bt()` 分析完成后自动补算（同签名不重复算）；④结果顶部标注「当前策略 + 回测窗口」；⑤`[ui] last` 改存上一次成功分析的正式代码（半截搜索词会让下次启动 `normalize_code` 失败、模态「代码有误」卡住启动），启动校验失败即清空；⑥`APP_VERSION=7.5.20`，`stock_predict.py` 重新生成；3.6 节与 README/CHANGELOG 同步 |
 | **v7.5.19**<br>（2026-11-28） | **默认源分级**：①A股默认源=quant机（提链首；失效/无 tailnet 按原链轮换 腾讯×6→通达信→新浪→同花顺→东财，实测 `tries=[quant机,腾讯]` 降级正常）；存量源链一次性迁移提首（`kline_srcs_migrated=2026-11-28.2`）；②加密默认=币安（新增 `_fetch_binance_daily`/`_binance_symbol`：免 key `/api/v3/klines` 1d UTC 日切，api.binance.com 代理优先 + data-api.binance.vision 备域，末根未完成 bar 由 `_keep` 过滤）；多市场分级=加密 币安→quant→Yahoo / 港美期 quant→TD→Yahoo，备用源全保留；③裸币修复：`cryptobtc`→`BTCUSDT`/`BTC/USDT`（`_binance_symbol`/`_quant_code`）；④`APP_VERSION=7.5.19`，`stock_predict.py` 重新生成；2.0/2.1 节与 README/CHANGELOG 同步 |

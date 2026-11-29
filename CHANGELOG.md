@@ -5,6 +5,14 @@
 
 ## 版本历史
 
+> **v7.5.22：sm701 云 API 限流自适应（2026-11-29）**：
+> 首次调用前用 `/v1/balance`（免费）读账号的 `rate_limit_seconds`，
+> 管理员账号（0=不限）**不再白等 2 秒**，普通账号仍按 2 秒节流；
+> 实测管理员 Key 连续两次 `/v1/predict` 间隔 0.08s、缓存命中 0ms；
+> 另：设置页「试算当前股票」真调 `/v1/predict`（¥0.10）验证 Key，
+> 显示概率/数据时点/模型/阈值（v7.5.21b 已随本次一并发布）；
+> `APP_VERSION=7.5.22`，`stock_predict.py` 重新生成。
+
 > **v7.5.21：sm701 云 API（StockModel /platform）接入 + Key 支持（2026-11-28）**：
 > ①**新增 `external/sm701_cloud.py`**：`POST /v1/predict` 批量概率预测
 > （≤50 标的，`Authorization: Bearer sk-sm-…`）、`GET /v1/balance`

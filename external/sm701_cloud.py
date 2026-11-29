@@ -50,7 +50,8 @@ UA = "stock-analyzer/sm701-cloud"
 _LOCK = threading.RLock()
 _STATE = {
     "last_call": 0.0,        # 上次 /v1/predict 时间（节流）
-    "min_interval": 2.0,     # 普通用户 2 秒/次
+    "min_interval": 2.0,     # 普通用户 2 秒/次（管理员 /v1/balance 返回 0）
+    "limit_known": False,    # 是否已从 /v1/balance 学到账号限流
     "cache": {},             # {code: (ts, rec)}
     "ini_mtime": None,
     "ini": {},
@@ -142,6 +143,7 @@ def reset_cache():
     with _LOCK:
         _STATE["last_call"] = 0.0
         _STATE["min_interval"] = 2.0
+        _STATE["limit_known"] = False
         _STATE["cache"] = {}
         _STATE["ini_mtime"] = None
         _STATE["ini"] = {}
@@ -293,6 +295,23 @@ def _throttle():
         _STATE["last_call"] = time.time()
 
 
+def _ensure_limit(key=None, url=None):
+    """首次调用前用 /v1/balance（免费）学一次账号限流（管理员=0 不限）。"""
+    with _LOCK:
+        if _STATE["limit_known"]:
+            return
+    try:
+        d = balance(key=key, url=url, timeout=10)
+        rl = d.get("rate_limit_seconds")
+        rl = 2.0 if rl is None else float(rl)
+        with _LOCK:
+            _STATE["min_interval"] = max(0.0, min(rl, 60.0))
+            _STATE["limit_known"] = True
+    except Exception:
+        with _LOCK:
+            _STATE["limit_known"] = True    # 失败不阻塞：按默认 2 秒节流
+
+
 # ---------------------------------------------------------------- 对外 API
 
 def predict(codes, timeout=25, use_cache=True, key=None, url=None):
@@ -323,6 +342,7 @@ def predict(codes, timeout=25, use_cache=True, key=None, url=None):
 
     payload = None
     for attempt in range(2):
+        _ensure_limit(key=key, url=url)
         _throttle()
         try:
             payload = _call("POST", "/v1/predict", {"codes": need},
