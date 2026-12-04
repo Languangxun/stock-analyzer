@@ -371,6 +371,17 @@ class TradeLogPlugin(StockPlugin):
         acc = "cn:live"
         capital = self._capital(acc)
         cash, positions = self._positions_detail(acc)
+        # 修复"agent 读取日期不对"：today_vol 实为账本最后记录日的买入量，
+        # 此前被无条件当成"今日买入 T+1 锁定"。这里取库内最新交易日，只有
+        # 最后记录日==最新交易日时 today_buy 才成立，否则置 0（持仓均可卖）。
+        try:
+            import stock_gui as sg
+            as_of = sg.last_completed_td()
+        except Exception:
+            as_of = ""
+        recs = self._recs(acc)
+        last_rec_date = max((r.get("date", "") for r in recs), default="")
+        is_today = bool(as_of) and last_rec_date == as_of
         mv = 0.0
         pos_out = {}
         for code, p in positions.items():
@@ -380,7 +391,7 @@ class TradeLogPlugin(StockPlugin):
                 "avg_cost": round(p["avg_cost"], 4),
                 "last_price": px or None,
                 "market_value": round(px * p["volume"], 2) if px else None,
-                "today_buy": int(p.get("today_vol", 0)),
+                "today_buy": int(p.get("today_vol", 0)) if is_today else 0,
                 # v7.5.15：浮动盈亏%（金额），AI/联动可直接读
                 "pnl": (round((px - p["avg_cost"]) * p["volume"], 2)
                         if px else None),
@@ -396,6 +407,8 @@ class TradeLogPlugin(StockPlugin):
             "cash": round(cash, 2),
             "market_value": round(mv, 2) if mv else None,
             "positions": pos_out,
+            "as_of": as_of or last_rec_date,
+            "last_record_date": last_rec_date,
             "source": "交易记录插件（实盘）",
         }
 

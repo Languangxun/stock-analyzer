@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.22"
+APP_VERSION = "7.5.23"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -1771,12 +1771,35 @@ def _allow_today_bar():
 
 # ================= 日K增量缓存 =================
 
+_ROWS_CACHE = {}              # code -> (sig, rows)；sig=(count,maxdate)
+_ROWS_CACHE_MAX = 128         # 容量上限（满则清空，简单 LRU 替代）
+
+
 def _db_rows(conn, code):
+    # 不要重复载入：先用轻量聚合(COUNT/MAX，走 code 索引)探测是否变化，
+    # 未变则复用内存副本，避免每次全历史重读 SQLite（get_daily 一次调用
+    # 会多处读同一股）。写库后 count/maxdate 变化 → 签名失配自动失效。
+    try:
+        s = conn.execute(
+            "SELECT COUNT(*), MAX(date) FROM daily_bars WHERE code=?",
+            (code,)).fetchone()
+        sig = (s[0], s[1]) if s else (0, None)
+    except Exception:
+        sig = None
+    if sig is not None:
+        ent = _ROWS_CACHE.get(code)
+        if ent and ent[0] == sig:
+            return [dict(r) for r in ent[1]]   # 副本，防调用方就地修改污染缓存
     rows = conn.execute(
         "SELECT date,open,high,low,close,vol FROM daily_bars "
         "WHERE code=? ORDER BY date", (code,)).fetchall()
-    return [{"date": r[0], "open": r[1], "high": r[2], "low": r[3],
+    out = [{"date": r[0], "open": r[1], "high": r[2], "low": r[3],
              "close": r[4], "vol": r[5] or 0.0} for r in rows]
+    if sig is not None:
+        if len(_ROWS_CACHE) >= _ROWS_CACHE_MAX:
+            _ROWS_CACHE.clear()
+        _ROWS_CACHE[code] = (sig, out)
+    return out
 
 
 def db_hist_count(code: str) -> int:
@@ -4753,22 +4776,39 @@ def etf_constituent_perf(full, limit=20, refresh=False):
     return meta, out
 
 
+_STOCK_INFO_CACHE = {}        # code -> (ts, info)；stocks 表低频，6h 缓存
+_STOCK_INFO_TTL = 6 * 3600.0
+_PEERS_CACHE = {}             # (code,limit) -> (ts, (codes, industry))
+_PEERS_TTL = 1800.0
+
+
 def get_stock_info(full: str):
-    """股票基础信息（含 v6.2.4 起的换手率/动态PE/PB 快照；缺失为 None）。"""
+    """股票基础信息（含 v6.2.4 起的换手率/动态PE/PB 快照；缺失为 None）。
+    不要重复载入：6h 内存缓存（stocks 表仅刷新代码表时变动）。"""
+    now = time.time()
+    ent = _STOCK_INFO_CACHE.get(full)
+    if ent and now - ent[0] < _STOCK_INFO_TTL:
+        return dict(ent[1]) if ent[1] else None
     with db_conn() as conn:
         row = conn.execute(
             "SELECT name,industry,mktcap,tier,turnover,pe,pb "
             "FROM stocks WHERE code=?",
             (full,)).fetchone()
-        if not row:
-            return None
-        return {"name": row[0], "industry": row[1], "mktcap": row[2],
-                "tier": row[3], "turnover": row[4], "pe": row[5],
-                "pb": row[6]}
+    info = ({"name": row[0], "industry": row[1], "mktcap": row[2],
+             "tier": row[3], "turnover": row[4], "pe": row[5],
+             "pb": row[6]} if row else None)
+    _STOCK_INFO_CACHE[full] = (now, info)
+    return dict(info) if info else None
 
 
 def industry_peers(full: str, limit: int = L2_DEFAULT_N):
-    """L2池：同行业、市值最接近目标股的 N 只（不含自身）。"""
+    """L2池：同行业、市值最接近目标股的 N 只（不含自身）。
+    不要重复载入：30min 缓存（同行业全表扫描较重）。"""
+    now = time.time()
+    ck = (full, limit)
+    ent = _PEERS_CACHE.get(ck)
+    if ent and now - ent[0] < _PEERS_TTL:
+        return list(ent[1][0]), ent[1][1]
     info = get_stock_info(full)
     if not info or not info.get("industry"):
         return [], None
@@ -4786,7 +4826,9 @@ def industry_peers(full: str, limit: int = L2_DEFAULT_N):
         return abs(math.log(max(r[2] or 1e8, 1e8)) - lg)
 
     rows.sort(key=near)
-    return [r[0] for r in rows[:limit]], info["industry"]
+    res = ([r[0] for r in rows[:limit]], info["industry"])
+    _PEERS_CACHE[ck] = (now, res)
+    return list(res[0]), res[1]
 
 
 # ================= 基本面信息（v6.2.1：东财 F10 历史财报关键数据） =================
@@ -5754,9 +5796,16 @@ def _fetch_quote_sina(full):
     f = body.split(",")
     if len(f) < 32 or not f[3] or float(f[3] or 0) <= 0:
         raise ValueError("新浪未查询到该股票")
+    # 修复：单只快照此前只取 f[31]（HH:MM:SS，无日期），与批量版 _batch_sina
+    # 不一致；腾讯失败回退新浪时 prompt 显示"快照15:00:03"，analyze 据
+    # snap_d<today 误判 stale_snap，把当日数据错标成上一交易日（AI 读错日期）。
+    # 统一拼成 YYYYMMDDHHMMSS（f[30]=日期, f[31]=时间），与腾讯/批量同口径。
+    tstr = ""
+    if len(f) > 31 and f[30]:
+        tstr = f[30].replace("-", "") + f[31].replace(":", "")
     return {"name": f[0], "price": float(f[3]), "prev_close": float(f[2]),
             "open": float(f[1]), "high": float(f[4]), "low": float(f[5]),
-            "time": f[31]}
+            "time": tstr or f[31]}
 
 
 def _fetch_quote_em(full):
@@ -17520,9 +17569,45 @@ def ai_risk_mode(res=None):
     return prefer if prefer in RISK_AI_GUIDE else "稳健"
 
 
+_AI_DATE_CTX = {"s": "", "ts": 0.0}
+
+
+def ai_date_context():
+    """给 AI 的显式日期锚（修复"agent 读取的日期不对"）。
+
+    此前系统提示词与工具模式首轮上下文都不含任何"今天"，模型只能凭快照
+    时间或自身先验猜日期，跨日/休市/快照缺日期时必然错位。这里统一注入：
+    北京时间当前日期 + 库内最新已完成交易日，并强调以真实 bar 日期为准。
+    结果缓存 60s，避免每轮对话重复查库（last_completed_td 会读指数日K）。"""
+    now = time.time()
+    if _AI_DATE_CTX["s"] and now - _AI_DATE_CTX["ts"] < 60:
+        return _AI_DATE_CTX["s"]
+    try:
+        bj = (datetime.datetime.now(datetime.timezone.utc)
+              + datetime.timedelta(hours=8))
+        now_s = bj.strftime("%Y-%m-%d %H:%M")
+        wk = "一二三四五六日"[bj.weekday()]
+    except Exception:
+        now_s, wk = time.strftime("%Y-%m-%d %H:%M"), ""
+    try:
+        td = last_completed_td()
+    except Exception:
+        td = ""
+    parts = [f"【日期锚】当前北京时间 {now_s}" + (f"（周{wk}）" if wk else "") + "。"]
+    if td:
+        parts.append(f"最新已完成交易日（库内指数日K锚）：{td}。")
+    parts.append("行情/K线/画线日期一律以工具返回的真实 bar 日期为准；日历今天"
+                 "不一定是交易日（周末/节假日休市），不要把今天臆测为最新交易日，"
+                 "也不要把上一交易日的数据当成今日。")
+    s = "\n".join(parts)
+    _AI_DATE_CTX.update(s=s, ts=now)
+    return s
+
+
 def ai_system_prompt(mode=""):
-    """AI 系统提示词 = 通用分析要求 + 当前风险偏好行为约束 + 画线硬性要求。"""
-    return AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + AI_DRAW_SYSTEM_HINT
+    """AI 系统提示词 = 通用分析要求 + 风险偏好约束 + 日期锚 + 画线硬性要求。"""
+    return (AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + "\n"
+            + ai_date_context() + AI_DRAW_SYSTEM_HINT)
 
 AI_CACHE_MAX = 24          # 单股缓存对话条数上限（含首条数据上下文）
 
@@ -18248,6 +18333,20 @@ def _ai_usage_add(sink, usage):
             sink["reasoning_tokens"] = int(sink.get("reasoning_tokens", 0)) + rt
     except (TypeError, ValueError):
         pass
+    # OpenAI 标准缓存细分（百炼/智谱/OpenAI 等）：prompt_tokens_details.cached_tokens
+    # 此前只认 DeepSeek 专属 hit/miss，导致其它平台缓存命中被当成全价未命中。
+    try:
+        if not int(usage.get("prompt_cache_hit_tokens") or 0):
+            pd = usage.get("prompt_tokens_details") or {}
+            ct = int(pd.get("cached_tokens") or 0)
+            if ct:
+                pt = int(usage.get("prompt_tokens") or 0)
+                sink["prompt_cache_hit_tokens"] = \
+                    int(sink.get("prompt_cache_hit_tokens", 0)) + ct
+                sink["prompt_cache_miss_tokens"] = \
+                    int(sink.get("prompt_cache_miss_tokens", 0)) + max(0, pt - ct)
+    except (TypeError, ValueError):
+        pass
 
 
 def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
@@ -18731,8 +18830,16 @@ def ai_session_save(code, msgs, prompt_hash="", model=""):
         log.exception("写入AI对话缓存失败")
 
 
+_AI_BRIEF_SERIES = {"ts": 0.0, "data": None}
+
+
 def _ai_brief_series():
-    """指数近90日序列（轻量，单次DB查询；主线程可安全调用）。"""
+    """指数近90日序列（轻量，单次DB查询；主线程可安全调用）。
+    不要重复载入：60s 内复用，避免每次拼上下文/get_market 都重查三指数。"""
+    now = time.time()
+    c = _AI_BRIEF_SERIES
+    if c["data"] is not None and now - c["ts"] < 60:
+        return c["data"]
     series = {}
     try:
         with db_conn() as conn:
@@ -18740,9 +18847,10 @@ def _ai_brief_series():
                 rows = conn.execute(
                     "select date,close from daily_bars where code=? "
                     "order by date desc limit 90", (code,)).fetchall()
-                series[code] = [(d, c) for d, c in reversed(rows) if c]
+                series[code] = [(d, c2) for d, c2 in reversed(rows) if c2]
     except Exception:
         log.exception("AI市场简报失败")
+    c["data"], c["ts"] = series, now
     return series
 
 
@@ -18997,12 +19105,14 @@ def _ai_tool_positions(ctx, args):
     lines = [f"账户 {acc.get('account')}（{acc.get('source')}）；"
              f"本金 ¥{float(acc.get('capital') or 0):,.0f}，"
              f"现金 ¥{float(acc.get('cash') or 0):,.2f}，"
-             f"市值 ¥{float(acc.get('market_value') or 0):,.2f}"]
+             f"市值 ¥{float(acc.get('market_value') or 0):,.2f}",
+             f"最新交易日 {acc.get('as_of') or '-'}；"
+             f"账本最后记录日 {acc.get('last_record_date') or '-'}"]
     positions = acc.get("positions") or {}
     if not positions:
         lines.append("当前无持仓。")
     else:
-        lines.append("代码,名称,持仓,成本价,现价,市值,浮动盈亏,盈亏%,今日买入")
+        lines.append("代码,名称,持仓,成本价,现价,市值,浮动盈亏,盈亏%,最新交易日买入")
         for code, p in positions.items():
             lines.append(
                 f"{code},{p.get('name')},{p.get('volume')},"
@@ -19012,7 +19122,10 @@ def _ai_tool_positions(ctx, args):
                 f"{_ai_tool_f(p.get('pnl'), 2)},"
                 f"{_ai_tool_f(p.get('pnl_pct'), 2)},"
                 f"{p.get('today_buy') or 0}")
-        lines.append("注：A股 T+1，今日买入(today_buy>0)次日才可卖出。")
+        lines.append(
+            f"注：A股 T+1；today_buy=最新交易日({acc.get('as_of') or '-'})当天买入量，"
+            ">0 则下一交易日才可卖；账本最后记录日早于最新交易日时 today_buy=0"
+            "（持仓均可卖，不要误判为今日锁定）。")
     return "\n".join(lines)
 
 
@@ -19564,6 +19677,162 @@ def _ai_tool_draw_lines(ctx, args):
             "不要重复提交相同画线。")
 
 
+# ============ 本地知识库 RAG（零新依赖：sklearn TF-IDF，缺失回退词法） ============
+# 语料：项目文档(ARCHITECTURE/README/PLUGIN_API/AGENTS) + reports/*.md +
+# research/*/report.md + legacy/baseline 报告 + 交易笔记。按标题/段落切块，
+# char_wb 2-4gram TF-IDF 余弦检索；进程内 mtime 增量重建（不要重复载入）。
+_RAG_ROOT = os.path.dirname(os.path.abspath(__file__))
+_RAG_INDEX = {"sig": None, "chunks": [], "vec": None, "matrix": None,
+              "mode": ""}
+_RAG_MAX_FILE = 400000      # 单文件上限（跳过超大清洗日志）
+_RAG_CHUNK = 700
+
+
+def _rag_sources():
+    import glob
+    root = _RAG_ROOT
+    paths = []
+    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md"):
+        p = os.path.join(root, name)
+        if os.path.isfile(p):
+            paths.append(p)
+    rep = os.path.join(root, "reports")
+    if os.path.isdir(rep):
+        paths += sorted(glob.glob(os.path.join(rep, "*.md")))
+    res = os.path.join(root, "research")
+    if os.path.isdir(res):
+        paths += sorted(glob.glob(os.path.join(res, "*", "report.md")))
+        paths += sorted(glob.glob(os.path.join(res, "legacy", "*.md")))
+        paths += sorted(glob.glob(os.path.join(res, "baseline", "*.md")))
+    notes = os.path.join(root, "plugins", "_data", "trade_notes.json")
+    if os.path.isfile(notes):
+        paths.append(notes)
+    seen = set()
+    out = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _rag_chunk(text, source):
+    chunks = []
+    head = ""
+    buf = []
+    size = 0
+    for line in str(text).splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            head = s.lstrip("#").strip()[:60]
+        buf.append(line)
+        size += len(line) + 1
+        if size >= _RAG_CHUNK:
+            t = "\n".join(buf).strip()
+            if len(t) >= 40:
+                chunks.append({"src": source, "head": head, "text": t})
+            buf = []
+            size = 0
+    if buf:
+        t = "\n".join(buf).strip()
+        if len(t) >= 40:
+            chunks.append({"src": source, "head": head, "text": t})
+    return chunks
+
+
+def _rag_build():
+    idx = _RAG_INDEX
+    paths = _rag_sources()
+    sig = []
+    for p in paths:
+        try:
+            sig.append((p, os.path.getmtime(p)))
+        except OSError:
+            pass
+    sig = tuple(sig)
+    if idx["sig"] == sig and idx["chunks"]:
+        return idx
+    chunks = []
+    for p in paths:
+        try:
+            if os.path.getsize(p) > _RAG_MAX_FILE:
+                continue
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        if p.endswith(".json"):
+            try:
+                data = json.loads(txt)
+                txt = "\n".join(
+                    (n.get("content") or n.get("text") or str(n))
+                    if isinstance(n, dict) else str(n)
+                    for n in (data if isinstance(data, list) else [data]))
+            except Exception:
+                pass
+        chunks += _rag_chunk(txt, os.path.relpath(p, _RAG_ROOT))
+    mode, vec, mat = "lexical", None, None
+    if chunks:
+        try:
+            from sklearn.feature_extraction.text import TfidfVectorizer
+            vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4),
+                                  sublinear_tf=True, max_features=60000)
+            mat = vec.fit_transform([c["text"] for c in chunks])
+            mode = "tfidf"
+        except Exception:
+            log.info("RAG：sklearn 不可用，回退词法检索")
+    idx.update(sig=sig, chunks=chunks, vec=vec, matrix=mat, mode=mode)
+    return idx
+
+
+def rag_search(query, top_k=5):
+    """本地知识库检索：返回 [{source,head,text,score}]（相关度降序）。"""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    idx = _rag_build()
+    chunks = idx["chunks"]
+    if not chunks:
+        return []
+    top_k = max(1, min(int(top_k or 5), 10))
+    scores = []
+    if idx["mode"] == "tfidf" and idx["matrix"] is not None:
+        try:
+            qv = idx["vec"].transform([q])
+            sims = (idx["matrix"] @ qv.T).toarray().ravel()
+            scores = [(float(s), i) for i, s in enumerate(sims)]
+        except Exception:
+            scores = []
+    if not scores:
+        scores = [(_ai_srch_score(q, c["text"]), i)
+                  for i, c in enumerate(chunks)]
+    scores = [si for si in scores if si[0] > 0]
+    scores.sort(key=lambda x: -x[0])
+    return [{"source": chunks[i]["src"], "head": chunks[i]["head"],
+             "text": chunks[i]["text"], "score": round(s, 4)}
+            for s, i in scores[:top_k]]
+
+
+def _ai_tool_knowledge(ctx, args):
+    """本地知识库 RAG 工具：检索项目文档/研究报告/交易笔记，辅助分析决策。"""
+    q = str((args or {}).get("query") or "").strip()
+    k = _ai_tool_int((args or {}).get("top_k"), 5, 1, 10)
+    if not q:
+        return "请提供检索关键词 query。"
+    try:
+        hits = rag_search(q, k)
+    except Exception as e:
+        return f"本地知识库检索失败：{e}"
+    if not hits:
+        return ("本地知识库未检索到相关内容（可换关键词，或改用 search_news "
+                "联网检索）。")
+    out = [f"本地知识库检索「{q}」命中 {len(hits)} 段（相关度降序）："]
+    for h in hits:
+        out.append(f"〔{h['source']} · {h['head'] or '正文'}〕"
+                   f"(相关度 {h['score']:.3f})\n{h['text']}")
+    return "\n\n".join(out)
+
+
 _AI_TOOL_FUNCS = {
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
@@ -19576,6 +19845,7 @@ _AI_TOOL_FUNCS = {
     "get_intraday": _ai_tool_intraday,
     "get_strategy": _ai_tool_strategy,
     "search_news": _ai_tool_news,
+    "search_knowledge": _ai_tool_knowledge,
     "get_external_env": _ai_tool_external,
     "get_etf_constituents": _ai_tool_etf,
     "get_user_drawings": _ai_tool_user_lines,
@@ -19671,6 +19941,17 @@ def ai_tool_specs():
                 "days": {"type": "integer", "description": "近N天，1-90",
                          "default": 30},
                 "count": {"type": "integer", "description": "结果数，1-10",
+                          "default": 5}}}}},
+        {"type": "function", "function": {
+            "name": "search_knowledge",
+            "description": "检索本地知识库（项目文档 ARCHITECTURE/README、研究报告 "
+                           "reports/research、交易笔记）。当用户问“为什么这样设计/"
+                           "某策略/算法/参数依据/历史结论/笔记”等需要项目内部知识时"
+                           "调用；返回相关段落与出处。与联网 search_news 互补。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string",
+                          "description": "检索关键词或问题，≤128字"},
+                "top_k": {"type": "integer", "description": "返回段数，1-10",
                           "default": 5}}}}},
         {"type": "function", "function": {
             "name": "get_external_env",

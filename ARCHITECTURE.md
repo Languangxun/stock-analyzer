@@ -1033,6 +1033,42 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
   设置→AI 接口「联网检索」开关持久化 `[deepseek] web_search`（默认 1）；
   无 Key/接口不支持/网络失败均静默返回空串，不阻断分析；官方 Search 按成功
   请求计费（约 $0.75/千次），多引擎免 Key；
+- **日期锚 + 日期纠偏（v7.5.17）**：`ai_system_prompt()` 追加 `ai_date_context()`
+  ——北京时间当前日期 + 库内最新已完成交易日（`last_completed_td`，60s 缓存），
+  工具/全文模式都注入，强调以真实 bar 日期为准、日历今天≠交易日。修复
+  `_fetch_quote_sina` 单只快照只取 `f[31]`（时分秒、丢日期）导致 `stale_snap`
+  错判一天的 bug，统一拼 `YYYYMMDDHHMMSS`（与腾讯/批量同口径）。
+  `AIAgent.bind_res` 现用最新 brief/full 重建首条上下文 `api_msgs[0]`（保留首个
+  用户问题），跨日/刷新不再让模型看旧快照日期；
+- **账本日期语义（v7.5.17）**：`account_context()` 增 `as_of`（最新交易日）/
+  `last_record_date`，`today_buy` 仅在最后记录日==最新交易日时成立，否则置 0
+  （历史买入不再被误标为「今日 T+1 锁定」）；`get_positions` 工具输出日期锚与
+  修正后的 T+1 说明；`PluginAPI.align_trading_day` 在库日历滞后（录入日 >
+  日历最大日）时尊重用户录入日期、不再静默回退到上一交易日；
+- **输出可复制（v7.5.17）**：AI 侧栏「复制」按钮 + `_ai_chat` 右键菜单
+  （复制选中/最后一条回复/全部对话），`_ai_transcript()` 从 `ui_msgs` 拼原始
+  markdown，`_ai_clipboard_set()` 写剪贴板（复用 `copy_report` 模式）；
+- **全模型计量价格·分峰谷（v7.5.17，GUI 专属）**：`_AI_PRICE_TABLE`（百炼目录
+  核实价 + DeepSeek 官方峰谷价）+ `_AI_PRICE_FAMILY` 家族参考回退，
+  `_ai_price_for()` 最长子串匹配解析模型；`_ai_is_peak(entry)` 仅
+  `band=peak_valley`（DeepSeek 官方）区分，谷时=北京时间 00:30–08:30（约半价），
+  取代旧 UTC 工作日近似；`_ai_usage_add` 补解析 OpenAI 标准
+  `prompt_tokens_details.cached_tokens`（其它平台缓存命中不再被当全价未命中）；
+  `_ai_cost_info` 输出币种/价源/峰谷/单价 + CNY/USD 双口径；侧栏「价格」按钮
+  打开 `_ai_show_pricing` 全模型价格表 + 本会话计量明细；用量条显示模型/峰谷/价源。
+  价格表/AIAgent 位于 `class App` 之后，不进 `build_cli.py` 生成物；
+- **去重复载入（v7.5.17）**：`_db_rows` 加 `(COUNT(*),MAX(date))` 签名内存缓存
+  （`_ROWS_CACHE`，容量 128，写库后签名失配自动失效，返回副本防调用方就地修改
+  污染）；`_ai_brief_series` 60s 缓存；`get_stock_info` 6h、`industry_peers`
+  30min 缓存——避免每次分析/拼上下文/工具取数重读全历史与重复全表扫描；
+- **本地知识库 RAG（v7.5.17，零新依赖）**：`search_knowledge` 工具
+  （`_ai_tool_knowledge`）检索项目文档（ARCHITECTURE/README/PLUGIN_API/AGENTS）
+  + `reports/*.md` + `research/*/report.md` + legacy/baseline 报告 + 交易笔记
+  （`plugins/_data/trade_notes.json`）。`_rag_sources`/`_rag_chunk`（按标题/段落
+  ~700 字切块）/`_rag_build`（sklearn `TfidfVectorizer` char_wb 2-4gram 余弦，
+  缺失回退 `_ai_srch_score` 词法；进程内 mtime 增量重建，单文件 >400KB 跳过）/
+  `rag_search`（top_k 1-10，相关度降序，返回出处+标题+段落）。工具模式首轮
+  提示补充该工具说明；与联网 `search_news` 互补（内部知识 vs 外部资讯）；
 - **市场简报主线程安全（v6.5.2 热修②）**：`ai_market_brief()` 曾在 GUI 主线程直接构建激进档
   板块轮动闸门（`tier_load_panel` 冷缓存 18~170s + `tier_build_features` ~20s），AI 页点
   【开始分析】即无响应。现拆三层：`ai_market_brief()`（主线程安全）只做轻量指数简报，
@@ -1529,6 +1565,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.23**<br>（2026-12-04） | **AI Agent 日期纠偏 + 输出可复制 + 全模型计量价格 + 去重复载入 + 本地 RAG**：①系统提示词注入「日期锚」（北京时间今天 + `last_completed_td`，60s 缓存），修复 `_fetch_quote_sina` 单只快照丢日期（`f[31]`→拼 `YYYYMMDDHHMMSS`）致 `stale_snap` 错判一天，`AIAgent.bind_res` 重建首条上下文（跨日不再看旧快照）；②账本 `account_context` 增 `as_of/last_record_date`，`today_buy` 按真实最新交易日判定 T+1，`align_trading_day` 日历滞后时不回退录入日期，`get_positions` 显示日期锚；③AI 侧栏「复制」按钮 + 右键菜单（选中/最后回复/全部对话，原始 markdown）；④`_AI_PRICE_TABLE`+家族参考回退（`_ai_price_for` 最长子串匹配），峰谷改北京时间日窗口（谷时 00:30–08:30，仅 DeepSeek 官方），`_ai_usage_add` 补 `cached_tokens`，`_ai_cost_info` 出币种/价源/峰谷/单价，「价格」按钮开全模型价格表+会话计量窗口；⑤`_db_rows` (COUNT,MAX) 签名缓存（容量128/写库失效/返回副本）、`_ai_brief_series` 60s、`get_stock_info` 6h、`industry_peers` 30min 缓存；⑥`search_knowledge` 工具：sklearn TF-IDF（char_wb 2-4gram，缺失回退词法）检索文档/reports/research 报告/交易笔记，mtime 增量建索引。`stock_gui.py`+`plugins/trade_log.py`+`plugins/api.py`；`stock_predict.py` 重新生成（价格表/AIAgent 仍 GUI 专属）；3.9 节与 CHANGELOG 同步 |
 | **v7.5.22**<br>（2026-11-29） | **sm701 云 API 限流自适应**：`predict()` 首次调用前用 `/v1/balance`（免费）读取账号 `rate_limit_seconds`——管理员（0=不限）不等待，普通账号仍 2 秒/次；实测管理员 Key 连续两次预测间隔 0.08s、缓存命中 0ms；设置页「试算当前股票」真调 `/v1/predict`（¥0.10）显示概率/数据时点/模型/阈值；`APP_VERSION=7.5.22`，`stock_predict.py` 重新生成 |
 | **v7.5.21**<br>（2026-11-28） | **sm701 云 API 接入 + Key 支持**：新增 `external/sm701_cloud.py`——`POST /v1/predict`（≤50 标的、Bearer `sk-sm-…`、¥0.10/次、失败不计费、2 秒/次）、`GET /v1/balance`、`GET /health`；编码同构（sh600519/hk:00700/us:AAPL/crypto:BTC/USDT/fut:RB0/小时 BTCUSDT）；**仅作本地无模型兜底**——`sm701_prob_map` 在该市场无本地模型时补最新一日概率（历史回测仍需本地模型，有模型时零云端调用），非 cn 无模型也能直出并标注「仅最新一日」；`_sm701_available`=本地模型 or 云 Key；2 秒节流 + 5 分钟结果缓存（`sm701_cloud_ttl`）、429 按 Retry-After 重试、401/402/503 中文提示且不回显 Key；设置→外部策略新增云兜底开关/Key/地址/测试连接（`/v1/balance` 显示余额；无 Key 时探活 `/health`）/试算当前股票（真调 `/v1/predict`），环境变量 `SM701_API_KEY`/`SM701_API_URL` 优先；`APP_VERSION=7.5.21`，`stock_predict.py` 重新生成；3.4 节与 README/CHANGELOG 同步 |
 | **v7.5.20**<br>（2026-11-28） | **工具→信号胜率「点了没结果」修复**：①根因——同股重分析替换 `res` 对象（tick 跨快照重分析 / 应用 quant 策略后重分析 / 15 分钟自动刷新），`run_bt` 完成回调按 `self.res is res` 判等，同股结果被整批丢弃、页面停在「后台计算中…」（quant 批次重分析更频繁更易命中）；②改按「代码 + 策略签名（`_strat_sig`：算法/标签/档位/落库时间）」比对，签名未变照常渲染、已变自动重跑；③分析前打开工具窗给提示，`_loaded()`→`_maybe_refresh_tools_bt()` 分析完成后自动补算（同签名不重复算）；④结果顶部标注「当前策略 + 回测窗口」；⑤`[ui] last` 改存上一次成功分析的正式代码（半截搜索词会让下次启动 `normalize_code` 失败、模态「代码有误」卡住启动），启动校验失败即清空；⑥`APP_VERSION=7.5.20`，`stock_predict.py` 重新生成；3.6 节与 README/CHANGELOG 同步 |

@@ -115,6 +115,10 @@ class PluginAPI:
             return date_str
         if date_str in days:
             return date_str
+        # 修复：库日历尚未更新到该日（盘前/指数断更）时，尊重用户录入日期，
+        # 不再静默回退到上一交易日（否则今天录入的交易被错记成昨天，AI 读错）。
+        if date_str > max(days):
+            return date_str
         prev = max((d for d in days if d < date_str), default=None)
         if prev:
             return prev

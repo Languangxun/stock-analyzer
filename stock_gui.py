@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.22"
+APP_VERSION = "7.5.23"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -1751,12 +1751,35 @@ def _allow_today_bar():
 
 # ================= 日K增量缓存 =================
 
+_ROWS_CACHE = {}              # code -> (sig, rows)；sig=(count,maxdate)
+_ROWS_CACHE_MAX = 128         # 容量上限（满则清空，简单 LRU 替代）
+
+
 def _db_rows(conn, code):
+    # 不要重复载入：先用轻量聚合(COUNT/MAX，走 code 索引)探测是否变化，
+    # 未变则复用内存副本，避免每次全历史重读 SQLite（get_daily 一次调用
+    # 会多处读同一股）。写库后 count/maxdate 变化 → 签名失配自动失效。
+    try:
+        s = conn.execute(
+            "SELECT COUNT(*), MAX(date) FROM daily_bars WHERE code=?",
+            (code,)).fetchone()
+        sig = (s[0], s[1]) if s else (0, None)
+    except Exception:
+        sig = None
+    if sig is not None:
+        ent = _ROWS_CACHE.get(code)
+        if ent and ent[0] == sig:
+            return [dict(r) for r in ent[1]]   # 副本，防调用方就地修改污染缓存
     rows = conn.execute(
         "SELECT date,open,high,low,close,vol FROM daily_bars "
         "WHERE code=? ORDER BY date", (code,)).fetchall()
-    return [{"date": r[0], "open": r[1], "high": r[2], "low": r[3],
+    out = [{"date": r[0], "open": r[1], "high": r[2], "low": r[3],
              "close": r[4], "vol": r[5] or 0.0} for r in rows]
+    if sig is not None:
+        if len(_ROWS_CACHE) >= _ROWS_CACHE_MAX:
+            _ROWS_CACHE.clear()
+        _ROWS_CACHE[code] = (sig, out)
+    return out
 
 
 def db_hist_count(code: str) -> int:
@@ -4733,22 +4756,39 @@ def etf_constituent_perf(full, limit=20, refresh=False):
     return meta, out
 
 
+_STOCK_INFO_CACHE = {}        # code -> (ts, info)；stocks 表低频，6h 缓存
+_STOCK_INFO_TTL = 6 * 3600.0
+_PEERS_CACHE = {}             # (code,limit) -> (ts, (codes, industry))
+_PEERS_TTL = 1800.0
+
+
 def get_stock_info(full: str):
-    """股票基础信息（含 v6.2.4 起的换手率/动态PE/PB 快照；缺失为 None）。"""
+    """股票基础信息（含 v6.2.4 起的换手率/动态PE/PB 快照；缺失为 None）。
+    不要重复载入：6h 内存缓存（stocks 表仅刷新代码表时变动）。"""
+    now = time.time()
+    ent = _STOCK_INFO_CACHE.get(full)
+    if ent and now - ent[0] < _STOCK_INFO_TTL:
+        return dict(ent[1]) if ent[1] else None
     with db_conn() as conn:
         row = conn.execute(
             "SELECT name,industry,mktcap,tier,turnover,pe,pb "
             "FROM stocks WHERE code=?",
             (full,)).fetchone()
-        if not row:
-            return None
-        return {"name": row[0], "industry": row[1], "mktcap": row[2],
-                "tier": row[3], "turnover": row[4], "pe": row[5],
-                "pb": row[6]}
+    info = ({"name": row[0], "industry": row[1], "mktcap": row[2],
+             "tier": row[3], "turnover": row[4], "pe": row[5],
+             "pb": row[6]} if row else None)
+    _STOCK_INFO_CACHE[full] = (now, info)
+    return dict(info) if info else None
 
 
 def industry_peers(full: str, limit: int = L2_DEFAULT_N):
-    """L2池：同行业、市值最接近目标股的 N 只（不含自身）。"""
+    """L2池：同行业、市值最接近目标股的 N 只（不含自身）。
+    不要重复载入：30min 缓存（同行业全表扫描较重）。"""
+    now = time.time()
+    ck = (full, limit)
+    ent = _PEERS_CACHE.get(ck)
+    if ent and now - ent[0] < _PEERS_TTL:
+        return list(ent[1][0]), ent[1][1]
     info = get_stock_info(full)
     if not info or not info.get("industry"):
         return [], None
@@ -4766,7 +4806,9 @@ def industry_peers(full: str, limit: int = L2_DEFAULT_N):
         return abs(math.log(max(r[2] or 1e8, 1e8)) - lg)
 
     rows.sort(key=near)
-    return [r[0] for r in rows[:limit]], info["industry"]
+    res = ([r[0] for r in rows[:limit]], info["industry"])
+    _PEERS_CACHE[ck] = (now, res)
+    return list(res[0]), res[1]
 
 
 # ================= 基本面信息（v6.2.1：东财 F10 历史财报关键数据） =================
@@ -5732,9 +5774,16 @@ def _fetch_quote_sina(full):
     f = body.split(",")
     if len(f) < 32 or not f[3] or float(f[3] or 0) <= 0:
         raise ValueError("新浪未查询到该股票")
+    # 修复：单只快照此前只取 f[31]（HH:MM:SS，无日期），与批量版 _batch_sina
+    # 不一致；腾讯失败回退新浪时 prompt 显示"快照15:00:03"，analyze 据
+    # snap_d<today 误判 stale_snap，把当日数据错标成上一交易日（AI 读错日期）。
+    # 统一拼成 YYYYMMDDHHMMSS（f[30]=日期, f[31]=时间），与腾讯/批量同口径。
+    tstr = ""
+    if len(f) > 31 and f[30]:
+        tstr = f[30].replace("-", "") + f[31].replace(":", "")
     return {"name": f[0], "price": float(f[3]), "prev_close": float(f[2]),
             "open": float(f[1]), "high": float(f[4]), "low": float(f[5]),
-            "time": f[31]}
+            "time": tstr or f[31]}
 
 
 def _fetch_quote_em(full):
@@ -17627,9 +17676,45 @@ def ai_risk_mode(res=None):
     return prefer if prefer in RISK_AI_GUIDE else "稳健"
 
 
+_AI_DATE_CTX = {"s": "", "ts": 0.0}
+
+
+def ai_date_context():
+    """给 AI 的显式日期锚（修复"agent 读取的日期不对"）。
+
+    此前系统提示词与工具模式首轮上下文都不含任何"今天"，模型只能凭快照
+    时间或自身先验猜日期，跨日/休市/快照缺日期时必然错位。这里统一注入：
+    北京时间当前日期 + 库内最新已完成交易日，并强调以真实 bar 日期为准。
+    结果缓存 60s，避免每轮对话重复查库（last_completed_td 会读指数日K）。"""
+    now = time.time()
+    if _AI_DATE_CTX["s"] and now - _AI_DATE_CTX["ts"] < 60:
+        return _AI_DATE_CTX["s"]
+    try:
+        bj = (datetime.datetime.now(datetime.timezone.utc)
+              + datetime.timedelta(hours=8))
+        now_s = bj.strftime("%Y-%m-%d %H:%M")
+        wk = "一二三四五六日"[bj.weekday()]
+    except Exception:
+        now_s, wk = time.strftime("%Y-%m-%d %H:%M"), ""
+    try:
+        td = last_completed_td()
+    except Exception:
+        td = ""
+    parts = [f"【日期锚】当前北京时间 {now_s}" + (f"（周{wk}）" if wk else "") + "。"]
+    if td:
+        parts.append(f"最新已完成交易日（库内指数日K锚）：{td}。")
+    parts.append("行情/K线/画线日期一律以工具返回的真实 bar 日期为准；日历今天"
+                 "不一定是交易日（周末/节假日休市），不要把今天臆测为最新交易日，"
+                 "也不要把上一交易日的数据当成今日。")
+    s = "\n".join(parts)
+    _AI_DATE_CTX.update(s=s, ts=now)
+    return s
+
+
 def ai_system_prompt(mode=""):
-    """AI 系统提示词 = 通用分析要求 + 当前风险偏好行为约束 + 画线硬性要求。"""
-    return AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + AI_DRAW_SYSTEM_HINT
+    """AI 系统提示词 = 通用分析要求 + 风险偏好约束 + 日期锚 + 画线硬性要求。"""
+    return (AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + "\n"
+            + ai_date_context() + AI_DRAW_SYSTEM_HINT)
 
 AI_CACHE_MAX = 24          # 单股缓存对话条数上限（含首条数据上下文）
 
@@ -18355,6 +18440,20 @@ def _ai_usage_add(sink, usage):
             sink["reasoning_tokens"] = int(sink.get("reasoning_tokens", 0)) + rt
     except (TypeError, ValueError):
         pass
+    # OpenAI 标准缓存细分（百炼/智谱/OpenAI 等）：prompt_tokens_details.cached_tokens
+    # 此前只认 DeepSeek 专属 hit/miss，导致其它平台缓存命中被当成全价未命中。
+    try:
+        if not int(usage.get("prompt_cache_hit_tokens") or 0):
+            pd = usage.get("prompt_tokens_details") or {}
+            ct = int(pd.get("cached_tokens") or 0)
+            if ct:
+                pt = int(usage.get("prompt_tokens") or 0)
+                sink["prompt_cache_hit_tokens"] = \
+                    int(sink.get("prompt_cache_hit_tokens", 0)) + ct
+                sink["prompt_cache_miss_tokens"] = \
+                    int(sink.get("prompt_cache_miss_tokens", 0)) + max(0, pt - ct)
+    except (TypeError, ValueError):
+        pass
 
 
 def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
@@ -18838,8 +18937,16 @@ def ai_session_save(code, msgs, prompt_hash="", model=""):
         log.exception("写入AI对话缓存失败")
 
 
+_AI_BRIEF_SERIES = {"ts": 0.0, "data": None}
+
+
 def _ai_brief_series():
-    """指数近90日序列（轻量，单次DB查询；主线程可安全调用）。"""
+    """指数近90日序列（轻量，单次DB查询；主线程可安全调用）。
+    不要重复载入：60s 内复用，避免每次拼上下文/get_market 都重查三指数。"""
+    now = time.time()
+    c = _AI_BRIEF_SERIES
+    if c["data"] is not None and now - c["ts"] < 60:
+        return c["data"]
     series = {}
     try:
         with db_conn() as conn:
@@ -18847,9 +18954,10 @@ def _ai_brief_series():
                 rows = conn.execute(
                     "select date,close from daily_bars where code=? "
                     "order by date desc limit 90", (code,)).fetchall()
-                series[code] = [(d, c) for d, c in reversed(rows) if c]
+                series[code] = [(d, c2) for d, c2 in reversed(rows) if c2]
     except Exception:
         log.exception("AI市场简报失败")
+    c["data"], c["ts"] = series, now
     return series
 
 
@@ -19104,12 +19212,14 @@ def _ai_tool_positions(ctx, args):
     lines = [f"账户 {acc.get('account')}（{acc.get('source')}）；"
              f"本金 ¥{float(acc.get('capital') or 0):,.0f}，"
              f"现金 ¥{float(acc.get('cash') or 0):,.2f}，"
-             f"市值 ¥{float(acc.get('market_value') or 0):,.2f}"]
+             f"市值 ¥{float(acc.get('market_value') or 0):,.2f}",
+             f"最新交易日 {acc.get('as_of') or '-'}；"
+             f"账本最后记录日 {acc.get('last_record_date') or '-'}"]
     positions = acc.get("positions") or {}
     if not positions:
         lines.append("当前无持仓。")
     else:
-        lines.append("代码,名称,持仓,成本价,现价,市值,浮动盈亏,盈亏%,今日买入")
+        lines.append("代码,名称,持仓,成本价,现价,市值,浮动盈亏,盈亏%,最新交易日买入")
         for code, p in positions.items():
             lines.append(
                 f"{code},{p.get('name')},{p.get('volume')},"
@@ -19119,7 +19229,10 @@ def _ai_tool_positions(ctx, args):
                 f"{_ai_tool_f(p.get('pnl'), 2)},"
                 f"{_ai_tool_f(p.get('pnl_pct'), 2)},"
                 f"{p.get('today_buy') or 0}")
-        lines.append("注：A股 T+1，今日买入(today_buy>0)次日才可卖出。")
+        lines.append(
+            f"注：A股 T+1；today_buy=最新交易日({acc.get('as_of') or '-'})当天买入量，"
+            ">0 则下一交易日才可卖；账本最后记录日早于最新交易日时 today_buy=0"
+            "（持仓均可卖，不要误判为今日锁定）。")
     return "\n".join(lines)
 
 
@@ -19671,6 +19784,162 @@ def _ai_tool_draw_lines(ctx, args):
             "不要重复提交相同画线。")
 
 
+# ============ 本地知识库 RAG（零新依赖：sklearn TF-IDF，缺失回退词法） ============
+# 语料：项目文档(ARCHITECTURE/README/PLUGIN_API/AGENTS) + reports/*.md +
+# research/*/report.md + legacy/baseline 报告 + 交易笔记。按标题/段落切块，
+# char_wb 2-4gram TF-IDF 余弦检索；进程内 mtime 增量重建（不要重复载入）。
+_RAG_ROOT = os.path.dirname(os.path.abspath(__file__))
+_RAG_INDEX = {"sig": None, "chunks": [], "vec": None, "matrix": None,
+              "mode": ""}
+_RAG_MAX_FILE = 400000      # 单文件上限（跳过超大清洗日志）
+_RAG_CHUNK = 700
+
+
+def _rag_sources():
+    import glob
+    root = _RAG_ROOT
+    paths = []
+    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md"):
+        p = os.path.join(root, name)
+        if os.path.isfile(p):
+            paths.append(p)
+    rep = os.path.join(root, "reports")
+    if os.path.isdir(rep):
+        paths += sorted(glob.glob(os.path.join(rep, "*.md")))
+    res = os.path.join(root, "research")
+    if os.path.isdir(res):
+        paths += sorted(glob.glob(os.path.join(res, "*", "report.md")))
+        paths += sorted(glob.glob(os.path.join(res, "legacy", "*.md")))
+        paths += sorted(glob.glob(os.path.join(res, "baseline", "*.md")))
+    notes = os.path.join(root, "plugins", "_data", "trade_notes.json")
+    if os.path.isfile(notes):
+        paths.append(notes)
+    seen = set()
+    out = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _rag_chunk(text, source):
+    chunks = []
+    head = ""
+    buf = []
+    size = 0
+    for line in str(text).splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            head = s.lstrip("#").strip()[:60]
+        buf.append(line)
+        size += len(line) + 1
+        if size >= _RAG_CHUNK:
+            t = "\n".join(buf).strip()
+            if len(t) >= 40:
+                chunks.append({"src": source, "head": head, "text": t})
+            buf = []
+            size = 0
+    if buf:
+        t = "\n".join(buf).strip()
+        if len(t) >= 40:
+            chunks.append({"src": source, "head": head, "text": t})
+    return chunks
+
+
+def _rag_build():
+    idx = _RAG_INDEX
+    paths = _rag_sources()
+    sig = []
+    for p in paths:
+        try:
+            sig.append((p, os.path.getmtime(p)))
+        except OSError:
+            pass
+    sig = tuple(sig)
+    if idx["sig"] == sig and idx["chunks"]:
+        return idx
+    chunks = []
+    for p in paths:
+        try:
+            if os.path.getsize(p) > _RAG_MAX_FILE:
+                continue
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        if p.endswith(".json"):
+            try:
+                data = json.loads(txt)
+                txt = "\n".join(
+                    (n.get("content") or n.get("text") or str(n))
+                    if isinstance(n, dict) else str(n)
+                    for n in (data if isinstance(data, list) else [data]))
+            except Exception:
+                pass
+        chunks += _rag_chunk(txt, os.path.relpath(p, _RAG_ROOT))
+    mode, vec, mat = "lexical", None, None
+    if chunks:
+        try:
+            from sklearn.feature_extraction.text import TfidfVectorizer
+            vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4),
+                                  sublinear_tf=True, max_features=60000)
+            mat = vec.fit_transform([c["text"] for c in chunks])
+            mode = "tfidf"
+        except Exception:
+            log.info("RAG：sklearn 不可用，回退词法检索")
+    idx.update(sig=sig, chunks=chunks, vec=vec, matrix=mat, mode=mode)
+    return idx
+
+
+def rag_search(query, top_k=5):
+    """本地知识库检索：返回 [{source,head,text,score}]（相关度降序）。"""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    idx = _rag_build()
+    chunks = idx["chunks"]
+    if not chunks:
+        return []
+    top_k = max(1, min(int(top_k or 5), 10))
+    scores = []
+    if idx["mode"] == "tfidf" and idx["matrix"] is not None:
+        try:
+            qv = idx["vec"].transform([q])
+            sims = (idx["matrix"] @ qv.T).toarray().ravel()
+            scores = [(float(s), i) for i, s in enumerate(sims)]
+        except Exception:
+            scores = []
+    if not scores:
+        scores = [(_ai_srch_score(q, c["text"]), i)
+                  for i, c in enumerate(chunks)]
+    scores = [si for si in scores if si[0] > 0]
+    scores.sort(key=lambda x: -x[0])
+    return [{"source": chunks[i]["src"], "head": chunks[i]["head"],
+             "text": chunks[i]["text"], "score": round(s, 4)}
+            for s, i in scores[:top_k]]
+
+
+def _ai_tool_knowledge(ctx, args):
+    """本地知识库 RAG 工具：检索项目文档/研究报告/交易笔记，辅助分析决策。"""
+    q = str((args or {}).get("query") or "").strip()
+    k = _ai_tool_int((args or {}).get("top_k"), 5, 1, 10)
+    if not q:
+        return "请提供检索关键词 query。"
+    try:
+        hits = rag_search(q, k)
+    except Exception as e:
+        return f"本地知识库检索失败：{e}"
+    if not hits:
+        return ("本地知识库未检索到相关内容（可换关键词，或改用 search_news "
+                "联网检索）。")
+    out = [f"本地知识库检索「{q}」命中 {len(hits)} 段（相关度降序）："]
+    for h in hits:
+        out.append(f"〔{h['source']} · {h['head'] or '正文'}〕"
+                   f"(相关度 {h['score']:.3f})\n{h['text']}")
+    return "\n\n".join(out)
+
+
 _AI_TOOL_FUNCS = {
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
@@ -19683,6 +19952,7 @@ _AI_TOOL_FUNCS = {
     "get_intraday": _ai_tool_intraday,
     "get_strategy": _ai_tool_strategy,
     "search_news": _ai_tool_news,
+    "search_knowledge": _ai_tool_knowledge,
     "get_external_env": _ai_tool_external,
     "get_etf_constituents": _ai_tool_etf,
     "get_user_drawings": _ai_tool_user_lines,
@@ -19778,6 +20048,17 @@ def ai_tool_specs():
                 "days": {"type": "integer", "description": "近N天，1-90",
                          "default": 30},
                 "count": {"type": "integer", "description": "结果数，1-10",
+                          "default": 5}}}}},
+        {"type": "function", "function": {
+            "name": "search_knowledge",
+            "description": "检索本地知识库（项目文档 ARCHITECTURE/README、研究报告 "
+                           "reports/research、交易笔记）。当用户问“为什么这样设计/"
+                           "某策略/算法/参数依据/历史结论/笔记”等需要项目内部知识时"
+                           "调用；返回相关段落与出处。与联网 search_news 互补。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string",
+                          "description": "检索关键词或问题，≤128字"},
+                "top_k": {"type": "integer", "description": "返回段数，1-10",
                           "default": 5}}}}},
         {"type": "function", "function": {
             "name": "get_external_env",
@@ -21603,6 +21884,14 @@ class App:
                   bg=BTN_BG, fg=BTN_FG, activebackground=BTN_HOVER,
                   activeforeground=BTN_FG, relief="flat", cursor="hand2",
                   font=("Microsoft YaHei", 8)).pack(side="right")
+        tk.Button(head, text="复制", command=self._ai_copy_output,
+                  bg=BTN_BG, fg=BTN_FG, activebackground=BTN_HOVER,
+                  activeforeground=BTN_FG, relief="flat", cursor="hand2",
+                  font=("Microsoft YaHei", 8)).pack(side="right", padx=(0, 4))
+        tk.Button(head, text="价格", command=self._ai_show_pricing,
+                  bg=BTN_BG, fg=BTN_FG, activebackground=BTN_HOVER,
+                  activeforeground=BTN_FG, relief="flat", cursor="hand2",
+                  font=("Microsoft YaHei", 8)).pack(side="right", padx=(0, 4))
         self._ai_data_fold = False
         self._ai_data_btn = tk.Button(
             head, text="数据▾", command=self._toggle_ai_data,
@@ -21762,6 +22051,24 @@ class App:
         self._ai_chat.tag_configure("error", foreground=UP,
                                     font=("Microsoft YaHei", 9))
         self._ai_chat.tag_configure("table", font=("Consolas", 8))
+        # 输出可复制：右键菜单（复制选中/最后回复/全部对话）+ Ctrl+C 原生支持
+        self._ai_chat_menu = tk.Menu(self._ai_chat, tearoff=0)
+        self._ai_chat_menu.add_command(label="复制选中",
+                                       command=self._ai_copy_selection)
+        self._ai_chat_menu.add_command(label="复制最后一条回复",
+                                       command=self._ai_copy_last)
+        self._ai_chat_menu.add_command(label="复制全部对话",
+                                       command=self._ai_copy_output)
+        self._ai_chat_menu.add_separator()
+        self._ai_chat_menu.add_command(label="清空对话",
+                                       command=self._ai_clear)
+
+        def _ai_popup(e):
+            try:
+                self._ai_chat_menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                self._ai_chat_menu.grab_release()
+        self._ai_chat.bind("<Button-3>", _ai_popup)
 
         opt = tk.Frame(parent, bg=bg)
         self._ai_think_var = tk.BooleanVar(value=_ai_thinking_enabled())
@@ -21848,6 +22155,124 @@ class App:
         self._ai_chat.insert("end", text, tags)
         self._ai_chat.config(state="disabled")
         self._ai_chat.see("end")
+
+    def _ai_clipboard_set(self, text, note="已复制到剪贴板"):
+        text = text or ""
+        if not text.strip():
+            try:
+                self.progress_var.set("没有可复制的内容")
+            except Exception:
+                pass
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self.progress_var.set(note)
+        except Exception:
+            log.exception("复制AI输出失败")
+
+    def _ai_transcript(self):
+        """把会话 ui_msgs 拼成可复制纯文本（用户/AI 交替，含原始 markdown）。"""
+        agent = getattr(self, "_ai_agent", None)
+        msgs = []
+        if agent is not None:
+            try:
+                msgs = agent.snapshot().get("messages") or []
+            except Exception:
+                msgs = []
+        if not msgs:
+            return self._ai_chat.get("1.0", "end-1c")
+        out = []
+        for m in msgs:
+            role = m.get("role")
+            content = (m.get("content") or "").strip()
+            if not content:
+                continue
+            out.append(("用户" if role == "user" else "AI") + "：\n" + content)
+        return "\n\n".join(out)
+
+    def _ai_copy_output(self):
+        self._ai_clipboard_set(self._ai_transcript(), "已复制全部对话")
+
+    def _ai_copy_last(self):
+        agent = getattr(self, "_ai_agent", None)
+        last = ""
+        if agent is not None:
+            try:
+                for m in reversed(agent.snapshot().get("messages") or []):
+                    if m.get("role") == "assistant" and (m.get("content") or "").strip():
+                        last = m["content"].strip()
+                        break
+            except Exception:
+                last = ""
+        self._ai_clipboard_set(last or self._ai_transcript(),
+                               "已复制最后一条回复")
+
+    def _ai_copy_selection(self):
+        try:
+            sel = self._ai_chat.get("sel.first", "sel.last")
+        except Exception:
+            sel = ""
+        if not sel.strip():
+            self.progress_var.set("请先用鼠标选中要复制的文字")
+            return
+        self._ai_clipboard_set(sel, "已复制选中内容")
+
+    def _ai_show_pricing(self):
+        """计量价格工具：全模型价格表（分峰谷）+ 本会话用量/成本明细。"""
+        win = tk.Toplevel(self.root)
+        win.title("AI 计量价格表（分模型 · 分峰谷）")
+        win.configure(bg=PANEL_BG)
+        win.geometry("760x520")
+        cur_model = (getattr(self, "_ai_agent", None)
+                     and self._ai_agent.model) or AI_MODEL
+        info = _ai_cost_info(
+            (self._ai_agent.usage if getattr(self, "_ai_agent", None) else {}),
+            cur_model)
+        hdr = tk.Label(
+            win, bg=PANEL_BG, fg=FG_MAIN, justify="left", anchor="w",
+            font=("Microsoft YaHei", 9),
+            text=(f"当前模型 {cur_model} · 价源 {info.get('price_src')} · "
+                  f"{'峰时' if info.get('peak') else '谷时/标准'}\n"
+                  f"本会话：输入 {info.get('prompt_tokens', 0):,}"
+                  f"（缓存命中 {info.get('cache_hit', 0):,}）/ "
+                  f"输出 {info.get('completion_tokens', 0):,} · "
+                  f"≈ ¥{info.get('cost_cny', 0):.6f} / "
+                  f"${info.get('cost_usd', 0):.6f}\n"
+                  f"单价(每百万tokens)：入 {info.get('price_in')} / "
+                  f"出 {info.get('price_out')} / 缓存 {info.get('price_cache')} "
+                  f"{info.get('currency')}"))
+        hdr.pack(fill="x", padx=10, pady=(10, 4))
+        cols = ("model", "cur", "in", "out", "cache", "pin", "pout",
+                "band", "src")
+        heads = ("模型/家族", "币种", "输入", "输出", "缓存", "峰时入",
+                 "峰时出", "时段", "来源")
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=16)
+        for c, h in zip(cols, heads):
+            tv.heading(c, text=h)
+            tv.column(c, width=80 if c != "model" else 150, anchor="center")
+        for k, v in _AI_PRICE_TABLE.items():
+            tv.insert("", "end", values=(
+                k, v.get("cur"), v.get("in"), v.get("out"), v.get("cache"),
+                v.get("peak_in", "—"), v.get("peak_out", "—"),
+                "峰谷" if v.get("band") == "peak_valley" else "标准",
+                v.get("src")))
+        for pat, v in _AI_PRICE_FAMILY:
+            tv.insert("", "end", values=(
+                f"*{pat}* (家族参考)", v.get("cur"), v.get("in"), v.get("out"),
+                v.get("cache"), "—", "—", "标准", v.get("src")))
+        sb = ttk.Scrollbar(win, command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=6)
+        sb.pack(side="right", fill="y", pady=6)
+        note = tk.Label(
+            win, bg=PANEL_BG, fg=AXIS_TXT, justify="left", anchor="w",
+            font=("Microsoft YaHei", 8),
+            text=("价格单位：每百万 tokens。catalog=百炼目录核实 / official=官方公布 / "
+                  "reference=参考估算。\n峰谷仅 DeepSeek 官方：谷时=北京时间 00:30–08:30（约半价）。\n"
+                  "Token Plan/订阅制按额度计费，本表为按量参考口径；*家族* 行为最长子串匹配回退。"))
+        note.pack(fill="x", padx=10, pady=(0, 8))
 
     def _ai_toggle_reason(self, tag):
         on = not self._ai_reason_state.get(tag, True)
@@ -22388,7 +22813,10 @@ class App:
             f"缓存 {u.get('cache_rate', 0):.1f}% · "
             f"${u.get('cost_usd', 0):.6f} / "
             f"¥{u.get('cost_cny', 0):.6f} · "
-            f"联网 {u.get('search_calls', 0)} 次")
+            f"联网 {u.get('search_calls', 0)} 次\n"
+            f"{u.get('model', '')} · "
+            f"{'峰时' if u.get('peak') else '谷时/标准'} · "
+            f"{u.get('currency', '')} · 价源:{u.get('price_src', '')}")
 
     def _notify_plugins(self, hook, *args):
         """按钩子名回调所有插件，单个失败不影响其它。"""
@@ -28396,7 +28824,9 @@ class App:
             "get_chips_action（筹码/评分/信号/回测）、get_fundamentals（财报）、"
             "get_intraday（当日/最近交易日分时或分钟K，可传 code/interval"
             "=1m/5m/15m/30m/60m）、get_strategy"
-            "（策略参数）、search_news（个股资讯）、get_etf_constituents"
+            "（策略参数）、search_news（个股资讯）、search_knowledge（本地知识库："
+            "项目文档/研究报告/交易笔记，问设计依据/策略/历史结论时用）、"
+            "get_etf_constituents"
             "（ETF成分股+权重/涨跌/量比，分析ETF优先调用）、get_external_env"
             "（外部宏观/地缘/黄金原油/美股港股/特朗普/关税等，多引擎联网"
             "搜索）、get_user_drawings（读取用户主图手动画线）、draw_lines"
@@ -31948,51 +32378,134 @@ class App:
 # 侧栏在 class App 内构建；本块提供 AIAgent 会话、费用估算与事件队列。
 # 本块位于 class App 之后，不参与 build_cli.py 的 CLI 生成。
 
-_AI_PRICE = {
-    "flash": {"hit_off": 0.003, "hit_peak": 0.006,
-              "miss_off": 0.15, "miss_peak": 0.3,
-              "out_off": 0.6, "out_peak": 1.2},
-    "pro": {"hit_off": 0.022, "hit_peak": 0.044,
-            "miss_off": 0.66, "miss_peak": 1.32,
-            "out_off": 1.98, "out_peak": 3.96},
-}
 _AI_USD_CNY = 7.2
 
+# 全模型计量价格表（每百万 tokens）。cur=币种；in/out/cache=标准(谷时)价；
+# peak_*=峰时价（band="peak_valley" 时生效）；src 标注来源可信度：
+#   catalog=百炼模型目录核实 / official=官方公布 / reference=参考估算(仅供计量参考)
+# 注：Token Plan/订阅制按额度计费，本表为按量参考口径；未知模型走家族参考回退。
+_AI_PRICE_TABLE = {
+    # --- DeepSeek 官方（USD，峰谷：谷时约半价）---
+    "deepseek-v4-pro": {"cur": "USD", "in": 0.66, "out": 1.98, "cache": 0.022,
+                        "peak_in": 1.32, "peak_out": 3.96, "peak_cache": 0.044,
+                        "band": "peak_valley", "src": "official"},
+    "deepseek-reasoner": {"cur": "USD", "in": 0.66, "out": 1.98, "cache": 0.022,
+                          "peak_in": 1.32, "peak_out": 3.96, "peak_cache": 0.044,
+                          "band": "peak_valley", "src": "official"},
+    "deepseek-flash": {"cur": "USD", "in": 0.15, "out": 0.6, "cache": 0.003,
+                       "peak_in": 0.3, "peak_out": 1.2, "peak_cache": 0.006,
+                       "band": "peak_valley", "src": "official"},
+    "deepseek-chat": {"cur": "USD", "in": 0.15, "out": 0.6, "cache": 0.003,
+                      "peak_in": 0.3, "peak_out": 1.2, "peak_cache": 0.006,
+                      "band": "peak_valley", "src": "official"},
+    # --- 百炼目录核实（CNY，standard）---
+    "qwen4-max": {"cur": "CNY", "in": 10, "out": 30, "cache": 0.5,
+                  "band": "standard", "src": "catalog"},
+    "qwen4-opensource": {"cur": "CNY", "in": 0.4, "out": 2.4, "cache": 0.02,
+                         "band": "standard", "src": "catalog"},
+    "qwen3.8-max": {"cur": "CNY", "in": 12, "out": 36, "cache": 1.5,
+                    "band": "standard", "src": "catalog"},
+    "qwen3.8-flash": {"cur": "CNY", "in": 0.8, "out": 2.7, "cache": 0.1,
+                      "band": "standard", "src": "catalog"},
+    "decision-model": {"cur": "CNY", "in": 0.3, "out": 0.3, "cache": 0.0,
+                       "band": "standard", "src": "catalog"},
+}
 
-def _ai_is_peak():
-    """DeepSeek 峰时近似：UTC 周一~周五 01:00-04:00 / 06:00-10:00
-    （未排除中国节假日，仅用于成本估算）。"""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    if now.weekday() >= 5:
+# 家族参考回退（最长子串匹配；src=reference，非实时核实，仅供计量参考）
+_AI_PRICE_FAMILY = [
+    ("max", {"cur": "CNY", "in": 12, "out": 36, "cache": 1.5,
+             "band": "standard", "src": "reference"}),
+    ("plus", {"cur": "CNY", "in": 2, "out": 8, "cache": 0.4,
+              "band": "standard", "src": "reference"}),
+    ("flash", {"cur": "CNY", "in": 0.8, "out": 2.7, "cache": 0.1,
+               "band": "standard", "src": "reference"}),
+    ("glm", {"cur": "CNY", "in": 4, "out": 16, "cache": 1,
+             "band": "standard", "src": "reference"}),
+    ("kimi", {"cur": "CNY", "in": 4, "out": 16, "cache": 1,
+              "band": "standard", "src": "reference"}),
+    ("moonshot", {"cur": "CNY", "in": 4, "out": 16, "cache": 1,
+                  "band": "standard", "src": "reference"}),
+    ("deepseek", {"cur": "CNY", "in": 2, "out": 8, "cache": 0.5,
+                  "band": "standard", "src": "reference"}),
+    ("claude", {"cur": "USD", "in": 3, "out": 15, "cache": 0.3,
+                "band": "standard", "src": "reference"}),
+    ("gpt", {"cur": "USD", "in": 2.5, "out": 10, "cache": 0.25,
+             "band": "standard", "src": "reference"}),
+    ("gemini", {"cur": "USD", "in": 1.25, "out": 5, "cache": 0.125,
+                "band": "standard", "src": "reference"}),
+    ("grok", {"cur": "USD", "in": 3, "out": 15, "cache": 0.3,
+              "band": "standard", "src": "reference"}),
+]
+_AI_PRICE_GENERIC = {"cur": "CNY", "in": 2, "out": 8, "cache": 0.4,
+                     "band": "standard", "src": "reference"}
+
+
+def _ai_price_for(model):
+    """按模型 ID 解析价格条目：精确(最长子串)→家族参考→通用参考。"""
+    m = (model or AI_MODEL or "").lower()
+    if "/" in m:                      # 去掉 provider 前缀（opencode-go/xxx）
+        m = m.split("/")[-1]
+    best, blen = None, -1
+    for k, v in _AI_PRICE_TABLE.items():
+        if k in m and len(k) > blen:
+            best, blen = v, len(k)
+    if best is not None:
+        return best
+    for pat, ent in _AI_PRICE_FAMILY:
+        if pat in m:
+            return ent
+    return _AI_PRICE_GENERIC
+
+
+def _ai_is_peak(entry=None):
+    """峰时判定：仅 band=peak_valley（DeepSeek 官方）区分峰谷。
+    谷时=北京时间 00:30–08:30（约半价），其余为峰时；standard 模型恒 False。
+    改用北京时间日窗口，取代旧的 UTC 工作日近似。"""
+    if not entry or entry.get("band") != "peak_valley":
         return False
-    hm = now.hour * 60 + now.minute
-    return (60 <= hm < 240) or (360 <= hm < 600)
+    bj = (datetime.datetime.now(datetime.timezone.utc)
+          + datetime.timedelta(hours=8))
+    hm = bj.hour * 60 + bj.minute
+    valley = (30 <= hm < 510)         # 00:30–08:30
+    return not valley
 
 
 def _ai_cost_info(usage, model=""):
-    """按 DeepSeek 官方价估算 token/搜索成本（USD + CNY）。"""
-    m = (model or AI_MODEL or "").lower()
-    p = _AI_PRICE["pro"] if "v4-pro" in m else _AI_PRICE["flash"]
-    peak = _ai_is_peak()
+    """按模型价格表计量 token/搜索成本（原生币种 + CNY/USD 双口径）。"""
+    mid = model or AI_MODEL or ""
+    p = _ai_price_for(mid)
+    peak = _ai_is_peak(p)
+    cur = p.get("cur", "CNY")
+    pin = p.get("peak_in", p["in"]) if peak else p["in"]
+    pout = p.get("peak_out", p["out"]) if peak else p["out"]
+    pcache = p.get("peak_cache", p.get("cache", p["in"])) if peak \
+        else p.get("cache", p["in"])
+    pt = int(usage.get("prompt_tokens") or 0)
     hit = int(usage.get("prompt_cache_hit_tokens") or 0)
     miss = int(usage.get("prompt_cache_miss_tokens") or 0)
     if not hit and not miss:
-        miss = int(usage.get("prompt_tokens") or 0)
+        miss = pt
+    elif hit and not miss:
+        miss = max(0, pt - hit)
     out = int(usage.get("completion_tokens") or 0)
-    cost = (hit / 1e6 * p["hit_peak" if peak else "hit_off"]
-            + miss / 1e6 * p["miss_peak" if peak else "miss_off"]
-            + out / 1e6 * p["out_peak" if peak else "out_off"])
-    cost += int(usage.get("search_calls") or 0) * 0.00075
+    cost = hit / 1e6 * pcache + miss / 1e6 * pin + out / 1e6 * pout
+    search = int(usage.get("search_calls") or 0)
+    # 仅 DeepSeek 官方 Search API 收费（$0.75/千次）；其它平台走本地多引擎检索免费
+    if "deepseek" in mid.lower() and p.get("src") == "official":
+        cost += search * 0.00075 * (1 if cur == "USD" else _AI_USD_CNY)
     rate = (hit / (hit + miss)) if (hit + miss) else 0.0
-    return {"prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": out,
+    cost_cny = cost if cur == "CNY" else cost * _AI_USD_CNY
+    cost_usd = cost / _AI_USD_CNY if cur == "CNY" else cost
+    return {"prompt_tokens": pt, "completion_tokens": out,
             "reasoning_tokens": int(usage.get("reasoning_tokens") or 0),
             "cache_hit": hit, "cache_miss": miss,
             "cache_rate": round(rate * 100, 1),
-            "search_calls": int(usage.get("search_calls") or 0),
-            "peak": peak, "cost_usd": round(cost, 6),
-            "cost_cny": round(cost * _AI_USD_CNY, 6),
-            "model": model or AI_MODEL}
+            "search_calls": search,
+            "peak": peak, "band": p.get("band", "standard"),
+            "currency": cur, "price_src": p.get("src", "reference"),
+            "price_in": pin, "price_out": pout, "price_cache": pcache,
+            "cost_usd": round(cost_usd, 6), "cost_cny": round(cost_cny, 6),
+            "model": mid}
 
 
 def _ai_strip_lines_block(text):
@@ -32054,6 +32567,7 @@ class AIAgent:
         self.use_tools = bool(self.opts["tools"])
         self.fallback = False
         self._q = ""
+        self._first_q = ""
         self._draw_tool_used = False
         self.settings = {}
         self.refresh_settings()
@@ -32103,7 +32617,7 @@ class AIAgent:
             "usage": _ai_cost_info(usage, self.model or AI_MODEL),
             "busy": busy, "status": status, "error": error,
             "settings": self.refresh_settings(), "last_event": last_id,
-            "peak_note": "峰时/谷时按 UTC 工作日 01-04、06-10 近似判断",
+            "peak_note": "峰谷仅 DeepSeek 官方区分：谷时=北京时间 00:30–08:30（约半价），其余峰时；其它模型为标准价",
         }
 
     def set_opts(self, thinking=None, effort=None, tools=None,
@@ -32128,12 +32642,24 @@ class AIAgent:
         return self.settings
 
     def bind_res(self, res, brief_prompt, full_prompt):
-        """同股数据刷新：更新 res/上下文，保留对话。"""
+        """同股数据刷新：更新 res/上下文，保留对话。
+
+        修复：首条数据上下文（api_msgs[0]）此前永不刷新，跨日/刷新后继续
+        追问时模型仍看到第一次发送那天的快照日期。这里用最新 brief/full
+        重建首条上下文，同时保留首个用户问题。"""
         self.res = res or {}
         self.code = self.res.get("full_code") or ""
         self.name = ((self.res.get("quote") or {}).get("name") or "")
         self.brief_prompt = brief_prompt or ""
         self.full_prompt = full_prompt or ""
+        with self.lock:
+            if self.api_msgs:
+                ctx = (self.brief_prompt if self.use_tools
+                       else self.full_prompt)
+                q = self._first_q
+                self.api_msgs[0] = {
+                    "role": "user",
+                    "content": ctx + ("\n\n【用户问题】\n" + q if q else "")}
 
     def clear(self):
         with self.lock:
@@ -32145,6 +32671,7 @@ class AIAgent:
             self.error = ""
             self.status = "idle"
             self.fallback = False
+            self._first_q = ""
             self._draw_tool_used = False
         if self.on_lines:
             try:
@@ -32166,6 +32693,8 @@ class AIAgent:
             self._usage0 = dict(self.usage)
             first = not self.api_msgs
             self._q = text
+            if first:
+                self._first_q = text
             self._draw_tool_used = False
             display = text or "开始分析"
             if first:

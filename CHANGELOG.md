@@ -5,6 +5,39 @@
 
 ## 版本历史
 
+> **v7.5.23：AI Agent 日期纠偏 + 输出可复制 + 全模型计量价格 + 去重复载入 + 本地 RAG（2026-12-04）**：
+> ①**日期纠偏（agent 读取日期不对）**：系统提示词新增显式「日期锚」
+> （北京时间当前日期 + 库内最新已完成交易日 `last_completed_td`，60s 缓存），
+> 工具/全文模式都生效，强调以真实 bar 日期为准、日历今天≠交易日；修复
+> **新浪单只快照丢日期** bug（`_fetch_quote_sina` 原只取 `f[31]` 时分秒，
+> 与批量版不一致 → `stale_snap` 把当日错判成上一交易日），统一拼
+> `YYYYMMDDHHMMSS`；修复**长会话首条上下文永不刷新**（`AIAgent.bind_res`
+> 现用最新 brief/full 重建 `api_msgs[0]` 并保留首个问题，跨日/刷新不再看旧快照）。
+> ②**账本日期语义**：`get_positions` 的「今日买入」改为按**真实最新交易日**
+> 判定 T+1（`account_context` 取 `as_of`/`last_record_date`，最后记录日早于
+> 最新交易日时 `today_buy=0`，不再把历史买入误标为今日锁定）；
+> `PluginAPI.align_trading_day` 库日历滞后时**尊重用户录入日期**、不再静默
+> 回退到上一交易日；持仓工具输出显示日期锚与修正后的 T+1 说明。
+> ③**输出可复制**：AI 侧栏新增「复制」按钮 + 右键菜单（复制选中/最后一条
+> 回复/全部对话），复制原始 markdown 文本（取自 `ui_msgs`），写剪贴板。
+> ④**全模型计量价格（分峰谷）**：`_AI_PRICE` 二元 flash/pro 升级为
+> `_AI_PRICE_TABLE`（百炼目录核实价 + DeepSeek 官方峰谷价）+ 家族参考回退
+> （`_ai_price_for` 最长子串匹配）；峰谷改用**北京时间日窗口**（谷时
+> 00:30–08:30 约半价，仅 DeepSeek 官方区分）；`_ai_usage_add` 补解析
+> OpenAI 标准 `prompt_tokens_details.cached_tokens`（其它平台缓存命中不再
+> 被当全价）；`_ai_cost_info` 输出币种/价源/峰谷/单价；侧栏「价格」按钮
+> 打开全模型价格表 + 本会话计量明细窗口；用量条显示模型/峰谷/价源。
+> ⑤**去重复载入**：`_db_rows` 加 (COUNT,MAX) 签名内存缓存（写库自动失效、
+> 返回副本防污染、容量 128）；`_ai_brief_series` 60s 缓存；`get_stock_info`
+> 6h、`industry_peers` 30min 缓存——避免每次分析/拼上下文/工具取数重读全历史。
+> ⑥**本地 RAG（零新依赖）**：新增 `search_knowledge` 工具，sklearn TF-IDF
+> （char_wb 2-4gram 余弦，缺失回退 `_ai_srch_score` 词法）检索项目文档
+> （ARCHITECTURE/README/PLUGIN_API/AGENTS）+ `reports/*.md` +
+> `research/*/report.md` + legacy/baseline 报告 + 交易笔记；按标题/段落切块，
+> 进程内 mtime 增量重建；工具模式首轮提示补充该工具说明。
+> `stock_gui.py` + `plugins/trade_log.py` + `plugins/api.py`；CLI 由
+> `build_cli.py` 再生成（价格表/AIAgent 仍为 GUI 专属，不进 CLI）。
+
 > **v7.5.22：sm701 云 API 限流自适应（2026-11-29）**：
 > 首次调用前用 `/v1/balance`（免费）读账号的 `rate_limit_seconds`，
 > 管理员账号（0=不限）**不再白等 2 秒**，普通账号仍按 2 秒节流；
