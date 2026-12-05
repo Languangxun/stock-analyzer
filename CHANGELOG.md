@@ -5,6 +5,24 @@
 
 ## 版本历史
 
+> **v7.5.31：自动画线优化——上网学习 + 200只 walk-forward 消融验证（2026-12-05）**：
+> 学习 LuxAlgo（Trendlines with Breaks / Missed Reversal Levels / Trend Lines
+> HTF / Ghost Line）、Metrify（tightness 评分）、EXCAVO（影线违约采样）、
+> MQL5 R² 拟合优度验证、neurotrader888（slope optimization）后实现 5 项升级，
+> 用 `backtests/backtest_autolines.py`（截断 t=n-20 严格样本外：水平位
+> 触及守住率 + 趋势线外推 20 根尊重率）在 60/200 只上消融定取舍：
+> ①**漏转折补点**（zigzag 两个同类枢轴之间的反向极值补入枢轴集）——
+> 守住率 0.3812→0.3911（+1.0pp，两样本一致稳健），**默认开**；
+> ②**破位幽灵线**——近 15 根内被有效破位的优质趋势线不再丢弃：虚线保留 +
+> **角色反转**（跌破的支撑线→「破位支撑线·转压力」）+ 破位日 warning
+> 标注（放量/缩量），GUI notes 直接渲染；③周线 HTF 枢轴、④贴合度/R²/
+> 影线刺穿评分、⑤OLS 双拟合精修——实现完整但消融增益不稳健或略负，
+> **默认关**（`use_htf/use_missed/use_fit` 开关保留可复验）。
+> 最终 200 只：守住率 0.3812→0.3911、趋势尊重率 0.7050→0.7080；
+> 基线快照 `backtests/autolines_baseline.py`、消融记录
+> `research/autolines_opt_v*/ablation.md`。`APP_VERSION=7.5.31`，
+> `stock_predict.py` 重新生成。
+
 > **v7.5.30：排版重构——默认极简盘面 + 指数并入行业栏 + 设置内嵌 + 右键菜单（2026-12-05）**：
 > ①**默认显示**：筹码峰/BOLL 默认收起，均线只开 **MA5/MA20/MA60**
 > （MA10/30 默认关）。②**指数并入「今日行业」**：五大指数从图表下方独立

@@ -1519,9 +1519,28 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
   由 `build_cli.py` 生成后同样读取 `[studio]` 与 `studio_strategies/`；
   本次同时给 CLI 生成头补 `import datetime`（`last_completed_td` 曾 NameError）。
 
-### 3.17 纯脚本自动画线（v7.4.6，`auto_lines.py`）
+### 3.17 纯脚本自动画线（v7.4.6，`auto_lines.py`；v7.5.31 上网学习升级）
 - **定位**：纯标准库、不调 AI；既可 CLI 独立运行，也可被 GUI「自动画线」按钮
   导入；不依赖 tkinter，可直接用于研究/批量生成画线 JSON。
+- **v7.5.31 升级（学 LuxAlgo/Metrify/EXCAVO/MQL5 R²/pytrendline，
+  200只 walk-forward 消融定取舍，`backtests/backtest_autolines.py`）**：
+  - **漏转折补点**（`_find_missed_reversals`，学 LuxAlgo Missed Reversal
+    Levels）：zigzag 两个同类枢轴之间的反向极值补入枢轴集——守住率
+    0.3812→0.3911（+1.0pp，60/200只两样本一致），**默认开**；
+  - **破位幽灵线**（学 LuxAlgo Trendlines with Breaks / Ghost Line）：
+    近 15 根内被有效破位的优质趋势线不再丢弃——虚线保留 + **角色反转**
+    （跌破的支撑线标「破位支撑线·转压力」）+ 破位日 warning 标注
+    （放量/缩量）；`_score_trend` 记录 break_idx/break_vol；
+  - **周线 HTF 枢轴**（`_find_htf_pivots`，学 LuxAlgo Trend Lines HTF）：
+    日K聚合周K找 k=2/3 枢轴映射回日线——200只消融增益不稳健，**默认关**
+    （use_htf 开关保留）；
+  - **贴合度/R²/影线刺穿评分 + OLS 双拟合**（学 Metrify tightness、
+    MQL5 R² ValidateTrendline、EXCAVO 影线违约采样、neurotrader888 slope
+    optimization）：实测略降尊重率，**默认关**（use_fit 开关保留）；
+  - 特性开关 `use_htf/use_missed/use_fit` 供复验；基线快照
+    `backtests/autolines_baseline.py`；验证产物 `research/autolines_opt_v*`
+    （含 ablation.md）：最终 守住率 0.3812→0.3911、趋势尊重率
+    0.7050→0.7080（200只，截断 t=n-20 严格样本外）。
 - **数据**：`load_bars_db()` 读 `stock_cache.db` 最近 N 根（默认 240），按
   `adjust.k` 还原展示价；`load_bars_csv()` 支持外部 CSV；不足 30 根直接报错。
 - **多轮优化**：每轮降低容差并重新生成/精修候选——①多尺度分形枢轴
@@ -1684,6 +1703,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.31**<br>（2026-12-05） | **自动画线优化（上网学习 LuxAlgo/Metrify/EXCAVO/MQL5 R² 方法 + 200只 walk-forward 消融验证）**：①漏转折补点（zigzag 同类枢轴间反向极值，守住率 +1.0pp 两样本稳健，默认开）；②破位幽灵线——近15根内有效破位的优质趋势线虚线保留+角色反转（支撑→压力）+破位日放量/缩量 warning 标注；③周线 HTF 枢轴与贴合度/R²/影线刺穿评分+OLS双拟合实现但消融不稳健/略负→默认关（use_htf/use_missed/use_fit 开关保留）；验证框架 `backtests/backtest_autolines.py`（截断 t=n-20 严格样本外：水平位守住率+趋势线外推尊重率+幽灵线反转尊重率），基线快照 autolines_baseline.py；最终 200只：守住率 0.3812→0.3911、尊重率 0.7050→0.7080；`APP_VERSION=7.5.31`，`stock_predict.py` 重新生成；3.17 节与 CHANGELOG 同步 |
 | **v7.5.30**<br>（2026-12-05） | **排版重构**：①默认筹码峰/BOLL 收起、均线只开 MA5/20/60；②五大指数并入左侧「今日行业」面板顶部（修复 v7.5.29 指数条与分隔条 grid 行冲突；指数刷新走 `_run_rt` 实时池）；③设置内嵌右侧栏——`_EmbedWin` Frame 适配器伪装 Toplevel API，1900 行设置代码零改动复用，设置页右栏自动加宽≤900px，保存/关闭销毁面板切回预测参考（小屏保留独立窗口）；④工具栏删根数/副图/分时指标下拉与 MA/BOLL/筹码打钩——右键副图=指标切换菜单（日K13/分时6），右键主图单击=显示开关菜单（拖拽≥3px 仍为画线）；`APP_VERSION=7.5.30`，`stock_predict.py` 重新生成；3.13 节与 README/CHANGELOG 同步 |
 | **v7.5.29**<br>（2026-12-05） | **面板可调可折叠 + 分时指标 + 加密1分K实时修复 + 网格背景 + sm703 路由**：①图表区 5 行 grid + 拖拽分隔条 1:1 调高（minsize+weight+画布请求高三同步）/双击折叠副图；自选池/右侧栏横向分隔条调宽/双击折叠自选池；尺寸持久化 [ui] panel_h/wf_width/rt_width；②分时指标下拉 MACD/KDJ/RSI/ADX/CCI/WR（完整窗口算再切片，量比保留下区）；③加密1分K不动根因=_BG_EX 2 worker 被启动慢网络任务占满→新增实时专用池 _RT_EX（tick/分时/盘口），_BG_EX 提 4；加密1分默认 240 根视野；降级缓存标 stale+状态栏警示；④主图/量图/副图日期刻度处加纵向网格线（GRID_C 虚线）；⑤sm703 裸模型名经聚合缓存自动路由到本地 Ollama（此前发往主接口报模型不存在），AI 侧栏启动后台聚合模型；`APP_VERSION=7.5.29`，`stock_predict.py` 重新生成；3.13 节与 README/CHANGELOG 同步 |
 | **v7.5.28**<br>（2026-12-05） | **全市场盘口 + TradingView 式 UI + 4 新插件 + AI 多接口列表**：①盘口全市场——加密币安 depth 五档（OKX 兜底）/期货新浪 nf_ 多档/港美腾讯五档位（休市如实提示）；修复 normalize_code 市场模式吞 sh/sz/bj 显式前缀 bug；②UI——光标锚定滚轮缩放、键盘手势（←→平移/↑↓+-缩放/Home 回最新）、自选池多列行情表（代码/名称/现价/涨跌%）、右侧栏新增「数据表格」面板（视野 OHLCV 同步）；③新插件×4——模拟交易（分市场账户/一键现价买卖/持仓浮盈净值/费率）、价格提醒（≥≤目标价 tick 触发弹窗响铃）、仓位计算（风险定仓+R:R）、市场时钟（五市场时段+倒计时）；④AI 多接口——ini [ai_providers] 列表（自动迁移 deepseek+ollama）、设置「接口列表…」管理窗（增删改/设为当前/测试）、模型下拉聚合全部接口 /models（接口名/模型ID 自动路由 base+key，`_ai_route_for_model` 中心化）、显式路由不切备选；`APP_VERSION=7.5.28`，`stock_predict.py` 重新生成；3.5/3.13 节与 README/CHANGELOG/PLUGIN_API 同步 |

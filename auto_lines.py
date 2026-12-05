@@ -224,7 +224,17 @@ class AutoLineEngine:
     """多轮自动画线引擎。输入 bars（升序，显示价）→ ai-lines dict。"""
 
     def __init__(self, bars, rounds=DEFAULT_ROUNDS, verbose=False,
-                 max_bars=480):
+                 max_bars=480, use_htf=False, use_missed=True, use_fit=False):
+        # v7.5.31 特性开关（200只 walk-forward 消融定默认，
+        # research/autolines_opt_v*）：
+        #   use_missed=True 漏转折补点：守住率 0.3812→0.3911（+1.0pp，稳健）
+        #   use_htf=False  周线枢轴：增益不稳健（+0.55pp/-0.18pp 随组合翻转），
+        #                  尊重率持平 → 默认关（保留开关）
+        #   use_fit=False  贴合度/R²评分：60只实测略降尊重率 → 默认关
+        #   破位检测/幽灵线不受开关影响（破位标注为事实信息，虚线+角色反转）
+        self.use_htf = bool(use_htf)
+        self.use_missed = bool(use_missed)
+        self.use_fit = bool(use_fit)
         bars = list(bars or [])
         if max_bars and len(bars) > int(max_bars):
             bars = bars[-int(max_bars):]
@@ -245,6 +255,10 @@ class AutoLineEngine:
         self.pivots = []
         self.round_log = []
         self._find_pivots()
+        if self.use_htf:
+            self._find_htf_pivots()
+        if self.use_missed:
+            self._find_missed_reversals()
         self._find_volume_nodes()
 
     # ---------- 基础工具 ----------
@@ -306,6 +320,103 @@ class AutoLineEngine:
             if not dup:
                 keep.append(p)
         self.pivots = sorted(keep, key=lambda p: p["i"])
+
+    def _find_htf_pivots(self):
+        """周线级（HTF）枢轴（v7.5.31，学 LuxAlgo Trend Lines HTF）：
+        日线聚合为周K后找 k=2/3 枢轴，映射回日线索引——大级别结构位
+        比日线小波动更可靠。n<120 不启用（周样本不足）。"""
+        self.htf_pivots = []
+        if self.n < 120:
+            return
+        import datetime
+        weeks = {}
+        for i, b in enumerate(self.bars):
+            try:
+                d = datetime.date.fromisoformat(b["date"])
+            except (TypeError, ValueError):
+                continue
+            wk = d.isocalendar()[:2]
+            w = weeks.get(wk)
+            if w is None:
+                weeks[wk] = {"i0": i, "i1": i, "high": self.highs[i],
+                             "low": self.lows[i], "close": self.closes[i]}
+            else:
+                w["i1"] = i
+                w["high"] = max(w["high"], self.highs[i])
+                w["low"] = min(w["low"], self.lows[i])
+                w["close"] = self.closes[i]
+        wl = [weeks[k] for k in sorted(weeks)]
+        if len(wl) < 15:
+            return
+        wh = [w["high"] for w in wl]
+        wlo = [w["low"] for w in wl]
+        for k in (2, 3):
+            if len(wl) <= 2 * k + 1:
+                continue
+            for j in range(k, len(wl) - k):
+                win_h = wh[j - k:j + k + 1]
+                win_l = wlo[j - k:j + k + 1]
+                if (wh[j] >= max(win_h[:k + 1])
+                        and wh[j] > max(win_h[k + 1:])):
+                    prom = (wh[j] - min(win_l)) / self.atr
+                    self.htf_pivots.append({
+                        "i": wl[j]["i1"], "price": wh[j], "kind": "high",
+                        "scale": 21, "strength": max(0.3, prom) * 1.25,
+                        "htf": True})
+                if (wlo[j] <= min(win_l[:k + 1])
+                        and wlo[j] < min(win_l[k + 1:])):
+                    prom = (max(win_h) - wlo[j]) / self.atr
+                    self.htf_pivots.append({
+                        "i": wl[j]["i1"], "price": wlo[j], "kind": "low",
+                        "scale": 21, "strength": max(0.3, prom) * 1.25,
+                        "htf": True})
+        # 与日线枢轴去重（同位保留 HTF 强度）后并入
+        for p in self.htf_pivots:
+            dup = False
+            for q in self.pivots:
+                if (p["kind"] == q["kind"]
+                        and abs(p["i"] - q["i"]) <= 3
+                        and abs(p["price"] - q["price"]) <= 0.5 * self.atr):
+                    q["strength"] = max(q["strength"], p["strength"])
+                    q["htf"] = True
+                    dup = True
+                    break
+            if not dup:
+                self.pivots.append(p)
+        self.pivots.sort(key=lambda p: p["i"])
+
+    def _find_missed_reversals(self):
+        """ zigzag 漏掉的转折点（v7.5.31，学 LuxAlgo Missed Reversal Levels）：
+        两个同类枢轴之间的反向极值也是有效结构位，补入枢轴集。"""
+        ps = self.pivots
+        extra = []
+        for a, b in zip(ps, ps[1:]):
+            if a["kind"] != b["kind"] or b["i"] - a["i"] < 4:
+                continue
+            lo_i = a["i"] + 1
+            hi_i = b["i"]
+            if hi_i <= lo_i:
+                continue
+            if a["kind"] == "high":
+                j = min(range(lo_i, hi_i), key=lambda i: self.lows[i])
+                price = self.lows[j]
+                kind = "low"
+                prom = (max(self.highs[lo_i:hi_i]) - price) / self.atr
+            else:
+                j = min(range(lo_i, hi_i), key=lambda i: -self.highs[i])
+                price = self.highs[j]
+                kind = "high"
+                prom = (price - min(self.lows[lo_i:hi_i])) / self.atr
+            if prom < 1.2:
+                continue
+            if any(q["kind"] == kind and abs(q["i"] - j) <= 2
+                   for q in ps):
+                continue
+            extra.append({"i": j, "price": price, "kind": kind,
+                          "scale": 5, "strength": max(0.3, prom * 0.7),
+                          "missed": True})
+        if extra:
+            self.pivots = sorted(ps + extra, key=lambda p: p["i"])
 
     def _find_volume_nodes(self):
         """成交量价格分布，取前若干个高成交节点（辅助水平位）。"""
@@ -533,6 +644,10 @@ class AutoLineEngine:
             return None
         touches = []
         violations = 0.0
+        pierce_w = 0.0            # v7.5.31：影线深刺穿（收盘未破）惩罚
+        errs = []                 # 触及贴合度（tightness）
+        break_idx = None          # 首次有效破位（末次触及之后）
+        break_vol = 0.0
         start = max(0, a["i"])
         for i in range(start, self.n):
             lv = self._line_val(c, i)
@@ -541,18 +656,36 @@ class AutoLineEngine:
                 if self.lows[i] <= lv + tol and self.highs[i] >= lv - tol:
                     if self.closes[i] >= lv - 0.8 * tol:
                         touches.append(i)
+                        errs.append(abs(self.lows[i] - lv))
+                        if self.lows[i] < lv - 1.2 * tol:
+                            pierce_w += self._rec(i) * 0.5
                     else:
                         violations += self._rec(i)
+                        if break_idx is None and i > b["i"]:
+                            break_idx = i
+                            break_vol = self._vol_w(i)
                 elif self.closes[i] < lv - 1.5 * tol:
                     violations += self._rec(i) * 1.5
+                    if break_idx is None and i > b["i"]:
+                        break_idx = i
+                        break_vol = self._vol_w(i)
             else:
                 if self.highs[i] >= lv - tol and self.lows[i] <= lv + tol:
                     if self.closes[i] <= lv + 0.8 * tol:
                         touches.append(i)
+                        errs.append(abs(self.highs[i] - lv))
+                        if self.highs[i] > lv + 1.2 * tol:
+                            pierce_w += self._rec(i) * 0.5
                     else:
                         violations += self._rec(i)
+                        if break_idx is None and i > b["i"]:
+                            break_idx = i
+                            break_vol = self._vol_w(i)
                 elif self.closes[i] > lv + 1.5 * tol:
                     violations += self._rec(i) * 1.5
+                    if break_idx is None and i > b["i"]:
+                        break_idx = i
+                        break_vol = self._vol_w(i)
         # 端点始终计入触及
         if a["i"] not in touches:
             touches.insert(0, a["i"])
@@ -568,20 +701,37 @@ class AutoLineEngine:
         recent = self._rec(touches[-1]) if touches else 0.0
         bounce_w = sum(self._rec(i) * self._vol_w(i) for i in touches)
         vol_w = _mean([self._vol_w(i) for i in touches]) if touches else 0
+        # v7.5.31（学 Metrify/MQL5 R²）：贴合度 + 拟合优度 + 影线刺穿惩罚
+        tight = (1.0 - min(1.0, _mean(errs) / max(1e-9, tol))) if errs else 0.0
+        ys = self.lows if side == "support" else self.highs
+        r2 = 0.0
+        if len(touches) >= 3:
+            ym = _mean([ys[i] for i in touches])
+            ss_tot = sum((ys[i] - ym) ** 2 for i in touches)
+            ss_res = sum((ys[i] - self._line_val(c, i)) ** 2 for i in touches)
+            if ss_tot > 1e-9:
+                r2 = max(0.0, 1.0 - ss_res / ss_tot)
         score = (2.2 * bounce_w + 1.5 * clusters + 0.8 * span / 10.0
                  + 1.2 * recent + 0.3 * vol_w - 3.2 * violations)
+        if self.use_fit:
+            score += 1.4 * tight + 1.1 * r2 - 1.6 * pierce_w
         # 至少 3 个波次/2 个独立触及，违约率不能太高
         if clusters < 2 or len(touches) < 3:
             return None
         if violations > max(4.0, span * 0.12):
             return None
+        # 长跨度线拟合优度过低 = 折线不是直线（MQL5 ValidateTrendline 思路）
+        if self.use_fit and span >= 30 and r2 < 0.45:
+            return None
         c.update({"side": side, "score": score, "touches": touches,
                   "touch_clusters": clusters, "violations": violations,
-                  "slope": slope, "span": span})
+                  "slope": slope, "span": span, "tight": tight, "r2": r2,
+                  "break_idx": break_idx, "break_vol": break_vol})
         return c
 
     def _refine_trend(self, c):
-        """Theil-Sen 精修：用触及点重新拟合，保持原端点区间。"""
+        """精修（v7.5.31 双拟合择优）：Theil-Sen（稳健）与 OLS 最小二乘
+        （学 neurotrader888 slope optimization）各拟合一次，重评分取优。"""
         pts = c.get("touches") or []
         pts = [i for i in pts if 0 <= i < self.n]
         if len(pts) < 4:
@@ -597,21 +747,33 @@ class AutoLineEngine:
                     slopes.append((ys[pts[j]] - ys[pts[i]]) / di)
         if not slopes:
             return c
+        fits = []
+        # Theil-Sen
         slope = _median(slopes)
-        intercepts = [ys[i] - slope * i for i in pts]
-        intercept = _median(intercepts)
+        intercept = _median([ys[i] - slope * i for i in pts])
+        fits.append((slope, intercept))
+        # OLS（use_fit 开关）
+        if self.use_fit:
+            mx = _mean(pts)
+            my = _mean([ys[i] for i in pts])
+            den = sum((i - mx) ** 2 for i in pts)
+            if den > 1e-9:
+                s2 = sum((i - mx) * (ys[i] - my) for i in pts) / den
+                fits.append((s2, my - s2 * mx))
         a_idx, b_idx = c["a_idx"], c["b_idx"]
-        out = dict(c)
-        out["a_price"] = intercept + slope * a_idx
-        out["b_price"] = intercept + slope * b_idx
-        out["slope"] = slope
-        # 重评分
-        a = {"i": a_idx, "price": out["a_price"]}
-        b = {"i": b_idx, "price": out["b_price"]}
-        st = self._score_trend(a, b, c["side"], self._tol(0.85))
-        if st and st["score"] >= c["score"] * 0.92:
-            return st
-        return c
+        best = c
+        for slope, intercept in fits:
+            out = dict(c)
+            out["a_price"] = intercept + slope * a_idx
+            out["b_price"] = intercept + slope * b_idx
+            out["slope"] = slope
+            a = {"i": a_idx, "price": out["a_price"]}
+            b = {"i": b_idx, "price": out["b_price"]}
+            st = self._score_trend(a, b, c["side"], self._tol(0.85))
+            if st and st["score"] >= best["score"] * 0.92 \
+                    and st["score"] > best.get("score", 0):
+                best = st
+        return best
 
     def _similar_trend(self, a, b):
         if a["side"] != b["side"]:
@@ -702,6 +864,29 @@ class AutoLineEngine:
                 c["extend"] = bool(last >= self.n - 20 or near)
                 c["last_touch"] = last
                 keep.append(c)
+        # ---- v7.5.31 幽灵线（学 LuxAlgo Trendlines with Breaks /
+        # Trendline Scalping Ghost Line）：近期被有效破位的优质趋势线
+        # 不直接丢弃——破位后角色反转（支撑→压力），虚线保留供回踩参考 ----
+        ghosts = []
+        for c in sorted(cands, key=lambda x: x["score"], reverse=True):
+            bi = c.get("break_idx")
+            if bi is None or bi < self.n - 15:
+                continue
+            if c.get("touch_clusters", 0) < 2:
+                continue
+            if any(self._similar_trend(c, g) for g in ghosts):
+                continue
+            g = dict(c)
+            g["ghost"] = True
+            g["extend"] = False
+            g["dash"] = True
+            # 角色反转：被跌破的支撑线变压力线，反之亦然
+            g["role"] = ("resistance" if c["side"] == "support"
+                         else "support")
+            ghosts.append(g)
+            if len(ghosts) >= 2:
+                break
+        self._ghosts = ghosts
         out = keep
         self._log_round("trends final", cands, out)
         return out
@@ -858,6 +1043,7 @@ class AutoLineEngine:
 
     def run(self):
         t0 = time.time()
+        self._ghosts = []
         levels = self._pick_levels()
         trends = self._pick_trends()
         channels = self._build_channels(trends)
@@ -905,6 +1091,31 @@ class AutoLineEngine:
                 "label": c["label"], "kind": "channel",
                 "extend": bool(c.get("extend", True)), "dash": True,
             })
+        # v7.5.31：幽灵线（近期破位的优质趋势线，角色反转，虚线不延伸）
+        out_notes = []
+        for g in getattr(self, "_ghosts", []):
+            role_lab = "压力" if g["role"] == "resistance" else "支撑"
+            orig_lab = "支撑" if g["side"] == "support" else "压力"
+            out_segs.append({
+                "a": {"date": self.dates[g["a_idx"]],
+                      "price": _safe_round(g["a_price"], 2)},
+                "b": {"date": self.dates[g["b_idx"]],
+                      "price": _safe_round(g["b_price"], 2)},
+                "label": f"破位{orig_lab}线·转{role_lab}",
+                "kind": g["role"], "extend": False, "dash": True,
+            })
+            bi = g.get("break_idx")
+            if bi is not None and 0 <= bi < self.n:
+                vol_txt = ("放量" if g.get("break_vol", 0) >= 1.5
+                           else "缩量" if 0 < g.get("break_vol", 1) < 0.8
+                           else "")
+                act = "回踩" if g["role"] == "support" else "反抽"
+                out_notes.append({
+                    "date": self.dates[bi],
+                    "price": _safe_round(self._line_val(g, bi), 2),
+                    "text": f"{orig_lab}趋势线破位{vol_txt}·关注{act}{role_lab}",
+                    "kind": "warning",
+                })
         out_zones = []
         for z in zones:
             out_zones.append({
@@ -916,14 +1127,16 @@ class AutoLineEngine:
             })
         return {
             "lines": out_levels[:_AI_MAX_LEVELS],
-            "segs": out_segs[:_AI_MAX_SEGS],
-            "notes": [],
+            "segs": out_segs[:_AI_MAX_SEGS + 2],
+            "notes": out_notes[:4],
             "zones": out_zones[:_AI_MAX_ZONES],
             "meta": {
                 "code": "", "bars": self.n, "last_date": self.dates[-1],
                 "close": _safe_round(self.cur, 2),
                 "atr": _safe_round(self.atr, 3),
                 "pivots": len(self.pivots), "rounds": self.rounds,
+                "htf_pivots": len(getattr(self, "htf_pivots", [])),
+                "ghosts": len(getattr(self, "_ghosts", [])),
                 "elapsed_sec": round(getattr(self, "elapsed", 0.0), 3),
                 "round_log": self.round_log,
             },
