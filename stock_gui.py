@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.33"
+APP_VERSION = "7.5.34"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -282,6 +282,13 @@ class CFG:
     # ---- 多市场实时K线（v7.5.27）：quant /api/live + 本机源并行竞速，
     # 交易时段 3 秒级快照更新实时bar（TradingView 式）；ini live_chart=0 关。
     LIVE_CHART = True
+    # ---- 纳斯达克 23/5 交易（v7.5.34 提前准备）----
+    # 官方口径：2026-12-06 21:00 ET 开新夜盘（周日 21:00 → 周五 20:00 ET；
+    # 周一~周四 20:00-21:00 ET 维护暂停；03:55-04:00 ET 五分钟时段切换）；
+    # 夜盘成交计入**下一交易日**；官方收盘仍由 16:00 ET Closing Cross 决定。
+    # us_235：auto=到启动时刻自动生效；1=强制开；0=强制关（回 16 小时口径）。
+    US_235_LAUNCH = (2026, 12, 6, 21, 0)   # ET
+    US_235 = "auto"
     # ---- 指标计算参数（v6.3.2 起可调；ini [inds] 持久化，设置→指标参数）----
     # 作用于分析页指标/买卖点打分/消融/逐股回测；改动后需重新分析生效。
     # 范围：快线2-60 / 慢线3-120 / 信号2-60；KDJ 2-60/2-20/2-20；
@@ -734,6 +741,10 @@ def _load_predict_cfg():
         # 多市场实时K线开关（v7.5.27）：0=回 60 秒快照（不跑 quant live）
         CFG.LIVE_CHART = bool(gi("live_chart",
                                  1 if CFG.LIVE_CHART else 0, 0, 1))
+        # 纳斯达克 23/5 交易开关（v7.5.34）：auto/1/0
+        _u235 = cp.get("predict", "us_235",
+                       fallback=getattr(CFG, "US_235", "auto"))
+        CFG.US_235 = _u235 if _u235 in ("auto", "1", "0") else "auto"
         _av = cp.get("predict", "ablation_view",
                      fallback=getattr(CFG, "ABLATION_VIEW", "three"))
         CFG.ABLATION_VIEW = _av if _av in ("three", "all") else "three"
@@ -7327,12 +7338,81 @@ def _market_last_expected(full):
     return d.strftime("%Y-%m-%d")
 
 
+def _us_et_now():
+    """美东现在（zoneinfo 自动冬夏令时；v7.5.34 23/5 时段判定用）。"""
+    from zoneinfo import ZoneInfo
+    return datetime.datetime.now(ZoneInfo("America/New_York"))
+
+
+def _us_235_active(now_et=None):
+    """23/5 口径是否生效：auto=到官方启动时刻(2026-12-06 21:00 ET)自动开。"""
+    mode = getattr(CFG, "US_235", "auto")
+    if mode == "1":
+        return True
+    if mode == "0":
+        return False
+    et = now_et or _us_et_now()
+    y, mo, d, h, mi = CFG.US_235_LAUNCH
+    launch = datetime.datetime(y, mo, d, h, mi, tzinfo=et.tzinfo)
+    return et >= launch
+
+
+def _us_235_open(et):
+    """23/5 连续交易窗口（ET，纯函数供测试）：周日 21:00 → 周五 20:00；
+    周一~周四 20:00-21:00 维护暂停；每日 03:55-04:00 夜盘→盘前切换暂停。
+    节假日不识别（沿用快照日期/新鲜度兜底）：周一~周四休市日晚间仍开。"""
+    wd, hm = et.weekday(), et.hour * 100 + et.minute
+    if wd == 5:
+        return False                      # 周六全休
+    if wd == 6:
+        return hm >= 2100                 # 周日 21:00 开盘
+    if wd == 4:
+        return hm < 2000                  # 周五 20:00 收周
+    if 2000 <= hm < 2100:
+        return False                      # 周一~周四维护暂停
+    if 355 <= hm < 400:
+        return False                      # 五分钟时段切换
+    return True
+
+
+def _us_overnight(et):
+    """是否夜盘时段（21:00-03:55 ET）：成交计入下一交易日。"""
+    hm = et.hour * 100 + et.minute
+    return hm >= 2100 or hm < 355
+
+
+def _us_trade_date(et):
+    """ET 现在对应的交易日：21:00 后成交计下一自然日（周日夜→周一）。"""
+    d = et.date() + datetime.timedelta(days=1) if et.hour >= 21 else et.date()
+    return d.strftime("%Y-%m-%d")
+
+
+def _us_235_phase(et):
+    """23/5 口径美股阶段标签（ET）。"""
+    wd, hm = et.weekday(), et.hour * 100 + et.minute
+    if wd == 5 or (wd == 6 and hm < 2100) or (wd == 4 and hm >= 2000):
+        return "休市（23/5）"
+    if wd < 4 and 2000 <= hm < 2100:
+        return "维护暂停（23/5）"
+    if 355 <= hm < 400:
+        return "时段切换暂停（23/5）"
+    if _us_overnight(et):
+        return "夜盘·计下一交易日（23/5）"
+    if hm < 930:
+        return "盘前（23/5）"
+    if hm < 1600:
+        return "常规盘中"
+    return "盘后（23/5）"
+
+
 def _market_live_session(mk):
     """该市场此刻是否连续交易时段（v7.5.27 实时K线；北京时间近似）。
 
     crypto 7×24；港股 09:30-12:00/13:00-16:00；美股 21:30-次日05:00
     （冬夏令时通吃）；期货 09:00-15:00 + 夜盘 21:00-次日02:30（周五夜盘
-    到周六凌晨，周日无夜盘）。节假日不识别——由快照日期/新鲜度兜底。"""
+    到周六凌晨，周日无夜盘）。节假日不识别——由快照日期/新鲜度兜底。
+    v7.5.34：美股 23/5 生效后改按 ET 精确窗口（周日21:00→周五20:00，
+    每日 20:00-21:00 维护暂停 + 03:55-04:00 切换暂停），us_235=0 回旧口径。"""
     if mk == "crypto":
         return True
     lt = time.localtime()
@@ -7340,6 +7420,8 @@ def _market_live_session(mk):
     if mk == "hk":
         return wd < 5 and (930 <= hm < 1200 or 1300 <= hm < 1600)
     if mk == "us":
+        if _us_235_active():
+            return _us_235_open(_us_et_now())
         return (wd < 5 and hm >= 2130) or (0 < wd < 6 and hm < 500)
     if mk == "futures":
         return (wd < 5 and (900 <= hm < 1500 or hm >= 2100)) \
@@ -10469,6 +10551,9 @@ def market_phase_text(time_str, market=None):
         return f"{snap_d[4:6]}-{snap_d[6:8]} {hm} {suffix}（快照非今日）"
     if market == "crypto":
         return hm + " UTC 盘中（7×24）"
+    if market == "us" and _us_235_active():
+        # v7.5.34：23/5 六阶段标注（夜盘/盘前/常规/盘后/维护/切换暂停）
+        return hm + " " + _us_235_phase(_us_et_now())
     if market in ("hk", "us", "futures"):
         # v7.5.27：港/美/期按各自时段标注，不再套 A 股阶段
         return hm + (" 盘中" if _market_live_session(market) else " 休市")
@@ -13790,15 +13875,22 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         # v7.5.27：港/美/期按各自交易时段（北京近似）合成实时bar——
         # 旧版把 A股 9:30~15:00 套所有市场，美股/期货夜盘永远没有实时K线
         live_ok = live_ok and _market_live_session(mk)
-    if live_ok and not (rows and rows[-1]["date"] == today_str):
+        if mk == "us" and _us_235_active():
+            # v7.5.34：夜盘成交计下一交易日，源日K OHLC 口径未切换 →
+            # 不合成日级 live bar（tick/1分K 仍实时）；官方收盘锚不变
+            live_ok = live_ok and not _us_overnight(_us_et_now())
+    # v7.5.34：美股 live bar 日期按 ET 交易日（修复跨北京零点后把盘后/
+    # 常规尾段合成北京新日的错一天；23/5 夜盘已被门控排除）
+    _live_date = _us_trade_date(_us_et_now()) if mk == "us" else today_str
+    if live_ok and not (rows and rows[-1]["date"] == _live_date):
         pc0 = q["prev_close"] or (rows[-1]["close"] if rows else 0)
         lo0 = q["low"] if q["low"] > 0 else min(q["price"], q["open"] or q["price"])
-        live = {"date": today_str, "open": q["open"] or pc0,
+        live = {"date": _live_date, "open": q["open"] or pc0,
                 "close": q["price"],
                 "high": max(q["high"], q["price"]),
                 "low": min(lo0, q["price"]), "vol": 0.0}
     had_today_bar = bool(live is not None
-                         or (rows and rows[-1]["date"] == today_str))
+                         or (rows and rows[-1]["date"] == _live_date))
     # crypto 无收盘概念；今日 UTC 日K由实时 bar 表示，不算 post_close。
     post_close = bool(mk != "crypto" and snap_d == today_compact
                       and q["price"] > 0 and hhmm >= 1500)

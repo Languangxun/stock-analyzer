@@ -233,6 +233,14 @@ Tailscale 内网 quant 机（`quant.tail6a6cc8.ts.net`，达事实测五市场�
 `_tick_done` 用快照真实时段 OHLC/量原地更新实时 bar（蜡烛+量柱同步变动，
 不再只增量 max/min 现价）；`market_phase_text` 港/美/期按各自时段标注。
 `ini [predict] live_chart=0` 关闭（回 60s 快照、不跑 quant live）。
+**纳斯达克 23/5（v7.5.34）**：`us_235=auto` 到 2026-12-06 21:00 ET 自动生效
+（`1`/`0` 强制开/关）；生效后 `_market_live_session("us")` 改按 ET 精确窗口
+（`_us_235_open`：周日21:00→周五20:00，周一~周四 20:00-21:00 维护暂停、
+03:55-04:00 切换暂停；节假日不识别沿用快照兜底）；`market_phase_text` 六阶段
+（夜盘·计下一交易日/盘前/常规/盘后/维护/切换暂停）；夜盘不合成日级 live bar
+（成交计下一交易日、源日K口径未切换），tick/1分K 仍 3s 实时；美股 live bar
+日期改按 `_us_trade_date`（ET 21:00 后=下一自然日），修复跨北京零点错一天。
+边界单测 `test_us235.py`。
 
 **加密币安源（v7.5.19，`_fetch_binance_daily` / `_binance_symbol`）**：
 加密市场**默认源**——免 key 公共 `/api/v3/klines`（1d，UTC 自然日切，
@@ -1708,6 +1716,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.34**<br>（2026-12-05） | **纳斯达克 23/5 交易提前准备**：`ini [predict] us_235=auto/1/0`，auto 到 2026-12-06 21:00 ET 自动生效；美股时段改 ET 精确窗口（周日21:00→周五20:00、20:00-21:00 维护暂停、03:55-04:00 切换暂停）；六阶段标注（夜盘·计下一交易日等）；夜盘不合成日级 live bar（tick/1分K 仍实时）；美股 live bar 日期按 ET 交易日修复跨北京零点错一天；`test_us235.py` 边界单测；2.1b 节与 README/CHANGELOG 同步 |
 | **v7.5.33**<br>（2026-12-05） | **CLI 生成物 import 回归修复 + 港股上行概率直取 sm701**：①`build_cli.py` AI 客户端块结束锚原为 `class App:`，把 GUI 专属 `_load_sm_brand_logo`/`_EmbedWin`（tk 引用）混入生成物致 import 期 NameError；改锚 `def _load_sm_brand_logo` 并加 `tk.`/ImageTk 残留检查；②港股 sm701 接入时 T+1 上行概率取其 h1 概率（带概率日期标签），OHLC 区间仍 analog，A股不受影响；`APP_VERSION=7.5.33`，`stock_predict.py` 重新生成；3.2 节与 README/CHANGELOG 同步 |
 | **v7.5.31**<br>（2026-12-05） | **自动画线优化（上网学习 LuxAlgo/Metrify/EXCAVO/MQL5 R² 方法 + 200只 walk-forward 消融验证）**：①漏转折补点（zigzag 同类枢轴间反向极值，守住率 +1.0pp 两样本稳健，默认开）；②破位幽灵线——近15根内有效破位的优质趋势线虚线保留+角色反转（支撑→压力）+破位日放量/缩量 warning 标注；③周线 HTF 枢轴与贴合度/R²/影线刺穿评分+OLS双拟合实现但消融不稳健/略负→默认关（use_htf/use_missed/use_fit 开关保留）；验证框架 `backtests/backtest_autolines.py`（截断 t=n-20 严格样本外：水平位守住率+趋势线外推尊重率+幽灵线反转尊重率），基线快照 autolines_baseline.py；最终 200只：守住率 0.3812→0.3911、尊重率 0.7050→0.7080；`APP_VERSION=7.5.31`，`stock_predict.py` 重新生成；3.17 节与 CHANGELOG 同步 |
 | **v7.5.30**<br>（2026-12-05） | **排版重构**：①默认筹码峰/BOLL 收起、均线只开 MA5/20/60；②五大指数并入左侧「今日行业」面板顶部（修复 v7.5.29 指数条与分隔条 grid 行冲突；指数刷新走 `_run_rt` 实时池）；③设置内嵌右侧栏——`_EmbedWin` Frame 适配器伪装 Toplevel API，1900 行设置代码零改动复用，设置页右栏自动加宽≤900px，保存/关闭销毁面板切回预测参考（小屏保留独立窗口）；④工具栏删根数/副图/分时指标下拉与 MA/BOLL/筹码打钩——右键副图=指标切换菜单（日K13/分时6），右键主图单击=显示开关菜单（拖拽≥3px 仍为画线）；`APP_VERSION=7.5.30`，`stock_predict.py` 重新生成；3.13 节与 README/CHANGELOG 同步 |
