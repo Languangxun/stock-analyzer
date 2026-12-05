@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.32"
+APP_VERSION = "7.5.33"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -13357,6 +13357,15 @@ def _run_ablation_body(full, rows, idx_rows=None, progress=None):
 
 # ================= 分析 =================
 
+def _up_prob_tag(tp):
+    """v7.5.33：上行概率来源标签（港股 sm701 直取时带概率日期）；analog 口径空串。"""
+    src = (tp or {}).get("prob_source")
+    if not src:
+        return ""
+    d = ((tp or {}).get("prob_date") or "")[5:]
+    return f"({src}" + (f"·{d}" if d else "") + ")"
+
+
 def _fusion_prediction(o_today, pre_open, live, levels,
                        lim=None, prev_close=None):
     """三级融合。盘中用open->close分布；盘前/收盘后用close->next-close分布。
@@ -14175,6 +14184,27 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         sel_algo = "composite"
         sel_mode = CFG.RISK_MODE
         rp = CFG.risk_params()
+    # ---- v7.5.33：港股上行概率直取 sm701（用户口径）----
+    # 港股 T+1 上行概率不再用 analog 样本融合：sm701 接入可用时取其 h1
+    # 概率（历史落盘+实时复算，与买卖点同口径）；OHLC 分位区间仍为 analog
+    # 参考。prob_source/prob_date 供展示侧标注来源与概率日期（模型换版
+    # 复算未接通时概率停在落盘末日，日期标签可见）。缺概率/开关关→保持
+    # analog 口径不变。A股/其它市场不受影响。
+    if mk == "hk" and _sm701_strategy_usable("hk"):
+        try:
+            _hk_probs = sm701_prob_map(
+                full, [r.get("date") for r in disp_rows[-10:]])
+            _hk_last = disp_rows[-1]["date"]
+            _hk_d = max((d for d in _hk_probs if d and d <= _hk_last),
+                        default=None)
+            if _hk_d is not None:
+                t_pred["up_prob"] = float(_hk_probs[_hk_d])
+                t_pred["prob_source"] = "sm701"
+                t_pred["prob_date"] = _hk_d
+                if multi_pred:
+                    multi_pred[0]["up_prob"] = t_pred["up_prob"]
+        except Exception:
+            log.exception("港股 sm701 上行概率读取失败(保持 analog)")
     # ---- auto 风险偏好（v7.3.1）：大盘 BOLL 带内位置三等分动态解析 ----
     # 覆盖交易层参数与 sel_mode（信号兜底/异动覆盖跟随解析档）；算法仍来自
     # 消融缓存（缓存档=选股参考）。选用 hd auto 时消融选型环节不变，
@@ -14446,12 +14476,14 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
             else:
                 items.append(("ADX", 0, f"ADX={a_i:.0f} 无趋势震荡"))
         up_p = t_pred["up_prob"]
+        _up_lab = "sm701预测" if t_pred.get("prob_source") == "sm701" \
+            else "统计预测"
         if up_p >= 0.55:
-            items.append(("统计预测", 1, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, 1, f"上行概率{up_p*100:.0f}%"))
         elif up_p <= 0.45:
-            items.append(("统计预测", -1, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, -1, f"上行概率{up_p*100:.0f}%"))
         else:
-            items.append(("统计预测", 0, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, 0, f"上行概率{up_p*100:.0f}%"))
         # 多日预测趋势评估
         if multi_pred and len(multi_pred) >= 3:
             short_trend = multi_pred[2]["cum_cl"] if len(multi_pred) >= 3 else 0
@@ -19800,6 +19832,8 @@ def _ai_tool_prediction(ctx, args):
         "next_label": res.get("next_label"),
         "today_close": tp.get("cl"),
         "today_up_prob": tp.get("up_prob"),
+        "today_up_prob_source": tp.get("prob_source"),
+        "today_up_prob_date": tp.get("prob_date"),
         "next_day": res.get("pred"),
         "t5": res.get("t5_pred"),
         "multi_day_note": ("最高/最低为 1..N 日路径累计 P75/P25；"
@@ -20668,103 +20702,6 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             })
     return last or "（工具调用轮次已达上限，请重试。）", ""
 
-
-def _load_sm_brand_logo(master, width=560):
-    """加载外接 sm70x 品牌图（仅在关于页检测到外接模型时调用）。
-
-    优先仓库/客户端包 `assets/smlogo.png`，其次桌面同名图；有 Pillow 时
-    高质量缩放，无 Pillow 时用 Tk `subsample` 兜底。失败返回 None，
-    绝不阻断设置窗打开。
-    """
-    here = os.path.dirname(os.path.abspath(__file__))
-    home = os.path.expanduser("~")
-    paths = [
-        os.path.join(here, "assets", "smlogo.png"),
-        os.path.join(desktop_dir(), "smlogo.png"),
-        os.path.join(home, "桌面", "smlogo.png"),
-        os.path.join(home, "Desktop", "smlogo.png"),
-        os.path.join(home, "图片", "smlogo.png"),
-        os.path.join(home, "Pictures", "smlogo.png"),
-    ]
-    path = next((p for p in paths if os.path.isfile(p)), "")
-    if not path:
-        return None
-    try:
-        from PIL import Image, ImageTk
-        im = Image.open(path).convert("RGB")
-        if im.width > width:
-            im = im.resize(
-                (width, max(1, int(im.height * width / im.width))),
-                Image.LANCZOS)
-        return ImageTk.PhotoImage(im, master=master)
-    except Exception:
-        log.debug("品牌图 Pillow 加载失败，回落 Tk PhotoImage", exc_info=True)
-    try:
-        img = tk.PhotoImage(master=master, file=path)
-        factor = max(1, int(round(img.width() / float(width))))
-        if factor > 1:
-            img = img.subsample(factor, factor)
-        return img
-    except Exception:
-        log.debug("品牌图加载失败（忽略）", exc_info=True)
-        return None
-
-
-class _EmbedWin(tk.Frame):
-    """设置嵌入容器（v7.5.30）：伪装 Toplevel 窗口 API（title/geometry/
-    transient 等空操作），让既有设置构建代码零改动嵌入右侧栏；
-    destroy()=关闭面板并切回预测参考。"""
-
-    def __init__(self, master, app):
-        super().__init__(master, bg=DARK_BG)
-        self._app = app
-
-    def title(self, *a):
-        pass
-
-    def geometry(self, *a):
-        pass
-
-    def transient(self, *a):
-        pass
-
-    def resizable(self, *a):
-        pass
-
-    def minsize(self, *a):
-        pass
-
-    def maxsize(self, *a):
-        pass
-
-    def attributes(self, *a):
-        pass
-
-    def protocol(self, *a):
-        pass
-
-    def iconphoto(self, *a):
-        pass
-
-    def lift(self, *a):
-        pass
-
-    def deiconify(self, *a):
-        pass
-
-    def focus_force(self, *a):
-        pass
-
-    def destroy(self):
-        app = self._app
-        try:
-            app._rt_panels.pop("设置", None)
-            if getattr(app, "_rt_choice", "") == "设置":
-                app._switch_rt("预测参考")
-        except Exception:
-            pass
-        super().destroy()
-
 # ==================== 以下为 CLI 专属 ====================
 
 def build_payload(full, res):
@@ -21364,7 +21301,7 @@ def main():
     print(f"{'分位':<6}{'收盘':>10}{'最高':>10}{'最低':>10}")
     for p in (10, 25, 50, 75, 90):
         print(f"P{p:<5}{tp['cl'][p]:>10.2f}{tp['hi'][p]:>10.2f}{tp['lo'][p]:>10.2f}")
-    print(f"开盘->收盘 上行概率 {tp['up_prob']*100:.0f}%   "
+    print(f"开盘->收盘 上行概率 {tp['up_prob']*100:.0f}%{_up_prob_tag(tp)}   "
           f"有效样本 {res['src_n']}/{len(res['samples'])}"
           f"（{res['filter_note']}）")
     lv = res.get("levels") or []
@@ -21387,7 +21324,9 @@ def main():
     multi = res.get("multi_pred")
     if multi:
         print("-" * 68)
-        print("多日预测趋势（基于相似样本统计分布）")
+        print("多日预测趋势（基于相似样本统计分布"
+              + ("，T+1上行概率取sm701" if tp.get("prob_source") else "")
+              + "）")
         print(f"{'周期':<8}{'收盘预测':>10}{'最高预测':>10}{'最低预测':>10}{'上行概率':>10}{'累计涨跌':>10}")
         for mp in multi:
             print(f"{mp['label']:<8}"

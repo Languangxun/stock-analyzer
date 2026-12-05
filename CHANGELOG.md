@@ -5,6 +5,19 @@
 
 ## 版本历史
 
+> **v7.5.33：CLI 生成物 import 回归修复 + 港股上行概率直取 sm701（2026-12-05）**：
+> ①`stock_predict.py` import 期 NameError（`tk` 未定义）根因——`build_cli.py`
+> AI 客户端块结束锚为 `class App:`，把 GUI 专属 `_load_sm_brand_logo`/
+> `_EmbedWin`（v7.5.30 排版重构引入）吞进算法块；改锚首个 GUI 专属符号
+> `def _load_sm_brand_logo`，并加 `tk.`/ImageTk 残留检查防回归；重新生成物
+> 通过 py_compile 与离线预测实测。②用户口径：港股 T+1 上行概率不再走 analog
+> 融合——sm701 接入时取其 h1 概率（与买卖点同口径），多日表 T+1 行同步覆盖；
+> 展示附 `(sm701·MM-DD)` 概率日期标签（模型换版复算未接通时概率停在落盘
+> 末日，标签可见）；OHLC 分位区间/T+5/T+2 起仍 analog 并注明；缺概率/开关关
+> 回退 analog；A股与其它市场零改动。实测 hk00700 上行概率 47%(sm701·11-06)、
+> sh600519 40%(analog) 不变；GUI 冒烟 errors: []；开源检查通过；
+> `APP_VERSION=7.5.33`，`stock_predict.py` 重新生成。
+
 > **许可证变更：MIT → AGPL-3.0（2026-12-05）**：`LICENSE` 替换为 GNU Affero
 > General Public License v3.0 官方全文（保留 Copyright (C) 2026
 > monologue-github 署名）；README「许可证」小节同步更新并补充网络服务

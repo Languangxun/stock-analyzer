@@ -521,6 +521,11 @@ Yahoo——备用源全保留，任一级失败自动落下一级（达实与接
 `_fusion_prediction` 把预测**价位**钳到 昨收±lim（live 真实高低扩展后再钳价不破坏只拉宽语义），
 `_multi_day_prediction` 把**单日收益**逐日钳 ±lim（幽灵 K 线为一日 bar，累计路径自然合法）。
 P50/上行概率/回测口径零改动——仅砍掉物理上不可能的尾部。
+**港股上行概率直取 sm701（v7.5.33）**：`mk=="hk"` 且 `_sm701_strategy_usable("hk")`
+时，`_analyze_body` 用 `sm701_prob_map` 的 h1 概率（≤末根 bar 的最近概率日）覆盖
+`t_pred["up_prob"]` 与 `multi_pred` 的 T+1 行，记 `prob_source="sm701"`/`prob_date`；
+展示侧 `_up_prob_tag` 附 `(sm701·MM-DD)` 标签，多日表头/T+5 注明 analog。
+OHLC 分位区间仍为 analog 参考；缺概率/开关关保持 analog 口径；A股/其它市场零改动。
 
 ### 3.3 打分体系（两个打分器，别混淆）
 
@@ -1703,6 +1708,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.33**<br>（2026-12-05） | **CLI 生成物 import 回归修复 + 港股上行概率直取 sm701**：①`build_cli.py` AI 客户端块结束锚原为 `class App:`，把 GUI 专属 `_load_sm_brand_logo`/`_EmbedWin`（tk 引用）混入生成物致 import 期 NameError；改锚 `def _load_sm_brand_logo` 并加 `tk.`/ImageTk 残留检查；②港股 sm701 接入时 T+1 上行概率取其 h1 概率（带概率日期标签），OHLC 区间仍 analog，A股不受影响；`APP_VERSION=7.5.33`，`stock_predict.py` 重新生成；3.2 节与 README/CHANGELOG 同步 |
 | **v7.5.31**<br>（2026-12-05） | **自动画线优化（上网学习 LuxAlgo/Metrify/EXCAVO/MQL5 R² 方法 + 200只 walk-forward 消融验证）**：①漏转折补点（zigzag 同类枢轴间反向极值，守住率 +1.0pp 两样本稳健，默认开）；②破位幽灵线——近15根内有效破位的优质趋势线虚线保留+角色反转（支撑→压力）+破位日放量/缩量 warning 标注；③周线 HTF 枢轴与贴合度/R²/影线刺穿评分+OLS双拟合实现但消融不稳健/略负→默认关（use_htf/use_missed/use_fit 开关保留）；验证框架 `backtests/backtest_autolines.py`（截断 t=n-20 严格样本外：水平位守住率+趋势线外推尊重率+幽灵线反转尊重率），基线快照 autolines_baseline.py；最终 200只：守住率 0.3812→0.3911、尊重率 0.7050→0.7080；`APP_VERSION=7.5.31`，`stock_predict.py` 重新生成；3.17 节与 CHANGELOG 同步 |
 | **v7.5.30**<br>（2026-12-05） | **排版重构**：①默认筹码峰/BOLL 收起、均线只开 MA5/20/60；②五大指数并入左侧「今日行业」面板顶部（修复 v7.5.29 指数条与分隔条 grid 行冲突；指数刷新走 `_run_rt` 实时池）；③设置内嵌右侧栏——`_EmbedWin` Frame 适配器伪装 Toplevel API，1900 行设置代码零改动复用，设置页右栏自动加宽≤900px，保存/关闭销毁面板切回预测参考（小屏保留独立窗口）；④工具栏删根数/副图/分时指标下拉与 MA/BOLL/筹码打钩——右键副图=指标切换菜单（日K13/分时6），右键主图单击=显示开关菜单（拖拽≥3px 仍为画线）；`APP_VERSION=7.5.30`，`stock_predict.py` 重新生成；3.13 节与 README/CHANGELOG 同步 |
 | **v7.5.29**<br>（2026-12-05） | **面板可调可折叠 + 分时指标 + 加密1分K实时修复 + 网格背景 + sm703 路由**：①图表区 5 行 grid + 拖拽分隔条 1:1 调高（minsize+weight+画布请求高三同步）/双击折叠副图；自选池/右侧栏横向分隔条调宽/双击折叠自选池；尺寸持久化 [ui] panel_h/wf_width/rt_width；②分时指标下拉 MACD/KDJ/RSI/ADX/CCI/WR（完整窗口算再切片，量比保留下区）；③加密1分K不动根因=_BG_EX 2 worker 被启动慢网络任务占满→新增实时专用池 _RT_EX（tick/分时/盘口），_BG_EX 提 4；加密1分默认 240 根视野；降级缓存标 stale+状态栏警示；④主图/量图/副图日期刻度处加纵向网格线（GRID_C 虚线）；⑤sm703 裸模型名经聚合缓存自动路由到本地 Ollama（此前发往主接口报模型不存在），AI 侧栏启动后台聚合模型；`APP_VERSION=7.5.29`，`stock_predict.py` 重新生成；3.13 节与 README/CHANGELOG 同步 |

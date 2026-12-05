@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.32"
+APP_VERSION = "7.5.33"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -13335,6 +13335,15 @@ def _run_ablation_body(full, rows, idx_rows=None, progress=None):
 
 # ================= 分析 =================
 
+def _up_prob_tag(tp):
+    """v7.5.33：上行概率来源标签（港股 sm701 直取时带概率日期）；analog 口径空串。"""
+    src = (tp or {}).get("prob_source")
+    if not src:
+        return ""
+    d = ((tp or {}).get("prob_date") or "")[5:]
+    return f"({src}" + (f"·{d}" if d else "") + ")"
+
+
 def _fusion_prediction(o_today, pre_open, live, levels,
                        lim=None, prev_close=None):
     """三级融合。盘中用open->close分布；盘前/收盘后用close->next-close分布。
@@ -14153,6 +14162,27 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         sel_algo = "composite"
         sel_mode = CFG.RISK_MODE
         rp = CFG.risk_params()
+    # ---- v7.5.33：港股上行概率直取 sm701（用户口径）----
+    # 港股 T+1 上行概率不再用 analog 样本融合：sm701 接入可用时取其 h1
+    # 概率（历史落盘+实时复算，与买卖点同口径）；OHLC 分位区间仍为 analog
+    # 参考。prob_source/prob_date 供展示侧标注来源与概率日期（模型换版
+    # 复算未接通时概率停在落盘末日，日期标签可见）。缺概率/开关关→保持
+    # analog 口径不变。A股/其它市场不受影响。
+    if mk == "hk" and _sm701_strategy_usable("hk"):
+        try:
+            _hk_probs = sm701_prob_map(
+                full, [r.get("date") for r in disp_rows[-10:]])
+            _hk_last = disp_rows[-1]["date"]
+            _hk_d = max((d for d in _hk_probs if d and d <= _hk_last),
+                        default=None)
+            if _hk_d is not None:
+                t_pred["up_prob"] = float(_hk_probs[_hk_d])
+                t_pred["prob_source"] = "sm701"
+                t_pred["prob_date"] = _hk_d
+                if multi_pred:
+                    multi_pred[0]["up_prob"] = t_pred["up_prob"]
+        except Exception:
+            log.exception("港股 sm701 上行概率读取失败(保持 analog)")
     # ---- auto 风险偏好（v7.3.1）：大盘 BOLL 带内位置三等分动态解析 ----
     # 覆盖交易层参数与 sel_mode（信号兜底/异动覆盖跟随解析档）；算法仍来自
     # 消融缓存（缓存档=选股参考）。选用 hd auto 时消融选型环节不变，
@@ -14424,12 +14454,14 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
             else:
                 items.append(("ADX", 0, f"ADX={a_i:.0f} 无趋势震荡"))
         up_p = t_pred["up_prob"]
+        _up_lab = "sm701预测" if t_pred.get("prob_source") == "sm701" \
+            else "统计预测"
         if up_p >= 0.55:
-            items.append(("统计预测", 1, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, 1, f"上行概率{up_p*100:.0f}%"))
         elif up_p <= 0.45:
-            items.append(("统计预测", -1, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, -1, f"上行概率{up_p*100:.0f}%"))
         else:
-            items.append(("统计预测", 0, f"上行概率{up_p*100:.0f}%"))
+            items.append((_up_lab, 0, f"上行概率{up_p*100:.0f}%"))
         # 多日预测趋势评估
         if multi_pred and len(multi_pred) >= 3:
             short_trend = multi_pred[2]["cum_cl"] if len(multi_pred) >= 3 else 0
@@ -19928,6 +19960,8 @@ def _ai_tool_prediction(ctx, args):
         "next_label": res.get("next_label"),
         "today_close": tp.get("cl"),
         "today_up_prob": tp.get("up_prob"),
+        "today_up_prob_source": tp.get("prob_source"),
+        "today_up_prob_date": tp.get("prob_date"),
         "next_day": res.get("pred"),
         "t5": res.get("t5_pred"),
         "multi_day_note": ("最高/最低为 1..N 日路径累计 P75/P25；"
@@ -29073,7 +29107,7 @@ class App:
         for p in (10, 25, 50, 75, 90):
             L.append(f"P{p}: 收盘{tp['cl'][p]:.2f} 最高{tp['hi'][p]:.2f} "
                      f"最低{tp['lo'][p]:.2f}")
-        L.append(f"开盘->收盘 上行概率 {tp['up_prob']*100:.0f}%   "
+        L.append(f"开盘->收盘 上行概率 {tp['up_prob']*100:.0f}%{_up_prob_tag(tp)}   "
                  f"有效样本 {res['src_n']}/{len(res['samples'])}"
                  f"（{res['filter_note']}）")
 
@@ -29085,7 +29119,8 @@ class App:
             L.append(f"P10 {c5[10]:.2f} | P25 {c5[25]:.2f} | "
                      f"P50 {c5[50]:.2f} | P75 {c5[75]:.2f} | "
                      f"P90 {c5[90]:.2f}")
-            L.append(f"5日上行概率 {t5['up_prob']*100:.0f}%")
+            L.append(f"5日上行概率 {t5['up_prob']*100:.0f}%"
+                     f"{'(analog)' if tp.get('prob_source') else ''}")
         
         # 置信度信息
         confidence = tp.get("confidence")
@@ -29202,7 +29237,7 @@ class App:
           f"[锚定{res.get('anchor', '今开')}]")
         for pp in (10, 50, 90):
             p(f"  P{pp}: 收{tp['cl'][pp]:.2f} 高{tp['hi'][pp]:.2f} 低{tp['lo'][pp]:.2f}")
-        p(f"  上行概率 {tp['up_prob']*100:.0f}%  "
+        p(f"  上行概率 {tp['up_prob']*100:.0f}%{_up_prob_tag(tp)}  "
           f"样本{res['src_n']}/{len(res['samples'])}")
 
         # T+5 累计预测
@@ -29210,7 +29245,8 @@ class App:
         if t5:
             c5 = t5["cl"]
             tag(f"  T+5: P50 {c5[50]:.2f}  区间 {c5[25]:.2f}~{c5[75]:.2f}  "
-                f"上行{t5['up_prob']*100:.0f}%", PRED_C)
+                f"上行{t5['up_prob']*100:.0f}%"
+                f"{'(analog)' if tp.get('prob_source') else ''}", PRED_C)
         
         # 置信度显示
         confidence = tp.get("confidence")
@@ -29320,7 +29356,9 @@ class App:
         # 多日预测
         multi = res.get("multi_pred")
         if multi:
-            p("■ 多日预测趋势")
+            p("■ 多日预测趋势"
+              + ("（T+1上行概率取sm701，其余analog）"
+                 if tp.get("prob_source") else ""))
             p("  （最高/最低=1..N日路径累计 P75/P25，非单日振幅）")
             p(f"{'周期':<8}{'收盘预测':>8}{'最高预测':>8}{'最低预测':>8}{'上行概率':>8}{'累计涨跌':>8}")
             for mp in multi:
@@ -30113,9 +30151,10 @@ class App:
             f"ADX/DMI({INDP("ADX_N")}): ADX={f1(last(ind['adx']))} "
             f"+DI={f1(last(ind['pdi']))} -DI={f1(last(ind['mdi']))}"
             f"（ADX≥25强趋势 / <{INDP("ADX_TH")}震荡，DI方向即趋势方向）\n\n"
-            f"历史形态统计预测(锚定{res.get('anchor', '今开')})：\n"
+            f"历史形态统计预测(锚定{res.get('anchor', '今开')}"
+            f"{_up_prob_tag(tp) and '·上行概率取sm701'})：\n"
             f"今日收盘 P50={tp['cl'][50]:.2f}(P10 {tp['cl'][10]:.2f}/"
-            f"P90 {tp['cl'][90]:.2f}) 上行概率{tp['up_prob']*100:.0f}%\n"
+            f"P90 {tp['cl'][90]:.2f}) 上行概率{tp['up_prob']*100:.0f}%{_up_prob_tag(tp)}\n"
             f"{res.get('next_label', '次日(T+1)')}预测 开{pred['open']:.2f} 收{pred['close']:.2f} "
             f"高{pred['high']:.2f} 低{pred['low']:.2f}\n"
             f"相似样本{len(sm)}个：次日平均{avg_t1:+.2f}%"

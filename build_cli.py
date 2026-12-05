@@ -125,9 +125,13 @@ def extract_cache_block(gui_src):
 
 def extract_algo_block(gui_src):
     """算法主体：QT_URL 起，slice_view 前止；并入 AI 客户端块
-    （deepseek_chat 起，class App 前止，供 CLI --ai 急救与模型列表使用）。"""
+    （deepseek_chat 起，GUI 专属 _load_sm_brand_logo 前止，供 CLI --ai
+    急救与模型列表使用）。v7.5.33：结束锚原为 class App:，会把
+    _load_sm_brand_logo/_EmbedWin 等 GUI 段（tk 引用）混入生成物导致
+    import 期 NameError，改用首个 GUI 专属符号作锚。"""
     block = extract(gui_src, "QT_URL = ", "def slice_view")
-    ai = extract(gui_src, "# ================= AI 客户端", "class App:")
+    ai = extract(gui_src, "# ================= AI 客户端",
+                 "def _load_sm_brand_logo")
     return block + "\n\n" + ai
 
 
@@ -161,6 +165,9 @@ def main():
     # 算法块里不应有 tkinter 残留
     if "tkinter" in algo_block:
         raise SystemExit("算法块混入了 tkinter 代码")
+    # v7.5.33：tk./ImageTk 引用同样属 GUI（import 期 NameError 回归防护）
+    if re.search(r"\btk\.|ImageTk", algo_block):
+        raise SystemExit("算法块混入了 tk/ImageTk GUI 代码")
 
     cli_tail = extract_cli_tail(old_cli)
 
