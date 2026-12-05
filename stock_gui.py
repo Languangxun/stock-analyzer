@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.31"
+APP_VERSION = "7.5.32"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -3088,6 +3088,10 @@ def _fetch_quant_live(full):
                     "SELECT close FROM daily_bars WHERE code=? "
                     "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
             prev = float(r[0]) if r else 0.0
+            # v7.5.32：库内为后复权价，×adjust.k 还原展示价（与报价同量纲）
+            _k = _get_adjust(full)
+            if _k and _k > 0:
+                prev *= _k
         except Exception:
             prev = 0.0
     return {"name": d.get("name") or "", "price": float(d["last"]),
@@ -26149,7 +26153,16 @@ class App:
         如 sz000827 *ST长兴 2005 退市后现价为同代码基金）。"""
         res = self.res
         q = q or res["quote"]
-        chg = (q["price"] / res["prev_close"] - 1) * 100
+        # v7.5.32：涨跌幅/昨收改用**快照自身的昨收**——收盘后/盘前快照属于
+        # 上一交易日，而 res["prev_close"] 是「下一交易日预测锚定的昨收」
+        # （=末bar收盘），拿它算 chg 会恒显 +0.00%（换手旁涨跌幅异常）。
+        # 盘中实时 bar 仍用 res 锚定（加密 UTC 昨收等口径以本地库为准）。
+        _qprev = q.get("prev_close") or 0
+        if res.get("has_live") or not _qprev:
+            _base = res["prev_close"]
+        else:
+            _base = _qprev
+        chg = (q["price"] / _base - 1) * 100 if _base else 0.0
         head = f"{q['name']} ({res['full_code']})"
         if res.get("industry"):
             head += f" [{res['industry']}]"
@@ -26169,17 +26182,17 @@ class App:
             tail = ""
         if res.get("pre_open"):
             self.info_var.set(
-                f"{head}  昨收{res['prev_close']:.2f}  "
+                f"{head}  昨收{_base:.2f}  "
                 f"现价{q['price']:.2f}({chg:+.2f}%){_to_txt}  快照{q['time']}"
                 + tail)
         elif res.get("stale_snap"):
             self.info_var.set(
-                f"{head}  昨收{res['prev_close']:.2f} "
+                f"{head}  昨收{_base:.2f} "
                 f"最近开{_ai_tool_f(q.get('open'))}  收盘{q['price']:.2f}({chg:+.2f}%)"
                 f"{_to_txt}  快照{q['time']}（非今日）" + tail)
         else:
             self.info_var.set(
-                f"{head}  昨收{res['prev_close']:.2f} "
+                f"{head}  昨收{_base:.2f} "
                 f"今开{_ai_tool_f(q.get('open'))}(缺口{res['gap_today']:+.2f}%) "
                 f"现价{q['price']:.2f}({chg:+.2f}%){_to_txt}  快照{q['time']}"
                 + ("  [含盘中实时bar]" if res["has_live"] else "") + tail)
@@ -29036,8 +29049,13 @@ class App:
             L.append(f"信号口径: {res['band_algo']}")
         L.append("=" * 64)
         _ind_txt = res.get("industry") or "行业未知"
+        # v7.5.32：与顶栏同口径——非盘中快照用快照自身昨收（res.prev_close
+        # 是下一交易日预测锚，收盘后会等于现价，显示误导）
+        _qprev = q.get("prev_close") or 0
+        _base = res["prev_close"] if (res.get("has_live") or not _qprev) \
+            else _qprev
         L.append(f"{q['name']} ({res['full_code']}) [{_ind_txt}]  "
-                 f"快照 {q['time']}  昨收 {res['prev_close']:.2f}")
+                 f"快照 {q['time']}  昨收 {_base:.2f}")
         _to = res.get("turnover")
         _to_txt = (f"  换手 {_to:.2f}%" if _to is not None else "")
         L.append(f"今开 {_ai_tool_f(q.get('open'))} (缺口 {res['gap_today']:+.2f}%)  "

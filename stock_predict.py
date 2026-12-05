@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.31"
+APP_VERSION = "7.5.32"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -3108,6 +3108,10 @@ def _fetch_quant_live(full):
                     "SELECT close FROM daily_bars WHERE code=? "
                     "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
             prev = float(r[0]) if r else 0.0
+            # v7.5.32：库内为后复权价，×adjust.k 还原展示价（与报价同量纲）
+            _k = _get_adjust(full)
+            if _k and _k > 0:
+                prev *= _k
         except Exception:
             prev = 0.0
     return {"name": d.get("name") or "", "price": float(d["last"]),
