@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.23"
+APP_VERSION = "7.5.29"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -267,7 +267,11 @@ _STATE_LOCK = threading.RLock()
 
 # 共享线程池：预取/分析/后台任务复用，避免每次新建线程池开销
 _SHARED_EX = ThreadPoolExecutor(max_workers=8, thread_name_prefix="data")
-_BG_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg")
+_BG_EX = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bg")
+# v7.5.29：实时通道专用池——行情 tick/分时/盘口不与批量任务（代码表预热/
+# 板块排行等慢网络重试）抢同一个池。此前 max_workers=2 被启动期网络任务
+# 占满，加密 1 分钟K的刷新任务排队几十秒不执行 → 图表「不会动」。
+_RT_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rt")
 
 
 class CFG:
@@ -295,6 +299,9 @@ class CFG:
     DYN_W_WARMUP = 60                   # 质量系数完全生效所需已判定样本数
     DYN_W_MIN = 0.3                     # 权重倍数下限
     DYN_W_MAX = 3.0                     # 权重倍数上限
+    # ---- 多市场实时K线（v7.5.27）：quant /api/live + 本机源并行竞速，
+    # 交易时段 3 秒级快照更新实时bar（TradingView 式）；ini live_chart=0 关。
+    LIVE_CHART = True
     # ---- 指标计算参数（v6.3.2 起可调；ini [inds] 持久化，设置→指标参数）----
     # 作用于分析页指标/买卖点打分/消融/逐股回测；改动后需重新分析生效。
     # 范围：快线2-60 / 慢线3-120 / 信号2-60；KDJ 2-60/2-20/2-20；
@@ -529,8 +536,10 @@ class CFG:
     # 各技术维度在信号打分中的权重（1.0=标准；<1 降权、>1 升权）
     IND_W = {
         "MACD": 1.1,        # 趋势主指标，加权
-        "KDJ": 0.9,         # 摆动指标，略降权（横盘易钝化）
-        "RSI": 0.9,         # 同上
+        "KDJ": 0.0,         # v7.5.26 剔除：800只×三档回测（composite_opt），
+                            # 训练PF 1.36→1.49(稳健)/1.39→1.44(激进)、回撤更小，
+                            # 验证段三档配对均净胜（422/376、425/373、410/388）
+        "RSI": 0.9,         # 摆动指标；消融口径 v7.5.26 起动量（见 _composite_signals）
         "量价": 1.0,
         "MA20": 1.0,
         "MA趋势": 1.4,      # MA20/60趋势状态（IC 0.228 最强规则信号；v7.0 升权并并入买卖点）
@@ -742,6 +751,9 @@ def _load_predict_cfg():
         # 多维评分动态权重开关（v6.6.5）：0=回静态 IND_W（历史口径复现）
         CFG.DYN_WEIGHTS = bool(gi("dyn_weights",
                                   1 if CFG.DYN_WEIGHTS else 0, 0, 1))
+        # 多市场实时K线开关（v7.5.27）：0=回 60 秒快照（不跑 quant live）
+        CFG.LIVE_CHART = bool(gi("live_chart",
+                                 1 if CFG.LIVE_CHART else 0, 0, 1))
         _av = cp.get("predict", "ablation_view",
                      fallback=getattr(CFG, "ABLATION_VIEW", "three"))
         CFG.ABLATION_VIEW = _av if _av in ("three", "all") else "three"
@@ -1310,6 +1322,125 @@ def _ai_tools_enabled() -> bool:
 def set_ai_tools(on: bool) -> None:
     """持久化「AI 按需工具取数」开关。"""
     _save_ai_conf(tools=on)
+
+
+# ---- v7.5.28 AI 多接口列表：任意添加/编辑/删除 OpenAI 兼容接口，
+# 模型下拉聚合**所有接口**的 /models；选择「接口名/模型ID」自动路由到
+# 对应接口（base+key），不再单接口写死。ini [ai_providers] list=JSON。----
+
+AI_PROVIDERS = []               # [{id,name,base_url,api_key,enabled}]
+AI_PROVIDER_ACTIVE = "main"     # 当前接口 id（base/key 镜像到 [deepseek]）
+_AI_PROV_CACHE = {"ts": 0.0, "labels": [], "map": {}}
+
+
+def _load_ai_providers():
+    """读 ini 接口列表；首次运行自动迁移 [deepseek] 主接口 + [ollama] 备选。"""
+    global AI_PROVIDERS, AI_PROVIDER_ACTIVE
+    raw = _ai_ini_get("ai_providers", "list", "")
+    if raw:
+        try:
+            AI_PROVIDERS = [p for p in json.loads(raw)
+                            if isinstance(p, dict) and p.get("base_url")]
+        except Exception:
+            AI_PROVIDERS = []
+    AI_PROVIDER_ACTIVE = _ai_ini_get("ai_providers", "active", "main")
+    if not AI_PROVIDERS:
+        AI_PROVIDERS = [{
+            "id": "main", "name": "主接口", "base_url": AI_BASE_URL,
+            "api_key": _ai_ini_get("deepseek", "api_key", ""),
+            "enabled": True}]
+        _fb_base = _ai_ini_get("ollama", "base_url", "")
+        if _fb_base:
+            AI_PROVIDERS.append({
+                "id": "fallback", "name": "Ollama备选",
+                "base_url": _fb_base,
+                "api_key": _ai_ini_get("ollama", "api_key", ""),
+                "enabled": _ai_ini_get("ollama", "enabled", "1") != "0"})
+        _save_ai_providers()
+    if not any(p.get("id") == AI_PROVIDER_ACTIVE for p in AI_PROVIDERS):
+        AI_PROVIDER_ACTIVE = AI_PROVIDERS[0]["id"]
+
+
+def _save_ai_providers():
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(INI_PATH, encoding="utf-8")
+        if not cp.has_section("ai_providers"):
+            cp.add_section("ai_providers")
+        cp.set("ai_providers", "list",
+               json.dumps(AI_PROVIDERS, ensure_ascii=False))
+        cp.set("ai_providers", "active", AI_PROVIDER_ACTIVE)
+        with open(INI_PATH, "w", encoding="utf-8") as f:
+            cp.write(f)
+    except Exception:
+        log.exception("保存AI接口列表失败")
+
+
+def _ai_provider(pid):
+    return next((p for p in AI_PROVIDERS if p.get("id") == pid), None)
+
+
+def _ai_route_for_model(model):
+    """模型串路由：'接口名/模型ID' → (base, key, 模型ID, True)；
+    无前缀/前缀不匹配任何接口 → 当前活动接口 (AI_BASE_URL, get_ai_key(),
+    原串, False)。模型ID本身含 '/'（如 meta-llama/…）不误判。
+    v7.5.29：裸模型ID经聚合缓存自动解析——唯一命中某接口时路由过去
+    （如 sm703:latest 只在本地 Ollama，此前被发往主接口报模型不存在）；
+    命中的是活动接口自身时保持非路由（保留失败自动切备选行为）。"""
+    m = (model or "").strip()
+    if "/" in m:
+        pname, mid = m.split("/", 1)
+        p = next((p for p in AI_PROVIDERS
+                  if p.get("name") == pname and mid), None)
+        if p:
+            return (_normalize_ai_base(p["base_url"]),
+                    (p.get("api_key") or "").strip(), mid, True)
+    if m:
+        hits = [p for p in AI_PROVIDERS
+                if m in (_AI_PROV_CACHE["map"].get(p.get("id")) or [])]
+        if len(hits) == 1 and hits[0].get("id") != AI_PROVIDER_ACTIVE:
+            p = hits[0]
+            return (_normalize_ai_base(p["base_url"]),
+                    (p.get("api_key") or "").strip(), m, True)
+    return AI_BASE_URL, get_ai_key(), m or AI_MODEL, False
+
+
+def fetch_all_provider_models(force=False, timeout=15):
+    """聚合所有启用接口的 /models → ['接口名/模型ID', ...]（10分钟缓存，
+    并行拉取；单接口失败不影响其它）。活动接口的裸模型ID也保留（兼容）。"""
+    now = time.time()
+    if not force and now - _AI_PROV_CACHE["ts"] < 600 \
+            and _AI_PROV_CACHE["labels"]:
+        return list(_AI_PROV_CACHE["labels"])
+    from concurrent.futures import ThreadPoolExecutor
+    provs = [p for p in AI_PROVIDERS if p.get("enabled", True)]
+    if not provs:
+        return []
+
+    def _one(p):
+        try:
+            key = (p.get("api_key") or "").strip() or get_ai_key()
+            return p["id"], fetch_ai_models(key, p["base_url"], timeout)
+        except Exception:         # noqa: BLE001 - 单接口失败静默
+            return p["id"], []
+
+    mp = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(provs))) as ex:
+        for pid, models in ex.map(_one, provs):
+            mp[pid] = models
+    labels = []
+    for p in provs:
+        for m in mp.get(p["id"]) or []:
+            labels.append(f"{p['name']}/{m}")
+    act = _ai_provider(AI_PROVIDER_ACTIVE)
+    if act:
+        labels += [m for m in mp.get(act["id"]) or []]   # 裸ID兼容
+    labels = list(dict.fromkeys(labels))
+    _AI_PROV_CACHE.update(ts=now, labels=labels, map=mp)
+    return labels
+
+
+_load_ai_providers()
 
 
 # ================= 荐股权限（板块/行业，供设置与荐股过滤共用） =================
@@ -2942,6 +3073,50 @@ def _fetch_quant(full, count=600, base=""):
     if len(out) < 5:
         raise RuntimeError(f"quant 返回K线不足 {qc}: {len(out)}")
     return out[-n:]
+
+
+def _fetch_quant_live(full):
+    """quant 机 /api/live 实时快照（v7.5.27 两机协同拉取）。
+
+    tailnet 单标的按需补拉（DB 快照 8s 内直回，开市过期则现拉上游），
+    返回本项目 quote 结构：crypto 的 time 用 **UTC**（与 _market_today/
+    日K UTC 口径一致），其余市场用北京 ts。prev 缺失（币安 24h ticker
+    无昨收）用本地日K库最近已完成收盘兜底。closed=闭市旧快照。"""
+    base = QUANT_URL.rstrip("/")
+    if not base:
+        raise RuntimeError("quant 源未配置")
+    qc = _quant_code(full)
+    if not qc:
+        raise RuntimeError(f"quant 不覆盖 {full}")
+    url = base + "/api/live?code=" + urllib.parse.quote(qc, safe=":")
+    d = json.loads(_http_get(url, retries=1, timeout=8))
+    if d.get("error") or not d.get("last"):
+        raise RuntimeError(f"quant live 空数据: {d.get('error') or 'no last'}")
+    mk = _market_of(full)
+    ts = d.get("ts_utc") if mk == "crypto" else d.get("ts")
+    try:
+        import datetime as _dt
+        tstr = _dt.datetime.fromisoformat(ts).strftime("%Y%m%d%H%M%S")
+    except (TypeError, ValueError):
+        tstr = time.strftime("%Y%m%d%H%M%S",
+                             time.gmtime() if mk == "crypto" else time.localtime())
+    prev = float(d.get("prev") or 0)
+    if prev <= 0:
+        try:
+            with db_conn() as conn:
+                r = conn.execute(
+                    "SELECT close FROM daily_bars WHERE code=? "
+                    "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
+            prev = float(r[0]) if r else 0.0
+        except Exception:
+            prev = 0.0
+    return {"name": d.get("name") or "", "price": float(d["last"]),
+            "prev_close": prev, "open": float(d.get("open") or 0),
+            "high": float(d.get("high") or 0),
+            "low": float(d.get("low") or 0),
+            "vol": float(d.get("volume") or 0),
+            "time": tstr, "market": mk,
+            "closed": bool(d.get("closed")), "src": "quant-live"}
 
 
 def _kline_builtin_defs():
@@ -5339,15 +5514,19 @@ def normalize_code(code):
             if p == "crypto" and body.isalnum():
                 return "crypto" + body
     # 当前市场模式下的无前缀输入（GUI 市场下拉切换后生效）
+    # v7.5.28：显式 sh/sz/bj 前缀不被市场模式吞掉（crypto 模式下
+    # sh601398 曾被包成 cryptosh601398 → 盘口/分析全走错市场）
+    _explicit_cn = code[:2] in ("sh", "sz", "bj") and code[2:].isdigit()
     mk = _CUR_MARKET[0]
     if mk == "hk" and code.isdigit() and 1 <= len(code) <= 5:
         return "hk" + code.zfill(5)
     if mk == "us" and code.isalnum() and not code.isdigit() \
-            and len(code) <= 6:
+            and len(code) <= 6 and not _explicit_cn:
         return "us" + code
     if mk == "futures" and code.isalnum() and 1 <= len(code) <= 3:
         return "fu" + code
-    if mk == "crypto" and 5 < len(code) <= 12 and code.isalnum():
+    if mk == "crypto" and 5 < len(code) <= 12 and code.isalnum() \
+            and not _explicit_cn:
         return "crypto" + code
     # 兼容 002241sz / sz.002241 / sh-600519 / 600519.SH 等变体
     if len(code) == 8 and code[-2:] in ("sh", "sz", "bj"):
@@ -5956,21 +6135,198 @@ def _order_book_sina(full):
     }
 
 
+# ---- v7.5.28 全市场盘口：加密/期货/港股/美股 ----
+
+def _ob_prev_from_db(full):
+    """昨收兜底：本地日K最近已完成收盘（depth 类源不带昨收）。"""
+    try:
+        with db_conn() as conn:
+            r = conn.execute(
+                "SELECT close FROM daily_bars WHERE code=? "
+                "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
+        return float(r[0]) if r else 0.0
+    except Exception:
+        return 0.0
+
+
+def _order_book_crypto(full):
+    """加密五档：币安公共 depth（vision 数据域优先，免 key），OKX 兜底。
+    现价=买一卖一中点；24hr ticker 补开高低/昨收（best-effort）。"""
+    sym = _binance_symbol(full)
+    last = None
+    d = None
+    for host in ("https://data-api.binance.vision", "https://api.binance.com"):
+        try:
+            d = json.loads(_http_get(
+                host + f"/api/v3/depth?symbol={sym}&limit=10",
+                retries=1, timeout=8))
+            if d.get("bids") or d.get("asks"):
+                break
+        except Exception as e:        # noqa: BLE001
+            last = e
+            d = None
+    src = "币安depth"
+    if not d:
+        # OKX 兜底：BTC-USDT 形式
+        inst = (sym[:-4] + "-USDT") if sym.endswith("USDT") else sym
+        try:
+            j = json.loads(_http_get(
+                "https://www.okx.com/api/v5/market/books?instId="
+                + inst + "&sz=5", retries=1, timeout=8))
+            dd = (j.get("data") or [{}])[0]
+            d = {"bids": dd.get("bids"), "asks": dd.get("asks")}
+            src = "OKXdepth"
+        except Exception as e:        # noqa: BLE001
+            raise RuntimeError(f"加密盘口全失败: {last or e}")
+    bids = [(float(p), float(v)) for p, v in (d.get("bids") or [])[:5]]
+    asks = [(float(p), float(v)) for p, v in (d.get("asks") or [])[:5]]
+    if not bids and not asks:
+        raise RuntimeError("加密盘口为空")
+    price = ((bids[0][0] + asks[0][0]) / 2 if bids and asks
+             else (bids or asks)[0][0])
+    open_px = high = low = prev = 0.0
+    try:
+        t = json.loads(_http_get(
+            "https://data-api.binance.vision/api/v3/ticker/24hr?symbol="
+            + sym, retries=1, timeout=6))
+        price = float(t.get("lastPrice") or price)
+        open_px = float(t.get("openPrice") or 0)
+        high = float(t.get("highPrice") or 0)
+        low = float(t.get("lowPrice") or 0)
+        prev = float(t.get("prevClosePrice") or 0)
+    except Exception:                 # noqa: BLE001 - ticker 仅补充展示
+        pass
+    if prev <= 0:
+        prev = _ob_prev_from_db(full)
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": sym, "price": price, "prev_close": prev,
+            "open": open_px, "high": high, "low": low,
+            "time": time.strftime("%Y%m%d%H%M%S", time.gmtime()),
+            "phase": "7×24 UTC", "auction": False,
+            "bids": bids, "asks": asks, "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": 0.0, "amount": 0.0, "limit_up": 0.0, "limit_down": 0.0,
+            "src": src, "unit": "币"}
+
+
+def _order_book_fut(full):
+    """国内期货盘口：新浪 nf_ 尾部多档（买价<最新<卖价分类，最多各5档）。
+    中金所（IF/IH/IC/IM/国债）布局不同无档 → 空盘口如实提示。"""
+    sym = full[2:].upper()
+    txt = _http_get("https://hq.sinajs.cn/list=nf_" + sym, retries=1,
+                    timeout=6, decode="gbk",
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    src_name="新浪期货盘口")
+    body = txt.split('"')[1] if '"' in txt else ""
+    f = body.split(",")
+    if len(f) < 15 or not f[8]:
+        raise ValueError("新浪期货盘口为空")
+
+    def fv(i):
+        try:
+            return float(f[i] or 0)
+        except (ValueError, IndexError):
+            return 0.0
+    price = fv(8)
+    pairs = []
+    i = 28
+    while i + 1 < len(f):
+        try:
+            p, v = float(f[i] or 0), float(f[i + 1] or 0)
+        except ValueError:
+            break
+        if p <= 0:
+            break
+        pairs.append((p, v))
+        i += 2
+    bids = sorted((x for x in pairs if x[0] < price),
+                  key=lambda x: -x[0])[:5]
+    asks = sorted((x for x in pairs if x[0] > price),
+                  key=lambda x: x[0])[:5]
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": f[0], "price": price,
+            "prev_close": fv(10), "open": fv(2), "high": fv(3),
+            "low": fv(4), "time": (f[17] + " " + f[1]) if len(f) > 17 else "",
+            "phase": "盘中" if _market_live_session("futures") else "休市",
+            "auction": False, "bids": bids, "asks": asks,
+            "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": fv(13), "amount": 0.0,
+            "limit_up": 0.0, "limit_down": 0.0,
+            "src": "新浪期货", "unit": "手"}
+
+
+def _order_book_tencent_market(full, prefix, mk):
+    """港/美股：腾讯报价与 A股同布局的五档位（f9~f28）；休市/源无档时
+    全 0 → 返回空 bids/asks，面板如实提示（不假装支持）。"""
+    sym = (prefix + full[2:].zfill(5)) if mk == "hk" \
+        else (prefix + full[2:].upper())
+    txt = http_get(QT_URL + sym, retries=1)
+    body = txt.split('"')[1] if '"' in txt else ""
+    f = body.split("~")
+    if len(f) < 35 or not f[3]:
+        raise ValueError("腾讯港美股盘口为空")
+
+    def fv(i):
+        try:
+            v = f[i].strip()
+            return float(v) if v and v != "-" else 0.0
+        except (ValueError, IndexError):
+            return 0.0
+    bids = [(fv(9 + i * 2), fv(10 + i * 2)) for i in range(5)]
+    asks = [(fv(19 + i * 2), fv(20 + i * 2)) for i in range(5)]
+    # 港股休市时 f[9] 等位是现价残留（量=0），过滤零量档防假盘口
+    bids = [x for x in bids if x[0] > 0 and x[1] > 0]
+    asks = [x for x in asks if x[0] > 0 and x[1] > 0]
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": f[1], "price": fv(3),
+            "prev_close": fv(4), "open": fv(5), "high": fv(33),
+            "low": fv(34), "time": f[30] if len(f) > 30 else "",
+            "phase": "盘中" if _market_live_session(mk) else "休市",
+            "auction": False, "bids": bids, "asks": asks,
+            "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": fv(6), "amount": fv(37),
+            "limit_up": 0.0, "limit_down": 0.0,
+            "src": "腾讯" + ("港股" if mk == "hk" else "美股"),
+            "unit": "股"}
+
+
+def _order_book_hk(full):
+    return _order_book_tencent_market(full, "hk", "hk")
+
+
+def _order_book_us(full):
+    return _order_book_tencent_market(full, "us", "us")
+
+
 def fetch_order_book(full, ttl=_ORDER_BOOK_TTL):
-    """A 股五档盘口 + 集合竞价状态（腾讯优先、新浪兜底，3s 缓存）。
+    """盘口（v7.5.28 全市场）：A股五档+集合竞价（腾讯→新浪）；加密=币安
+    depth 五档（OKX 兜底）；期货=新浪 nf_ 多档；港/美=腾讯报价五档位
+    （休市/源无盘口时为空，面板如实提示）。3s 缓存，失败回退过期缓存。
 
     auction=True 时 price 为竞价参考价、open 可能仍为 0；盘中 open 即
     当日开盘集合竞价成交价，vol 为集合竞价成交量（手）。"""
     full = normalize_code(full)
-    if _market_of(full) != "cn":
-        raise ValueError("盘口仅支持 A 股")
+    mk = _market_of(full)
+    chains = {"cn": (_order_book_tencent, _order_book_sina),
+              "crypto": (_order_book_crypto,),
+              "futures": (_order_book_fut,),
+              "hk": (_order_book_hk,),
+              "us": (_order_book_us,)}
+    fns = chains.get(mk)
+    if not fns:
+        raise ValueError(f"盘口不支持市场 {mk}")
     now = time.time()
     with _ORDER_BOOK_LOCK:
         hit = _ORDER_BOOK_CACHE.get(full)
         if hit and now - hit.get("ts", 0) < ttl:
             return hit
     last = None
-    for fn in (_order_book_tencent, _order_book_sina):
+    for fn in fns:
         try:
             d = fn(full)
             d["ts"] = now
@@ -6412,13 +6768,17 @@ def fetch_quote_cached(full: str, ttl=_IDX_QUOTE_TTL, persist=True):
 
 
 def _tick_quote_ttl(full):
-    """当前股票的行情快照 TTL（v7.5.3）。
+    """当前股票的行情快照 TTL（v7.5.3；v7.5.27 多市场实时K线）。
 
-    A 股交易时段用 2.5 秒，配合 TICK_MS=3s 做到准实时；休市、周末与
-    港股/美股/期货/加密保持 60 秒，避免无意义的高频请求。行情源单次
-    实测 ~0.2s（腾讯/新浪/同花顺同量级），3 秒轮询压力可控。
+    A 股交易时段 2.5 秒；crypto 7×24、港/美/期各自交易时段
+    （_market_live_session）同样 3 秒级——配合 quant /api/live 按需补拉
+    做到 TradingView 式实时变动K线；休市/周末保持 60 秒。
+    ini [predict] live_chart=0 关闭多市场实时（回 60 秒）。
     """
-    if _market_of(full) != "cn":
+    mk = _market_of(full)
+    if mk != "cn":
+        if getattr(CFG, "LIVE_CHART", True) and _market_live_session(mk):
+            return 3.0
         return _IDX_QUOTE_TTL
     hm = time.strftime("%H%M")
     if "0910" <= hm <= "1505" and _today_is_session() is not False:
@@ -6724,10 +7084,13 @@ def fetch_minute_lines(full, interval="1m", ttl=None):
         else:
             data = _fetch_minute_market(full, interval)
     except Exception:
+        # v7.5.29：降级缓存显式标 stale——此前沿用旧 hit 不标记，源全挂时
+        # 图表静默「不会动」且状态栏无任何提示
         if hit:
-            return hit
+            return dict(hit, stale=True)
         if cached:
-            data = dict(cached, ts=now, interval=interval, market=market)
+            data = dict(cached, ts=now, interval=interval, market=market,
+                        stale=True)
             if not data.get("bars"):
                 data["bars"] = _minute_bars_from_rows(
                     data.get("rows") or [], data.get("vols"))
@@ -6982,6 +7345,26 @@ def _market_last_expected(full):
     return d.strftime("%Y-%m-%d")
 
 
+def _market_live_session(mk):
+    """该市场此刻是否连续交易时段（v7.5.27 实时K线；北京时间近似）。
+
+    crypto 7×24；港股 09:30-12:00/13:00-16:00；美股 21:30-次日05:00
+    （冬夏令时通吃）；期货 09:00-15:00 + 夜盘 21:00-次日02:30（周五夜盘
+    到周六凌晨，周日无夜盘）。节假日不识别——由快照日期/新鲜度兜底。"""
+    if mk == "crypto":
+        return True
+    lt = time.localtime()
+    hm, wd = lt.tm_hour * 100 + lt.tm_min, lt.tm_wday
+    if mk == "hk":
+        return wd < 5 and (930 <= hm < 1200 or 1300 <= hm < 1600)
+    if mk == "us":
+        return (wd < 5 and hm >= 2130) or (0 < wd < 6 and hm < 500)
+    if mk == "futures":
+        return (wd < 5 and (900 <= hm < 1500 or hm >= 2100)) \
+            or (0 < wd < 6 and hm < 230)
+    return False
+
+
 _YF_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 _YF_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "1h", "1d", "1wk",
                  "1mo"}
@@ -7132,6 +7515,62 @@ _TD_LOCK = threading.Lock()
 _TD_KEY_CACHE = {"ts": 0.0, "key": ""}
 _MKT_DAILY_SRC = {"src": "yahoo"}     # 最近一次多市场日K实际来源（日志用）
 
+# ---- v7.5.27 两机协同拉取：quant 机与本机直连源**并行竞速** ----
+_MKT_RACE_CB = {"fails": 0, "until": 0.0}   # quant 连续失败轻量熔断
+
+
+def _mkt_race_skip():
+    return time.time() < _MKT_RACE_CB["until"]
+
+
+def _mkt_race_note(ok):
+    if ok:
+        _MKT_RACE_CB.update(fails=0, until=0.0)
+    else:
+        _MKT_RACE_CB["fails"] += 1
+        if _MKT_RACE_CB["fails"] >= 3:
+            _MKT_RACE_CB["until"] = time.time() + 120
+
+
+def _race_sources(fns, timeout=30, prefer=None, grace=0.0):
+    """多源并行竞速：fns=[(name, fn)]，第一个有效（非空）结果即返回
+    (name, result)，其余任务取消（不等待在途请求，避免慢源拖住快源）。
+    全部失败抛 RuntimeError（附最后异常）。
+
+    prefer/grace（v7.5.27 实时快照用）：竞速冠军非 prefer 且 prefer 仍在途
+    时，最多再等 grace 秒——prefer 有效则改用 prefer（实时性优先于速度：
+    Yahoo 加密 meta 有分钟级延迟，quant live 是秒级 tick）；失败/超时
+    仍用冠军。日K等定型数据不设 prefer，纯速度优先。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    ex = ThreadPoolExecutor(max_workers=max(1, len(fns)))
+    futs = {ex.submit(fn): name for name, fn in fns}
+    last = None
+    try:
+        for fu in as_completed(futs, timeout=timeout):
+            try:
+                r = fu.result()
+            except Exception as e:        # noqa: BLE001 - 单源失败继续竞速
+                last = e
+                continue
+            if r:
+                name = futs[fu]
+                if prefer and name != prefer and grace > 0:
+                    pf = next((f for f, n in futs.items()
+                               if n == prefer and not f.done()), None)
+                    if pf is not None:
+                        try:
+                            pr = pf.result(timeout=grace)
+                            if pr:
+                                return prefer, pr
+                        except Exception:   # noqa: BLE001
+                            pass
+                return name, r
+    except TimeoutError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    raise RuntimeError(f"多源竞速全失败: {last}")
+
 
 def _td_key():
     """Twelve Data API key（60 秒缓存）；空串＝未配置，美股走 Yahoo。"""
@@ -7240,89 +7679,110 @@ def _td_quote(sym):
 
 
 def fetch_market_daily(full, count=None):
-    """多市场日K默认源分级（v7.5.18）：加密=币安公共K线 → quant 机 →
-    Yahoo；港/美/期=quant 机 → TD(美股) → Yahoo。备用源全部保留。
+    """多市场日K（v7.5.27 两机协同）：quant 机与本机直连源**并行竞速**，
+    第一个有效结果即用——quant 读 tailnet 同源实时库，本机同时拉
+    币安(crypto)/TD(美股有key)/Yahoo，谁快用谁，不再串行等 quant 超时。
 
-    - 币安 `_fetch_binance_daily`：免 key 公共 /api/v3/klines，1d UTC
-      自然日，与工程「已完成 UTC 日」口径一致；
-    - quant `_fetch_quant`：tailnet 内网，sm70x/global_daily 同源实时库
-      （hk:00700 / us:AAPL / fut:RB0 等同构编码），无强制限频；
-    - Yahoo 1d period=10y 一次拉足；TD 一次 5000 根，同为拆股复权口径，
-      上层照旧差量入库、整只替换。任一级失败自动落下一级。"""
+    quant 连续失败 3 次轻量熔断 120s（期间只跑本机源）；竞速全失败
+    抛异常，上层 _get_daily_market 照旧回退本地缓存。
+    口径不变：币安 1d UTC 自然日；TD/Yahoo 拆股复权；差量入库整只替换。"""
     n = int(count or CFG.MAX_FETCH_BARS * 2)
     mk = _market_of(full)
-    if mk == "crypto":
-        try:
-            rows = _fetch_binance_daily(full, n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "binance"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("币安日K回落 quant/yahoo %s: %s", full, e)
-    if QUANT_URL:
-        try:
-            rows = _fetch_quant(full, n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "quant"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("quant 日K回落 td/yahoo %s: %s", full, e)
-    if mk == "us":
-        try:
-            rows = _td_daily(_market_yf_symbol(full), n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "twelvedata"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("twelvedata 日K回落 yahoo %s: %s", full, e)
     yf = _market_yf_symbol(full)
-    j = _yf_chart(yf, interval="1d", period="10y")
-    rows = _yf_rows(j, "1d")
-    _MKT_DAILY_SRC["src"] = "yahoo"
+
+    def _quant_guarded():
+        try:
+            r = _fetch_quant(full, n)
+            _mkt_race_note(True)
+            return r
+        except Exception:
+            _mkt_race_note(False)
+            raise
+
+    fns = []
+    if QUANT_URL and not _mkt_race_skip():
+        fns.append(("quant", _quant_guarded))
+    if mk == "crypto":
+        fns.append(("binance", lambda: _fetch_binance_daily(full, n)))
+    if mk == "us" and _td_key():
+        fns.append(("twelvedata",
+                    lambda: _td_daily(_market_yf_symbol(full), n)))
+    fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
+    name, rows = _race_sources(fns, timeout=40)
+    _MKT_DAILY_SRC["src"] = name
     return rows[-n:] if n and len(rows) > n else rows
 
 
 def fetch_market_quote(full):
-    """多市场快照：美股配了 Twelve Data key 时优先 TD，否则 Yahoo 5d 日K meta。"""
-    if _market_of(full) == "us":
-        try:
-            q = _td_quote(_market_yf_symbol(full))
-            if q:
-                return q
-        except Exception as e:
-            flog.info("twelvedata 快照回落 yahoo %s: %s", full, e)
+    """多市场快照（v7.5.27 两机协同）：quant /api/live 与 Yahoo 并行竞速，
+    第一个有效结果即用；quant 实时快照开市按需补拉（8s 新鲜度），闭市
+    返回旧快照。竞速全失败时美股再试 TD（不占竞速名额，护免费层额度）。"""
+    mk = _market_of(full)
     yf = _market_yf_symbol(full)
-    j = _yf_chart(yf, interval="1d", period="5d")
-    rows = _yf_rows(j, "1d")
-    if not rows:
-        raise RuntimeError(f"{full} yahoo 无数据")
-    meta = ((j.get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
-    last_row = rows[-1]
-    prev = 0.0
-    # 上一交易日收盘优先（meta.chartPreviousClose 是 5 日窗口起点前的收盘，
-    # 直接当昨收会把日涨跌算成多日累计）
-    if len(rows) > 1:
-        prev = rows[-2]["close"]
-    if not prev:
+
+    def _yahoo():
+        j = _yf_chart(yf, interval="1d", period="5d")
+        rows = _yf_rows(j, "1d")
+        if not rows:
+            raise RuntimeError(f"{full} yahoo 无数据")
+        meta = ((j.get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
+        last_row = rows[-1]
+        prev = 0.0
+        # 上一交易日收盘优先（meta.chartPreviousClose 是 5 日窗口起点前的
+        # 收盘，直接当昨收会把日涨跌算成多日累计）
+        if len(rows) > 1:
+            prev = rows[-2]["close"]
+        if not prev:
+            try:
+                prev = float(meta.get("chartPreviousClose") or 0)
+            except (TypeError, ValueError):
+                prev = 0.0
+        if not prev:
+            prev = last_row["open"] or last_row["close"]
+        ts = int(meta.get("regularMarketTime") or 0)
+        return {
+            "name": (meta.get("longName") or meta.get("shortName") or ""),
+            "price": float(last_row["close"]),
+            "prev_close": float(prev),
+            "open": float(meta.get("regularMarketOpen") or last_row["open"]),
+            "high": float(meta.get("regularMarketDayHigh") or last_row["high"]),
+            "low": float(meta.get("regularMarketDayLow") or last_row["low"]),
+            "time": (time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
+                     if ts else last_row["date"].replace("-", "")),
+            "currency": meta.get("currency"),
+            "market": mk,
+        }
+
+    def _quant_guarded():
         try:
-            prev = float(meta.get("chartPreviousClose") or 0)
-        except (TypeError, ValueError):
-            prev = 0.0
-    if not prev:
-        prev = last_row["open"] or last_row["close"]
-    ts = int(meta.get("regularMarketTime") or 0)
-    return {
-        "name": (meta.get("longName") or meta.get("shortName") or ""),
-        "price": float(last_row["close"]),
-        "prev_close": float(prev),
-        "open": float(meta.get("regularMarketOpen") or last_row["open"]),
-        "high": float(meta.get("regularMarketDayHigh") or last_row["high"]),
-        "low": float(meta.get("regularMarketDayLow") or last_row["low"]),
-        "time": (time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
-                 if ts else last_row["date"].replace("-", "")),
-        "currency": meta.get("currency"),
-        "market": _market_of(full),
-    }
+            r = _fetch_quant_live(full)
+            _mkt_race_note(True)
+            return r
+        except Exception:
+            _mkt_race_note(False)
+            raise
+
+    fns = []
+    if QUANT_URL and getattr(CFG, "LIVE_CHART", True) \
+            and not _mkt_race_skip():
+        fns.append(("quant-live", _quant_guarded))
+    fns.append(("yahoo", _yahoo))
+    try:
+        name, q = _race_sources(fns, timeout=25,
+                                prefer="quant-live" if len(fns) > 1 else None,
+                                grace=2.5)
+        q.setdefault("src", name)
+        return q
+    except Exception as e:
+        if mk == "us" and _td_key():
+            try:
+                q = _td_quote(yf)
+                if q:
+                    q["src"] = "twelvedata"
+                    return q
+            except Exception as e2:
+                flog.info("twelvedata 快照兜底也失败 %s: %s", full, e2)
+        raise
 
 
 def _get_daily_market(full, tail=None):
@@ -8728,8 +9188,9 @@ def daily_pick_score(rows, ind_ctx=None):
 
     def _wadd(dim, pts, reason=None):
         nonlocal sc
-        sc += int(round(pts * CFG.IND_W.get(dim, 1.0)))
-        if reason and pts:
+        w = CFG.IND_W.get(dim, 1.0)
+        sc += int(round(pts * w))
+        if reason and pts and w:      # 0 权维度（如 v7.5.26 KDJ）不再列理由
             reasons.append(reason)
 
     if dif[i - 1] <= dea[i - 1] and dif[i] > dea[i]:
@@ -10026,6 +10487,9 @@ def market_phase_text(time_str, market=None):
         return f"{snap_d[4:6]}-{snap_d[6:8]} {hm} {suffix}（快照非今日）"
     if market == "crypto":
         return hm + " UTC 盘中（7×24）"
+    if market in ("hk", "us", "futures"):
+        # v7.5.27：港/美/期按各自时段标注，不再套 A 股阶段
+        return hm + (" 盘中" if _market_live_session(market) else " 休市")
     if hhmm < 915:
         return hm + " 盘前"
     if hhmm < 925:
@@ -10280,6 +10744,11 @@ def load_research_ablation(full):
         # 不能沿用本地研究缓存的 5 日 TTL（周更批次会整批被判过期）。
         # 对 quant 以「批次 ts 与文件 mtime 较新者」为准，给 30 天有效期。
         is_quant = str(_RESEARCH_ABL.get("source") or "") == "quant"
+        # v7.5.25：本地计算模式（local_ablation=1 且 ablation_sync=0）不消费
+        # quant 批次缓存 → 回退本地消融（真实交易笔数/训练期/牛熊评分）。
+        if is_quant and getattr(CFG, "LOCAL_ABLATION", True) \
+                and not getattr(CFG, "ABLATION_SYNC", True):
+            return None
         ttl = 30 * 86400 if is_quant else STRAT_TTL
         fresh_ts = max(float(_RESEARCH_ABL["ts"] or 0.0),
                        float(_RESEARCH_ABL["mtime"] or 0.0)) \
@@ -10291,6 +10760,14 @@ def load_research_ablation(full):
             return None
         c = dict(c)
         c.setdefault("ts", _RESEARCH_ABL["ts"])
+        # v7.5.24：旧 quant 批次 val.trades=0 是占位（CSV 未发布交易笔数），
+        # 归一为 None，弹窗显示 "-" 而非误导性的「交易0笔」。
+        if str(c.get("source") or "") == "quant":
+            for _v in (list((c.get("mode_candidates") or {}).values())
+                       + list(c.get("candidates") or [])):
+                _va = (_v or {}).get("val")
+                if isinstance(_va, dict) and _va.get("trades") == 0:
+                    _va["trades"] = None
         return c
     except Exception:
         return None
@@ -10482,7 +10959,8 @@ def _sell_cd(rp):
 
 
 def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
-                       use_chips=True, pre=None):
+                       use_chips=True, pre=None, w_override=None,
+                       rsi_mode="momentum"):
     """多维评分信号（消融用，与GUI打分同构；筹码维度限尾段提速）。
     rp: 风险参数（buy_th/cooldown/sell_cooldown）。pre 为 _composite_precompute 结果，
     同一只股票多档复用可避免重复计算指标。返回 [(i,date,"BUY"/"SELL",reason)]。
@@ -10492,7 +10970,16 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
     （EWMA），50% 保持基础权重、越高放大（≤×3）、越低缩小（≥×0.3），样本数
     不足 DYN_W_WARMUP 时按比例收缩到基础权重。结算严格因果：第 i 日只结算
     i-HORIZON 日的贡献（其结果收盘此时才可知），对消融/回测无前视污染。
-    ini [predict] dyn_weights=0 关闭（回静态 IND_W）。"""
+    ini [predict] dyn_weights=0 关闭（回静态 IND_W）。
+
+    v7.5.26 优化（800只A股×三档回测验证，research/composite_opt_*）：
+      · RSI 默认改 **momentum 动量口径**（与 GUI 打分 v4.0.1 对齐）：
+        训练段选型分稳健/保守档第一（PF 1.36→1.49），验证段三档配对净胜；
+      · KDJ 维度剔除（IND_W["KDJ"]=0）：训练 PF/回撤三档全改善。
+    研究口径参数（backtests/backtest_composite_opt.py 变体回测用）：
+      w_override: {维度: 权重} 覆盖 IND_W 基础权重（0=剔除该维度）；
+      rsi_mode:  "momentum"=动量（默认：<30 弱势-1 / >70 强势+1）
+                 "revert"=均值回归（v7.5.25 前旧口径：超卖回升+2/超买回落-2）。"""
     n = len(rows)
     if n < 60:
         return []
@@ -10516,9 +11003,15 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
                                 and k_[i] > 65)
                     else 1 if k_[i] > d_[i] else -1)
         if r6[i] is not None and r6[i - 1] is not None:
-            s["RSI"] = (2 if (r6[i - 1] < 20 and r6[i] >= 20)
-                        else -2 if (r6[i - 1] > 80 and r6[i] <= 80)
-                        else 1 if r6[i] < 30 else -1 if r6[i] > 70 else 0)
+            if rsi_mode == "momentum":
+                # GUI v4.0.1 动量口径：超卖=弱势延续不加分，强势=延续加分
+                s["RSI"] = (-1 if r6[i] < 30
+                            else 1 if r6[i] > 70 else 0)
+            else:
+                s["RSI"] = (2 if (r6[i - 1] < 20 and r6[i] >= 20)
+                            else -2 if (r6[i - 1] > 80 and r6[i] <= 80)
+                            else 1 if r6[i] < 30
+                            else -1 if r6[i] > 70 else 0)
         c, cp = rows[i]["close"], rows[i - 1]["close"]
         v5 = sum(vols_d[max(0, i - 5):i]) / max(1, min(5, i))
         vr_d = vols_d[i] / v5 if v5 > 0 else 0.0
@@ -10582,11 +11075,14 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
             raw[i] = _raw_scores(i)
 
     # ---- 在线训练：每维度「看对率」EWMA + 样本数收缩 ----
-    hits = {d: 0.5 for d in CFG.IND_W}
-    nsamp = {d: 0 for d in CFG.IND_W}
+    base_w = dict(CFG.IND_W)
+    if w_override:
+        base_w.update(w_override)
+    hits = {d: 0.5 for d in base_w}
+    nsamp = {d: 0 for d in base_w}
 
     def _dyn_w(dim):
-        base = CFG.IND_W.get(dim, 1.0)
+        base = base_w.get(dim, 1.0)
         if not CFG.DYN_WEIGHTS:
             return base
         q = hits.get(dim, 0.5) - 0.5           # -0.5 ~ +0.5
@@ -13297,8 +13793,12 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # 预测错位一天）。crypto 7×24：Yahoo 时间戳为 UTC，UTC 当日任何时刻
     # 都可合成实时 bar（v7.5.2）。
     live_ok = bool(snap_d == today_compact and q["price"] > 0)
-    if mk != "crypto":
+    if mk == "cn":
         live_ok = live_ok and 930 <= hhmm < 1500
+    elif mk != "crypto":
+        # v7.5.27：港/美/期按各自交易时段（北京近似）合成实时bar——
+        # 旧版把 A股 9:30~15:00 套所有市场，美股/期货夜盘永远没有实时K线
+        live_ok = live_ok and _market_live_session(mk)
     if live_ok and not (rows and rows[-1]["date"] == today_str):
         pc0 = q["prev_close"] or (rows[-1]["close"] if rows else 0)
         lo0 = q["low"] if q["low"] > 0 else min(q["price"], q["open"] or q["price"])
@@ -13967,7 +14467,10 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
             avg1 = sum(x["n1_cl"] for x in samples if x.get("n1_cl") is not None) / len(samples)
             items.append(("相似样本", 1 if avg1 > 0 else -1,
                           f"次日均涨跌{avg1*100:+.1f}%"))
-        # 各维度加权求和（权重与信号打分共用 CFG.IND_W）
+        # 各维度加权求和（权重与信号打分共用 CFG.IND_W）；
+        # v7.5.26：0 权维度（KDJ）整行剔除，避免 [+]/[-] 标记误导有贡献
+        items = [it for it in items
+                 if CFG.IND_W.get(it[0], 1.0) != 0 or it[0] not in CFG.IND_W]
         score = sum(int(round(s * CFG.IND_W.get(lab, 1.0)))
                     for lab, s, _ in items)
         if score >= 4:
@@ -13997,6 +14500,24 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # ---- 幽灵K线：T+5 / T+10（白色虚线边框，随所选策略融合预测）----
     # T+1 已由 pred 承担（slice_view 追加）；增量加载时同口径重算（见 _apply_progressive）
     ghosts = _build_ghosts(o_today, multi_pred)
+
+    # ---- v7.5.25：新增副图指标（复用策略工坊算法，与工坊同源同参数默认）----
+    # CCI/WR/MFI/ATR 周期14、BIAS 6、ROC/PSY 12、OBV 累计；预热期 None。
+    ind_ext = {}
+    try:
+        _p14 = {"period": 14}
+        ind_ext = {
+            "cci": _st_ind_cci(disp_rows, _p14),
+            "wr": _st_ind_williams_r(disp_rows, _p14),
+            "bias": _st_ind_bias(disp_rows, {"period": 6}),
+            "obv": _st_ind_obv(disp_rows, {}),
+            "mfi": _st_ind_mfi(disp_rows, _p14),
+            "roc": _st_ind_roc(disp_rows, {"period": 12}),
+            "psy": _st_ind_psy(disp_rows, {"period": 12}),
+            "atr": _st_ind_atr(disp_rows, _p14),
+        }
+    except Exception:
+        log.exception("新增副图指标计算失败(忽略)")
 
     return {
         "quote": q, "full_code": full, "disp_rows": disp_rows,
@@ -14031,7 +14552,7 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         "ind": {"ma": mas, "dif": dif, "dea": dea, "mhist": mhist,
                 "k": k_, "d": d_, "j": j_, "rsi6": r6, "rsi12": r12,
                 "boll_mid": b_mid, "boll_up": b_up, "boll_low": b_low, "pdi": pdi_a, "mdi": mdi_a, "adx": adx_a,
-                "vr_arr": vr_arr},
+                "vr_arr": vr_arr, **ind_ext},
         "vols": vols,
         "chips": chips,
         "action": action,
@@ -17698,17 +18219,20 @@ def ai_fallback_config():
     return enabled, base, model, key
 
 
-def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True):
+def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True,
+                  base_url=""):
     """主 AI 接口调用；失败自动切备选供应商（Ollama 等 OpenAI 兼容）。
 
-    备选请求会去掉 DeepSeek 专属 thinking/reasoning_effort 字段，避免本地
-    模型拒绝未知参数；主接口 401/格式异常同样会尝试备选（本地兜底）。"""
+    base_url 非空=显式路由到指定接口（v7.5.28 多接口列表），不再自动
+    切备选（用户明确选了接口）。备选请求会去掉 DeepSeek 专属
+    thinking/reasoning_effort 字段，避免本地模型拒绝未知参数。"""
     try:
-        return _ai_http_json(_ai_chat_url(), payload, api_key, timeout,
+        return _ai_http_json(_ai_chat_url(base_url), payload, api_key, timeout,
                              session=session)
     except Exception as exc:
         enabled, base, model, key = ai_fallback_config()
-        if not allow_fallback or not enabled or not base or not model:
+        if base_url or not allow_fallback or not enabled or not base \
+                or not model:
             raise
         p2 = dict(payload)
         p2["model"] = model
@@ -18357,16 +18881,20 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
     从而复用同一份数据（不重复拼装）。model 缺省用 ini 配置的 AI_MODEL。
     system 缺省用 ai_system_prompt()（通用要求+当前风险偏好约束）。
     session 见 _ai_session_id（opencode zen 必需）。
-    return_message=True 时返回原始 message dict（含 reasoning_content）。"""
+    return_message=True 时返回原始 message dict（含 reasoning_content）。
+    v7.5.28：model 支持「接口名/模型ID」自动路由到对应接口。"""
+    _rb, _rk, _rm, _routed = _ai_route_for_model(model or AI_MODEL)
     payload = {
-        "model": model or AI_MODEL,
+        "model": _rm,
         "messages": [{"role": "system",
                       "content": system or ai_system_prompt()}]
                     + list(messages),
         "temperature": 0.3,
     }
     payload.update(_ai_thinking_params(thinking, effort))
-    d = _ai_chat_json(payload, api_key, timeout, session=session)
+    d = _ai_chat_json(payload, (_rk or api_key) if _routed else api_key,
+                      timeout, session=session,
+                      base_url=_rb if _routed else "")
     _ai_usage_add(usage_sink, d.get("usage"))
     try:
         msg = d["choices"][0]["message"]
@@ -20072,7 +20600,11 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          thinking=None, effort=None):
     """带工具调用的多轮 chat（OpenAI 兼容，DeepSeek/Claude/GLM 等均可用）。
     返回 (content, reasoning_content)。DeepSeek 工具轮内必须回传
-    reasoning_content；其它网关无该字段时省略。"""
+    reasoning_content；其它网关无该字段时省略。
+    v7.5.28：model 支持「接口名/模型ID」自动路由。"""
+    _rb, _rk, _rm, _routed = _ai_route_for_model(model or AI_MODEL)
+    _key = (_rk or api_key) if _routed else api_key
+    _base = _rb if _routed else ""
     msgs = [{"role": "system", "content": system or ai_system_prompt()}]
     msgs += [dict(m) for m in messages]
     tools = ai_tool_specs()
@@ -20081,14 +20613,15 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         if on_event:
             on_event("round", str(rnd + 1))
         payload = {
-            "model": model or AI_MODEL,
+            "model": _rm,
             "messages": msgs,
             "tools": tools,
             "tool_choice": "auto",
             "temperature": 0.3,
         }
         payload.update(_ai_thinking_params(thinking, effort))
-        d = _ai_chat_json(payload, api_key, timeout, session=session)
+        d = _ai_chat_json(payload, _key, timeout, session=session,
+                          base_url=_base)
         _ai_usage_add(usage_sink, d.get("usage"))
         try:
             msg = d["choices"][0]["message"]
@@ -20171,6 +20704,62 @@ def _load_sm_brand_logo(master, width=560):
     except Exception:
         log.debug("品牌图加载失败（忽略）", exc_info=True)
         return None
+
+
+class _EmbedWin(tk.Frame):
+    """设置嵌入容器（v7.5.30）：伪装 Toplevel 窗口 API（title/geometry/
+    transient 等空操作），让既有设置构建代码零改动嵌入右侧栏；
+    destroy()=关闭面板并切回预测参考。"""
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=DARK_BG)
+        self._app = app
+
+    def title(self, *a):
+        pass
+
+    def geometry(self, *a):
+        pass
+
+    def transient(self, *a):
+        pass
+
+    def resizable(self, *a):
+        pass
+
+    def minsize(self, *a):
+        pass
+
+    def maxsize(self, *a):
+        pass
+
+    def attributes(self, *a):
+        pass
+
+    def protocol(self, *a):
+        pass
+
+    def iconphoto(self, *a):
+        pass
+
+    def lift(self, *a):
+        pass
+
+    def deiconify(self, *a):
+        pass
+
+    def focus_force(self, *a):
+        pass
+
+    def destroy(self):
+        app = self._app
+        try:
+            app._rt_panels.pop("设置", None)
+            if getattr(app, "_rt_choice", "") == "设置":
+                app._switch_rt("预测参考")
+        except Exception:
+            pass
+        super().destroy()
 
 # ==================== 以下为 CLI 专属 ====================
 

@@ -28,8 +28,10 @@ CSV 列：code,name,{档}_策略,{档}_验证年化,{档}_验证胜率,{档}_验
 
 注意：quant CSV 只有**验证集**指标（年化/胜率/回撤），没有训练集明细；
 导入的候选 `train={}`，GUI 三档窗会显示训练期 "-"，推荐档按当前风险偏好
-（`--prefer` / ini risk_mode）或验证年化最高档确定。历史统计研究，不构成
-投资建议。
+（`--prefer` / ini risk_mode）或验证年化最高档确定。验证交易笔数 CSV 未发布
+时记 `trades=None`（v7.5.24 前误写 0，导致 GUI 每股都显示「交易0笔」），
+GUI 对 None 显示 "-"；若批次 CSV 带 `{档}_验证交易数/验证笔数` 列则自动读入。
+历史统计研究，不构成投资建议。
 """
 import argparse
 import csv
@@ -158,18 +160,29 @@ def _split_label(label):
     return LABEL_TO_ALGO.get(base), mode
 
 
-def _strategy(algo, mode, label, ann, win, mdd, params):
+def _strategy(algo, mode, label, ann, win, mdd, params, trades=None):
     return {
         "algo": algo,
         "mode": mode,
         "params": dict((params or {}).get(mode) or {}),
         "label": label,
         "train": {},                    # quant 只发布验证集指标
+        # trades=None 表示「未发布」（GUI 显示 "-"）；不能写 0——0 笔会被
+        # 误读成「策略不交易」（v7.5.24 修复每股消融都显示交易0笔）。
         "val": {"ann": ann, "winrate": win, "mdd": mdd,
-                "trades": 0, "pf": None},
+                "trades": trades, "pf": None},
         "bull": None, "bear": None,
         "source": "quant",
     }
+
+
+def _tier_trades(row, tier):
+    """验证交易笔数列（新批次才可能有）；缺失/非法 → None（未发布）。"""
+    for col in (f"{tier}_验证交易数", f"{tier}_验证交易", f"{tier}_验证笔数"):
+        v = _num(row.get(col))
+        if v is not None and v >= 0:
+            return int(v)
+    return None
 
 
 def build_cache(csv_path, meta=None, params=None, prefer_mode=None):
@@ -208,7 +221,8 @@ def build_cache(csv_path, meta=None, params=None, prefer_mode=None):
                     algo, mode, label,
                     _num(row.get(f"{tier}_验证年化")),
                     _num(row.get(f"{tier}_验证胜率")),
-                    _num(row.get(f"{tier}_验证回撤")), params)
+                    _num(row.get(f"{tier}_验证回撤")), params,
+                    trades=_tier_trades(row, tier))
             if not cands:
                 continue
             # 推荐档：优先当前风险偏好，否则验证年化最高（缺失按稳健）

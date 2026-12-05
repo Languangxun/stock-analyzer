@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.23"
+APP_VERSION = "7.5.30"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -247,7 +247,11 @@ _STATE_LOCK = threading.RLock()
 
 # 共享线程池：预取/分析/后台任务复用，避免每次新建线程池开销
 _SHARED_EX = ThreadPoolExecutor(max_workers=8, thread_name_prefix="data")
-_BG_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg")
+_BG_EX = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bg")
+# v7.5.29：实时通道专用池——行情 tick/分时/盘口不与批量任务（代码表预热/
+# 板块排行等慢网络重试）抢同一个池。此前 max_workers=2 被启动期网络任务
+# 占满，加密 1 分钟K的刷新任务排队几十秒不执行 → 图表「不会动」。
+_RT_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rt")
 
 
 class CFG:
@@ -275,6 +279,9 @@ class CFG:
     DYN_W_WARMUP = 60                   # 质量系数完全生效所需已判定样本数
     DYN_W_MIN = 0.3                     # 权重倍数下限
     DYN_W_MAX = 3.0                     # 权重倍数上限
+    # ---- 多市场实时K线（v7.5.27）：quant /api/live + 本机源并行竞速，
+    # 交易时段 3 秒级快照更新实时bar（TradingView 式）；ini live_chart=0 关。
+    LIVE_CHART = True
     # ---- 指标计算参数（v6.3.2 起可调；ini [inds] 持久化，设置→指标参数）----
     # 作用于分析页指标/买卖点打分/消融/逐股回测；改动后需重新分析生效。
     # 范围：快线2-60 / 慢线3-120 / 信号2-60；KDJ 2-60/2-20/2-20；
@@ -509,8 +516,10 @@ class CFG:
     # 各技术维度在信号打分中的权重（1.0=标准；<1 降权、>1 升权）
     IND_W = {
         "MACD": 1.1,        # 趋势主指标，加权
-        "KDJ": 0.9,         # 摆动指标，略降权（横盘易钝化）
-        "RSI": 0.9,         # 同上
+        "KDJ": 0.0,         # v7.5.26 剔除：800只×三档回测（composite_opt），
+                            # 训练PF 1.36→1.49(稳健)/1.39→1.44(激进)、回撤更小，
+                            # 验证段三档配对均净胜（422/376、425/373、410/388）
+        "RSI": 0.9,         # 摆动指标；消融口径 v7.5.26 起动量（见 _composite_signals）
         "量价": 1.0,
         "MA20": 1.0,
         "MA趋势": 1.4,      # MA20/60趋势状态（IC 0.228 最强规则信号；v7.0 升权并并入买卖点）
@@ -722,6 +731,9 @@ def _load_predict_cfg():
         # 多维评分动态权重开关（v6.6.5）：0=回静态 IND_W（历史口径复现）
         CFG.DYN_WEIGHTS = bool(gi("dyn_weights",
                                   1 if CFG.DYN_WEIGHTS else 0, 0, 1))
+        # 多市场实时K线开关（v7.5.27）：0=回 60 秒快照（不跑 quant live）
+        CFG.LIVE_CHART = bool(gi("live_chart",
+                                 1 if CFG.LIVE_CHART else 0, 0, 1))
         _av = cp.get("predict", "ablation_view",
                      fallback=getattr(CFG, "ABLATION_VIEW", "three"))
         CFG.ABLATION_VIEW = _av if _av in ("three", "all") else "three"
@@ -1290,6 +1302,125 @@ def _ai_tools_enabled() -> bool:
 def set_ai_tools(on: bool) -> None:
     """持久化「AI 按需工具取数」开关。"""
     _save_ai_conf(tools=on)
+
+
+# ---- v7.5.28 AI 多接口列表：任意添加/编辑/删除 OpenAI 兼容接口，
+# 模型下拉聚合**所有接口**的 /models；选择「接口名/模型ID」自动路由到
+# 对应接口（base+key），不再单接口写死。ini [ai_providers] list=JSON。----
+
+AI_PROVIDERS = []               # [{id,name,base_url,api_key,enabled}]
+AI_PROVIDER_ACTIVE = "main"     # 当前接口 id（base/key 镜像到 [deepseek]）
+_AI_PROV_CACHE = {"ts": 0.0, "labels": [], "map": {}}
+
+
+def _load_ai_providers():
+    """读 ini 接口列表；首次运行自动迁移 [deepseek] 主接口 + [ollama] 备选。"""
+    global AI_PROVIDERS, AI_PROVIDER_ACTIVE
+    raw = _ai_ini_get("ai_providers", "list", "")
+    if raw:
+        try:
+            AI_PROVIDERS = [p for p in json.loads(raw)
+                            if isinstance(p, dict) and p.get("base_url")]
+        except Exception:
+            AI_PROVIDERS = []
+    AI_PROVIDER_ACTIVE = _ai_ini_get("ai_providers", "active", "main")
+    if not AI_PROVIDERS:
+        AI_PROVIDERS = [{
+            "id": "main", "name": "主接口", "base_url": AI_BASE_URL,
+            "api_key": _ai_ini_get("deepseek", "api_key", ""),
+            "enabled": True}]
+        _fb_base = _ai_ini_get("ollama", "base_url", "")
+        if _fb_base:
+            AI_PROVIDERS.append({
+                "id": "fallback", "name": "Ollama备选",
+                "base_url": _fb_base,
+                "api_key": _ai_ini_get("ollama", "api_key", ""),
+                "enabled": _ai_ini_get("ollama", "enabled", "1") != "0"})
+        _save_ai_providers()
+    if not any(p.get("id") == AI_PROVIDER_ACTIVE for p in AI_PROVIDERS):
+        AI_PROVIDER_ACTIVE = AI_PROVIDERS[0]["id"]
+
+
+def _save_ai_providers():
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(INI_PATH, encoding="utf-8")
+        if not cp.has_section("ai_providers"):
+            cp.add_section("ai_providers")
+        cp.set("ai_providers", "list",
+               json.dumps(AI_PROVIDERS, ensure_ascii=False))
+        cp.set("ai_providers", "active", AI_PROVIDER_ACTIVE)
+        with open(INI_PATH, "w", encoding="utf-8") as f:
+            cp.write(f)
+    except Exception:
+        log.exception("保存AI接口列表失败")
+
+
+def _ai_provider(pid):
+    return next((p for p in AI_PROVIDERS if p.get("id") == pid), None)
+
+
+def _ai_route_for_model(model):
+    """模型串路由：'接口名/模型ID' → (base, key, 模型ID, True)；
+    无前缀/前缀不匹配任何接口 → 当前活动接口 (AI_BASE_URL, get_ai_key(),
+    原串, False)。模型ID本身含 '/'（如 meta-llama/…）不误判。
+    v7.5.29：裸模型ID经聚合缓存自动解析——唯一命中某接口时路由过去
+    （如 sm703:latest 只在本地 Ollama，此前被发往主接口报模型不存在）；
+    命中的是活动接口自身时保持非路由（保留失败自动切备选行为）。"""
+    m = (model or "").strip()
+    if "/" in m:
+        pname, mid = m.split("/", 1)
+        p = next((p for p in AI_PROVIDERS
+                  if p.get("name") == pname and mid), None)
+        if p:
+            return (_normalize_ai_base(p["base_url"]),
+                    (p.get("api_key") or "").strip(), mid, True)
+    if m:
+        hits = [p for p in AI_PROVIDERS
+                if m in (_AI_PROV_CACHE["map"].get(p.get("id")) or [])]
+        if len(hits) == 1 and hits[0].get("id") != AI_PROVIDER_ACTIVE:
+            p = hits[0]
+            return (_normalize_ai_base(p["base_url"]),
+                    (p.get("api_key") or "").strip(), m, True)
+    return AI_BASE_URL, get_ai_key(), m or AI_MODEL, False
+
+
+def fetch_all_provider_models(force=False, timeout=15):
+    """聚合所有启用接口的 /models → ['接口名/模型ID', ...]（10分钟缓存，
+    并行拉取；单接口失败不影响其它）。活动接口的裸模型ID也保留（兼容）。"""
+    now = time.time()
+    if not force and now - _AI_PROV_CACHE["ts"] < 600 \
+            and _AI_PROV_CACHE["labels"]:
+        return list(_AI_PROV_CACHE["labels"])
+    from concurrent.futures import ThreadPoolExecutor
+    provs = [p for p in AI_PROVIDERS if p.get("enabled", True)]
+    if not provs:
+        return []
+
+    def _one(p):
+        try:
+            key = (p.get("api_key") or "").strip() or get_ai_key()
+            return p["id"], fetch_ai_models(key, p["base_url"], timeout)
+        except Exception:         # noqa: BLE001 - 单接口失败静默
+            return p["id"], []
+
+    mp = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(provs))) as ex:
+        for pid, models in ex.map(_one, provs):
+            mp[pid] = models
+    labels = []
+    for p in provs:
+        for m in mp.get(p["id"]) or []:
+            labels.append(f"{p['name']}/{m}")
+    act = _ai_provider(AI_PROVIDER_ACTIVE)
+    if act:
+        labels += [m for m in mp.get(act["id"]) or []]   # 裸ID兼容
+    labels = list(dict.fromkeys(labels))
+    _AI_PROV_CACHE.update(ts=now, labels=labels, map=mp)
+    return labels
+
+
+_load_ai_providers()
 
 
 # ================= 荐股权限（板块/行业，供设置与荐股过滤共用） =================
@@ -2922,6 +3053,50 @@ def _fetch_quant(full, count=600, base=""):
     if len(out) < 5:
         raise RuntimeError(f"quant 返回K线不足 {qc}: {len(out)}")
     return out[-n:]
+
+
+def _fetch_quant_live(full):
+    """quant 机 /api/live 实时快照（v7.5.27 两机协同拉取）。
+
+    tailnet 单标的按需补拉（DB 快照 8s 内直回，开市过期则现拉上游），
+    返回本项目 quote 结构：crypto 的 time 用 **UTC**（与 _market_today/
+    日K UTC 口径一致），其余市场用北京 ts。prev 缺失（币安 24h ticker
+    无昨收）用本地日K库最近已完成收盘兜底。closed=闭市旧快照。"""
+    base = QUANT_URL.rstrip("/")
+    if not base:
+        raise RuntimeError("quant 源未配置")
+    qc = _quant_code(full)
+    if not qc:
+        raise RuntimeError(f"quant 不覆盖 {full}")
+    url = base + "/api/live?code=" + urllib.parse.quote(qc, safe=":")
+    d = json.loads(_http_get(url, retries=1, timeout=8))
+    if d.get("error") or not d.get("last"):
+        raise RuntimeError(f"quant live 空数据: {d.get('error') or 'no last'}")
+    mk = _market_of(full)
+    ts = d.get("ts_utc") if mk == "crypto" else d.get("ts")
+    try:
+        import datetime as _dt
+        tstr = _dt.datetime.fromisoformat(ts).strftime("%Y%m%d%H%M%S")
+    except (TypeError, ValueError):
+        tstr = time.strftime("%Y%m%d%H%M%S",
+                             time.gmtime() if mk == "crypto" else time.localtime())
+    prev = float(d.get("prev") or 0)
+    if prev <= 0:
+        try:
+            with db_conn() as conn:
+                r = conn.execute(
+                    "SELECT close FROM daily_bars WHERE code=? "
+                    "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
+            prev = float(r[0]) if r else 0.0
+        except Exception:
+            prev = 0.0
+    return {"name": d.get("name") or "", "price": float(d["last"]),
+            "prev_close": prev, "open": float(d.get("open") or 0),
+            "high": float(d.get("high") or 0),
+            "low": float(d.get("low") or 0),
+            "vol": float(d.get("volume") or 0),
+            "time": tstr, "market": mk,
+            "closed": bool(d.get("closed")), "src": "quant-live"}
 
 
 def _kline_builtin_defs():
@@ -5317,15 +5492,19 @@ def normalize_code(code):
             if p == "crypto" and body.isalnum():
                 return "crypto" + body
     # 当前市场模式下的无前缀输入（GUI 市场下拉切换后生效）
+    # v7.5.28：显式 sh/sz/bj 前缀不被市场模式吞掉（crypto 模式下
+    # sh601398 曾被包成 cryptosh601398 → 盘口/分析全走错市场）
+    _explicit_cn = code[:2] in ("sh", "sz", "bj") and code[2:].isdigit()
     mk = _CUR_MARKET[0]
     if mk == "hk" and code.isdigit() and 1 <= len(code) <= 5:
         return "hk" + code.zfill(5)
     if mk == "us" and code.isalnum() and not code.isdigit() \
-            and len(code) <= 6:
+            and len(code) <= 6 and not _explicit_cn:
         return "us" + code
     if mk == "futures" and code.isalnum() and 1 <= len(code) <= 3:
         return "fu" + code
-    if mk == "crypto" and 5 < len(code) <= 12 and code.isalnum():
+    if mk == "crypto" and 5 < len(code) <= 12 and code.isalnum() \
+            and not _explicit_cn:
         return "crypto" + code
     # 兼容 002241sz / sz.002241 / sh-600519 / 600519.SH 等变体
     if len(code) == 8 and code[-2:] in ("sh", "sz", "bj"):
@@ -5934,21 +6113,198 @@ def _order_book_sina(full):
     }
 
 
+# ---- v7.5.28 全市场盘口：加密/期货/港股/美股 ----
+
+def _ob_prev_from_db(full):
+    """昨收兜底：本地日K最近已完成收盘（depth 类源不带昨收）。"""
+    try:
+        with db_conn() as conn:
+            r = conn.execute(
+                "SELECT close FROM daily_bars WHERE code=? "
+                "ORDER BY date DESC LIMIT 1", (full,)).fetchone()
+        return float(r[0]) if r else 0.0
+    except Exception:
+        return 0.0
+
+
+def _order_book_crypto(full):
+    """加密五档：币安公共 depth（vision 数据域优先，免 key），OKX 兜底。
+    现价=买一卖一中点；24hr ticker 补开高低/昨收（best-effort）。"""
+    sym = _binance_symbol(full)
+    last = None
+    d = None
+    for host in ("https://data-api.binance.vision", "https://api.binance.com"):
+        try:
+            d = json.loads(_http_get(
+                host + f"/api/v3/depth?symbol={sym}&limit=10",
+                retries=1, timeout=8))
+            if d.get("bids") or d.get("asks"):
+                break
+        except Exception as e:        # noqa: BLE001
+            last = e
+            d = None
+    src = "币安depth"
+    if not d:
+        # OKX 兜底：BTC-USDT 形式
+        inst = (sym[:-4] + "-USDT") if sym.endswith("USDT") else sym
+        try:
+            j = json.loads(_http_get(
+                "https://www.okx.com/api/v5/market/books?instId="
+                + inst + "&sz=5", retries=1, timeout=8))
+            dd = (j.get("data") or [{}])[0]
+            d = {"bids": dd.get("bids"), "asks": dd.get("asks")}
+            src = "OKXdepth"
+        except Exception as e:        # noqa: BLE001
+            raise RuntimeError(f"加密盘口全失败: {last or e}")
+    bids = [(float(p), float(v)) for p, v in (d.get("bids") or [])[:5]]
+    asks = [(float(p), float(v)) for p, v in (d.get("asks") or [])[:5]]
+    if not bids and not asks:
+        raise RuntimeError("加密盘口为空")
+    price = ((bids[0][0] + asks[0][0]) / 2 if bids and asks
+             else (bids or asks)[0][0])
+    open_px = high = low = prev = 0.0
+    try:
+        t = json.loads(_http_get(
+            "https://data-api.binance.vision/api/v3/ticker/24hr?symbol="
+            + sym, retries=1, timeout=6))
+        price = float(t.get("lastPrice") or price)
+        open_px = float(t.get("openPrice") or 0)
+        high = float(t.get("highPrice") or 0)
+        low = float(t.get("lowPrice") or 0)
+        prev = float(t.get("prevClosePrice") or 0)
+    except Exception:                 # noqa: BLE001 - ticker 仅补充展示
+        pass
+    if prev <= 0:
+        prev = _ob_prev_from_db(full)
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": sym, "price": price, "prev_close": prev,
+            "open": open_px, "high": high, "low": low,
+            "time": time.strftime("%Y%m%d%H%M%S", time.gmtime()),
+            "phase": "7×24 UTC", "auction": False,
+            "bids": bids, "asks": asks, "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": 0.0, "amount": 0.0, "limit_up": 0.0, "limit_down": 0.0,
+            "src": src, "unit": "币"}
+
+
+def _order_book_fut(full):
+    """国内期货盘口：新浪 nf_ 尾部多档（买价<最新<卖价分类，最多各5档）。
+    中金所（IF/IH/IC/IM/国债）布局不同无档 → 空盘口如实提示。"""
+    sym = full[2:].upper()
+    txt = _http_get("https://hq.sinajs.cn/list=nf_" + sym, retries=1,
+                    timeout=6, decode="gbk",
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    src_name="新浪期货盘口")
+    body = txt.split('"')[1] if '"' in txt else ""
+    f = body.split(",")
+    if len(f) < 15 or not f[8]:
+        raise ValueError("新浪期货盘口为空")
+
+    def fv(i):
+        try:
+            return float(f[i] or 0)
+        except (ValueError, IndexError):
+            return 0.0
+    price = fv(8)
+    pairs = []
+    i = 28
+    while i + 1 < len(f):
+        try:
+            p, v = float(f[i] or 0), float(f[i + 1] or 0)
+        except ValueError:
+            break
+        if p <= 0:
+            break
+        pairs.append((p, v))
+        i += 2
+    bids = sorted((x for x in pairs if x[0] < price),
+                  key=lambda x: -x[0])[:5]
+    asks = sorted((x for x in pairs if x[0] > price),
+                  key=lambda x: x[0])[:5]
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": f[0], "price": price,
+            "prev_close": fv(10), "open": fv(2), "high": fv(3),
+            "low": fv(4), "time": (f[17] + " " + f[1]) if len(f) > 17 else "",
+            "phase": "盘中" if _market_live_session("futures") else "休市",
+            "auction": False, "bids": bids, "asks": asks,
+            "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": fv(13), "amount": 0.0,
+            "limit_up": 0.0, "limit_down": 0.0,
+            "src": "新浪期货", "unit": "手"}
+
+
+def _order_book_tencent_market(full, prefix, mk):
+    """港/美股：腾讯报价与 A股同布局的五档位（f9~f28）；休市/源无档时
+    全 0 → 返回空 bids/asks，面板如实提示（不假装支持）。"""
+    sym = (prefix + full[2:].zfill(5)) if mk == "hk" \
+        else (prefix + full[2:].upper())
+    txt = http_get(QT_URL + sym, retries=1)
+    body = txt.split('"')[1] if '"' in txt else ""
+    f = body.split("~")
+    if len(f) < 35 or not f[3]:
+        raise ValueError("腾讯港美股盘口为空")
+
+    def fv(i):
+        try:
+            v = f[i].strip()
+            return float(v) if v and v != "-" else 0.0
+        except (ValueError, IndexError):
+            return 0.0
+    bids = [(fv(9 + i * 2), fv(10 + i * 2)) for i in range(5)]
+    asks = [(fv(19 + i * 2), fv(20 + i * 2)) for i in range(5)]
+    # 港股休市时 f[9] 等位是现价残留（量=0），过滤零量档防假盘口
+    bids = [x for x in bids if x[0] > 0 and x[1] > 0]
+    asks = [x for x in asks if x[0] > 0 and x[1] > 0]
+    bv = sum(v for _p, v in bids)
+    av = sum(v for _p, v in asks)
+    return {"code": full, "name": f[1], "price": fv(3),
+            "prev_close": fv(4), "open": fv(5), "high": fv(33),
+            "low": fv(34), "time": f[30] if len(f) > 30 else "",
+            "phase": "盘中" if _market_live_session(mk) else "休市",
+            "auction": False, "bids": bids, "asks": asks,
+            "bid_vol": bv, "ask_vol": av,
+            "wei_bi": (bv - av) / (bv + av) * 100 if (bv + av) else 0.0,
+            "vol": fv(6), "amount": fv(37),
+            "limit_up": 0.0, "limit_down": 0.0,
+            "src": "腾讯" + ("港股" if mk == "hk" else "美股"),
+            "unit": "股"}
+
+
+def _order_book_hk(full):
+    return _order_book_tencent_market(full, "hk", "hk")
+
+
+def _order_book_us(full):
+    return _order_book_tencent_market(full, "us", "us")
+
+
 def fetch_order_book(full, ttl=_ORDER_BOOK_TTL):
-    """A 股五档盘口 + 集合竞价状态（腾讯优先、新浪兜底，3s 缓存）。
+    """盘口（v7.5.28 全市场）：A股五档+集合竞价（腾讯→新浪）；加密=币安
+    depth 五档（OKX 兜底）；期货=新浪 nf_ 多档；港/美=腾讯报价五档位
+    （休市/源无盘口时为空，面板如实提示）。3s 缓存，失败回退过期缓存。
 
     auction=True 时 price 为竞价参考价、open 可能仍为 0；盘中 open 即
     当日开盘集合竞价成交价，vol 为集合竞价成交量（手）。"""
     full = normalize_code(full)
-    if _market_of(full) != "cn":
-        raise ValueError("盘口仅支持 A 股")
+    mk = _market_of(full)
+    chains = {"cn": (_order_book_tencent, _order_book_sina),
+              "crypto": (_order_book_crypto,),
+              "futures": (_order_book_fut,),
+              "hk": (_order_book_hk,),
+              "us": (_order_book_us,)}
+    fns = chains.get(mk)
+    if not fns:
+        raise ValueError(f"盘口不支持市场 {mk}")
     now = time.time()
     with _ORDER_BOOK_LOCK:
         hit = _ORDER_BOOK_CACHE.get(full)
         if hit and now - hit.get("ts", 0) < ttl:
             return hit
     last = None
-    for fn in (_order_book_tencent, _order_book_sina):
+    for fn in fns:
         try:
             d = fn(full)
             d["ts"] = now
@@ -6390,13 +6746,17 @@ def fetch_quote_cached(full: str, ttl=_IDX_QUOTE_TTL, persist=True):
 
 
 def _tick_quote_ttl(full):
-    """当前股票的行情快照 TTL（v7.5.3）。
+    """当前股票的行情快照 TTL（v7.5.3；v7.5.27 多市场实时K线）。
 
-    A 股交易时段用 2.5 秒，配合 TICK_MS=3s 做到准实时；休市、周末与
-    港股/美股/期货/加密保持 60 秒，避免无意义的高频请求。行情源单次
-    实测 ~0.2s（腾讯/新浪/同花顺同量级），3 秒轮询压力可控。
+    A 股交易时段 2.5 秒；crypto 7×24、港/美/期各自交易时段
+    （_market_live_session）同样 3 秒级——配合 quant /api/live 按需补拉
+    做到 TradingView 式实时变动K线；休市/周末保持 60 秒。
+    ini [predict] live_chart=0 关闭多市场实时（回 60 秒）。
     """
-    if _market_of(full) != "cn":
+    mk = _market_of(full)
+    if mk != "cn":
+        if getattr(CFG, "LIVE_CHART", True) and _market_live_session(mk):
+            return 3.0
         return _IDX_QUOTE_TTL
     hm = time.strftime("%H%M")
     if "0910" <= hm <= "1505" and _today_is_session() is not False:
@@ -6702,10 +7062,13 @@ def fetch_minute_lines(full, interval="1m", ttl=None):
         else:
             data = _fetch_minute_market(full, interval)
     except Exception:
+        # v7.5.29：降级缓存显式标 stale——此前沿用旧 hit 不标记，源全挂时
+        # 图表静默「不会动」且状态栏无任何提示
         if hit:
-            return hit
+            return dict(hit, stale=True)
         if cached:
-            data = dict(cached, ts=now, interval=interval, market=market)
+            data = dict(cached, ts=now, interval=interval, market=market,
+                        stale=True)
             if not data.get("bars"):
                 data["bars"] = _minute_bars_from_rows(
                     data.get("rows") or [], data.get("vols"))
@@ -6960,6 +7323,26 @@ def _market_last_expected(full):
     return d.strftime("%Y-%m-%d")
 
 
+def _market_live_session(mk):
+    """该市场此刻是否连续交易时段（v7.5.27 实时K线；北京时间近似）。
+
+    crypto 7×24；港股 09:30-12:00/13:00-16:00；美股 21:30-次日05:00
+    （冬夏令时通吃）；期货 09:00-15:00 + 夜盘 21:00-次日02:30（周五夜盘
+    到周六凌晨，周日无夜盘）。节假日不识别——由快照日期/新鲜度兜底。"""
+    if mk == "crypto":
+        return True
+    lt = time.localtime()
+    hm, wd = lt.tm_hour * 100 + lt.tm_min, lt.tm_wday
+    if mk == "hk":
+        return wd < 5 and (930 <= hm < 1200 or 1300 <= hm < 1600)
+    if mk == "us":
+        return (wd < 5 and hm >= 2130) or (0 < wd < 6 and hm < 500)
+    if mk == "futures":
+        return (wd < 5 and (900 <= hm < 1500 or hm >= 2100)) \
+            or (0 < wd < 6 and hm < 230)
+    return False
+
+
 _YF_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
 _YF_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "1h", "1d", "1wk",
                  "1mo"}
@@ -7110,6 +7493,62 @@ _TD_LOCK = threading.Lock()
 _TD_KEY_CACHE = {"ts": 0.0, "key": ""}
 _MKT_DAILY_SRC = {"src": "yahoo"}     # 最近一次多市场日K实际来源（日志用）
 
+# ---- v7.5.27 两机协同拉取：quant 机与本机直连源**并行竞速** ----
+_MKT_RACE_CB = {"fails": 0, "until": 0.0}   # quant 连续失败轻量熔断
+
+
+def _mkt_race_skip():
+    return time.time() < _MKT_RACE_CB["until"]
+
+
+def _mkt_race_note(ok):
+    if ok:
+        _MKT_RACE_CB.update(fails=0, until=0.0)
+    else:
+        _MKT_RACE_CB["fails"] += 1
+        if _MKT_RACE_CB["fails"] >= 3:
+            _MKT_RACE_CB["until"] = time.time() + 120
+
+
+def _race_sources(fns, timeout=30, prefer=None, grace=0.0):
+    """多源并行竞速：fns=[(name, fn)]，第一个有效（非空）结果即返回
+    (name, result)，其余任务取消（不等待在途请求，避免慢源拖住快源）。
+    全部失败抛 RuntimeError（附最后异常）。
+
+    prefer/grace（v7.5.27 实时快照用）：竞速冠军非 prefer 且 prefer 仍在途
+    时，最多再等 grace 秒——prefer 有效则改用 prefer（实时性优先于速度：
+    Yahoo 加密 meta 有分钟级延迟，quant live 是秒级 tick）；失败/超时
+    仍用冠军。日K等定型数据不设 prefer，纯速度优先。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    ex = ThreadPoolExecutor(max_workers=max(1, len(fns)))
+    futs = {ex.submit(fn): name for name, fn in fns}
+    last = None
+    try:
+        for fu in as_completed(futs, timeout=timeout):
+            try:
+                r = fu.result()
+            except Exception as e:        # noqa: BLE001 - 单源失败继续竞速
+                last = e
+                continue
+            if r:
+                name = futs[fu]
+                if prefer and name != prefer and grace > 0:
+                    pf = next((f for f, n in futs.items()
+                               if n == prefer and not f.done()), None)
+                    if pf is not None:
+                        try:
+                            pr = pf.result(timeout=grace)
+                            if pr:
+                                return prefer, pr
+                        except Exception:   # noqa: BLE001
+                            pass
+                return name, r
+    except TimeoutError:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    raise RuntimeError(f"多源竞速全失败: {last}")
+
 
 def _td_key():
     """Twelve Data API key（60 秒缓存）；空串＝未配置，美股走 Yahoo。"""
@@ -7218,89 +7657,110 @@ def _td_quote(sym):
 
 
 def fetch_market_daily(full, count=None):
-    """多市场日K默认源分级（v7.5.18）：加密=币安公共K线 → quant 机 →
-    Yahoo；港/美/期=quant 机 → TD(美股) → Yahoo。备用源全部保留。
+    """多市场日K（v7.5.27 两机协同）：quant 机与本机直连源**并行竞速**，
+    第一个有效结果即用——quant 读 tailnet 同源实时库，本机同时拉
+    币安(crypto)/TD(美股有key)/Yahoo，谁快用谁，不再串行等 quant 超时。
 
-    - 币安 `_fetch_binance_daily`：免 key 公共 /api/v3/klines，1d UTC
-      自然日，与工程「已完成 UTC 日」口径一致；
-    - quant `_fetch_quant`：tailnet 内网，sm70x/global_daily 同源实时库
-      （hk:00700 / us:AAPL / fut:RB0 等同构编码），无强制限频；
-    - Yahoo 1d period=10y 一次拉足；TD 一次 5000 根，同为拆股复权口径，
-      上层照旧差量入库、整只替换。任一级失败自动落下一级。"""
+    quant 连续失败 3 次轻量熔断 120s（期间只跑本机源）；竞速全失败
+    抛异常，上层 _get_daily_market 照旧回退本地缓存。
+    口径不变：币安 1d UTC 自然日；TD/Yahoo 拆股复权；差量入库整只替换。"""
     n = int(count or CFG.MAX_FETCH_BARS * 2)
     mk = _market_of(full)
-    if mk == "crypto":
-        try:
-            rows = _fetch_binance_daily(full, n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "binance"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("币安日K回落 quant/yahoo %s: %s", full, e)
-    if QUANT_URL:
-        try:
-            rows = _fetch_quant(full, n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "quant"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("quant 日K回落 td/yahoo %s: %s", full, e)
-    if mk == "us":
-        try:
-            rows = _td_daily(_market_yf_symbol(full), n)
-            if rows:
-                _MKT_DAILY_SRC["src"] = "twelvedata"
-                return rows[-n:] if n and len(rows) > n else rows
-        except Exception as e:
-            flog.info("twelvedata 日K回落 yahoo %s: %s", full, e)
     yf = _market_yf_symbol(full)
-    j = _yf_chart(yf, interval="1d", period="10y")
-    rows = _yf_rows(j, "1d")
-    _MKT_DAILY_SRC["src"] = "yahoo"
+
+    def _quant_guarded():
+        try:
+            r = _fetch_quant(full, n)
+            _mkt_race_note(True)
+            return r
+        except Exception:
+            _mkt_race_note(False)
+            raise
+
+    fns = []
+    if QUANT_URL and not _mkt_race_skip():
+        fns.append(("quant", _quant_guarded))
+    if mk == "crypto":
+        fns.append(("binance", lambda: _fetch_binance_daily(full, n)))
+    if mk == "us" and _td_key():
+        fns.append(("twelvedata",
+                    lambda: _td_daily(_market_yf_symbol(full), n)))
+    fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
+    name, rows = _race_sources(fns, timeout=40)
+    _MKT_DAILY_SRC["src"] = name
     return rows[-n:] if n and len(rows) > n else rows
 
 
 def fetch_market_quote(full):
-    """多市场快照：美股配了 Twelve Data key 时优先 TD，否则 Yahoo 5d 日K meta。"""
-    if _market_of(full) == "us":
-        try:
-            q = _td_quote(_market_yf_symbol(full))
-            if q:
-                return q
-        except Exception as e:
-            flog.info("twelvedata 快照回落 yahoo %s: %s", full, e)
+    """多市场快照（v7.5.27 两机协同）：quant /api/live 与 Yahoo 并行竞速，
+    第一个有效结果即用；quant 实时快照开市按需补拉（8s 新鲜度），闭市
+    返回旧快照。竞速全失败时美股再试 TD（不占竞速名额，护免费层额度）。"""
+    mk = _market_of(full)
     yf = _market_yf_symbol(full)
-    j = _yf_chart(yf, interval="1d", period="5d")
-    rows = _yf_rows(j, "1d")
-    if not rows:
-        raise RuntimeError(f"{full} yahoo 无数据")
-    meta = ((j.get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
-    last_row = rows[-1]
-    prev = 0.0
-    # 上一交易日收盘优先（meta.chartPreviousClose 是 5 日窗口起点前的收盘，
-    # 直接当昨收会把日涨跌算成多日累计）
-    if len(rows) > 1:
-        prev = rows[-2]["close"]
-    if not prev:
+
+    def _yahoo():
+        j = _yf_chart(yf, interval="1d", period="5d")
+        rows = _yf_rows(j, "1d")
+        if not rows:
+            raise RuntimeError(f"{full} yahoo 无数据")
+        meta = ((j.get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
+        last_row = rows[-1]
+        prev = 0.0
+        # 上一交易日收盘优先（meta.chartPreviousClose 是 5 日窗口起点前的
+        # 收盘，直接当昨收会把日涨跌算成多日累计）
+        if len(rows) > 1:
+            prev = rows[-2]["close"]
+        if not prev:
+            try:
+                prev = float(meta.get("chartPreviousClose") or 0)
+            except (TypeError, ValueError):
+                prev = 0.0
+        if not prev:
+            prev = last_row["open"] or last_row["close"]
+        ts = int(meta.get("regularMarketTime") or 0)
+        return {
+            "name": (meta.get("longName") or meta.get("shortName") or ""),
+            "price": float(last_row["close"]),
+            "prev_close": float(prev),
+            "open": float(meta.get("regularMarketOpen") or last_row["open"]),
+            "high": float(meta.get("regularMarketDayHigh") or last_row["high"]),
+            "low": float(meta.get("regularMarketDayLow") or last_row["low"]),
+            "time": (time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
+                     if ts else last_row["date"].replace("-", "")),
+            "currency": meta.get("currency"),
+            "market": mk,
+        }
+
+    def _quant_guarded():
         try:
-            prev = float(meta.get("chartPreviousClose") or 0)
-        except (TypeError, ValueError):
-            prev = 0.0
-    if not prev:
-        prev = last_row["open"] or last_row["close"]
-    ts = int(meta.get("regularMarketTime") or 0)
-    return {
-        "name": (meta.get("longName") or meta.get("shortName") or ""),
-        "price": float(last_row["close"]),
-        "prev_close": float(prev),
-        "open": float(meta.get("regularMarketOpen") or last_row["open"]),
-        "high": float(meta.get("regularMarketDayHigh") or last_row["high"]),
-        "low": float(meta.get("regularMarketDayLow") or last_row["low"]),
-        "time": (time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
-                 if ts else last_row["date"].replace("-", "")),
-        "currency": meta.get("currency"),
-        "market": _market_of(full),
-    }
+            r = _fetch_quant_live(full)
+            _mkt_race_note(True)
+            return r
+        except Exception:
+            _mkt_race_note(False)
+            raise
+
+    fns = []
+    if QUANT_URL and getattr(CFG, "LIVE_CHART", True) \
+            and not _mkt_race_skip():
+        fns.append(("quant-live", _quant_guarded))
+    fns.append(("yahoo", _yahoo))
+    try:
+        name, q = _race_sources(fns, timeout=25,
+                                prefer="quant-live" if len(fns) > 1 else None,
+                                grace=2.5)
+        q.setdefault("src", name)
+        return q
+    except Exception as e:
+        if mk == "us" and _td_key():
+            try:
+                q = _td_quote(yf)
+                if q:
+                    q["src"] = "twelvedata"
+                    return q
+            except Exception as e2:
+                flog.info("twelvedata 快照兜底也失败 %s: %s", full, e2)
+        raise
 
 
 def _get_daily_market(full, tail=None):
@@ -8706,8 +9166,9 @@ def daily_pick_score(rows, ind_ctx=None):
 
     def _wadd(dim, pts, reason=None):
         nonlocal sc
-        sc += int(round(pts * CFG.IND_W.get(dim, 1.0)))
-        if reason and pts:
+        w = CFG.IND_W.get(dim, 1.0)
+        sc += int(round(pts * w))
+        if reason and pts and w:      # 0 权维度（如 v7.5.26 KDJ）不再列理由
             reasons.append(reason)
 
     if dif[i - 1] <= dea[i - 1] and dif[i] > dea[i]:
@@ -10004,6 +10465,9 @@ def market_phase_text(time_str, market=None):
         return f"{snap_d[4:6]}-{snap_d[6:8]} {hm} {suffix}（快照非今日）"
     if market == "crypto":
         return hm + " UTC 盘中（7×24）"
+    if market in ("hk", "us", "futures"):
+        # v7.5.27：港/美/期按各自时段标注，不再套 A 股阶段
+        return hm + (" 盘中" if _market_live_session(market) else " 休市")
     if hhmm < 915:
         return hm + " 盘前"
     if hhmm < 925:
@@ -10258,6 +10722,11 @@ def load_research_ablation(full):
         # 不能沿用本地研究缓存的 5 日 TTL（周更批次会整批被判过期）。
         # 对 quant 以「批次 ts 与文件 mtime 较新者」为准，给 30 天有效期。
         is_quant = str(_RESEARCH_ABL.get("source") or "") == "quant"
+        # v7.5.25：本地计算模式（local_ablation=1 且 ablation_sync=0）不消费
+        # quant 批次缓存 → 回退本地消融（真实交易笔数/训练期/牛熊评分）。
+        if is_quant and getattr(CFG, "LOCAL_ABLATION", True) \
+                and not getattr(CFG, "ABLATION_SYNC", True):
+            return None
         ttl = 30 * 86400 if is_quant else STRAT_TTL
         fresh_ts = max(float(_RESEARCH_ABL["ts"] or 0.0),
                        float(_RESEARCH_ABL["mtime"] or 0.0)) \
@@ -10269,6 +10738,14 @@ def load_research_ablation(full):
             return None
         c = dict(c)
         c.setdefault("ts", _RESEARCH_ABL["ts"])
+        # v7.5.24：旧 quant 批次 val.trades=0 是占位（CSV 未发布交易笔数），
+        # 归一为 None，弹窗显示 "-" 而非误导性的「交易0笔」。
+        if str(c.get("source") or "") == "quant":
+            for _v in (list((c.get("mode_candidates") or {}).values())
+                       + list(c.get("candidates") or [])):
+                _va = (_v or {}).get("val")
+                if isinstance(_va, dict) and _va.get("trades") == 0:
+                    _va["trades"] = None
         return c
     except Exception:
         return None
@@ -10460,7 +10937,8 @@ def _sell_cd(rp):
 
 
 def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
-                       use_chips=True, pre=None):
+                       use_chips=True, pre=None, w_override=None,
+                       rsi_mode="momentum"):
     """多维评分信号（消融用，与GUI打分同构；筹码维度限尾段提速）。
     rp: 风险参数（buy_th/cooldown/sell_cooldown）。pre 为 _composite_precompute 结果，
     同一只股票多档复用可避免重复计算指标。返回 [(i,date,"BUY"/"SELL",reason)]。
@@ -10470,7 +10948,16 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
     （EWMA），50% 保持基础权重、越高放大（≤×3）、越低缩小（≥×0.3），样本数
     不足 DYN_W_WARMUP 时按比例收缩到基础权重。结算严格因果：第 i 日只结算
     i-HORIZON 日的贡献（其结果收盘此时才可知），对消融/回测无前视污染。
-    ini [predict] dyn_weights=0 关闭（回静态 IND_W）。"""
+    ini [predict] dyn_weights=0 关闭（回静态 IND_W）。
+
+    v7.5.26 优化（800只A股×三档回测验证，research/composite_opt_*）：
+      · RSI 默认改 **momentum 动量口径**（与 GUI 打分 v4.0.1 对齐）：
+        训练段选型分稳健/保守档第一（PF 1.36→1.49），验证段三档配对净胜；
+      · KDJ 维度剔除（IND_W["KDJ"]=0）：训练 PF/回撤三档全改善。
+    研究口径参数（backtests/backtest_composite_opt.py 变体回测用）：
+      w_override: {维度: 权重} 覆盖 IND_W 基础权重（0=剔除该维度）；
+      rsi_mode:  "momentum"=动量（默认：<30 弱势-1 / >70 强势+1）
+                 "revert"=均值回归（v7.5.25 前旧口径：超卖回升+2/超买回落-2）。"""
     n = len(rows)
     if n < 60:
         return []
@@ -10494,9 +10981,15 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
                                 and k_[i] > 65)
                     else 1 if k_[i] > d_[i] else -1)
         if r6[i] is not None and r6[i - 1] is not None:
-            s["RSI"] = (2 if (r6[i - 1] < 20 and r6[i] >= 20)
-                        else -2 if (r6[i - 1] > 80 and r6[i] <= 80)
-                        else 1 if r6[i] < 30 else -1 if r6[i] > 70 else 0)
+            if rsi_mode == "momentum":
+                # GUI v4.0.1 动量口径：超卖=弱势延续不加分，强势=延续加分
+                s["RSI"] = (-1 if r6[i] < 30
+                            else 1 if r6[i] > 70 else 0)
+            else:
+                s["RSI"] = (2 if (r6[i - 1] < 20 and r6[i] >= 20)
+                            else -2 if (r6[i - 1] > 80 and r6[i] <= 80)
+                            else 1 if r6[i] < 30
+                            else -1 if r6[i] > 70 else 0)
         c, cp = rows[i]["close"], rows[i - 1]["close"]
         v5 = sum(vols_d[max(0, i - 5):i]) / max(1, min(5, i))
         vr_d = vols_d[i] / v5 if v5 > 0 else 0.0
@@ -10560,11 +11053,14 @@ def _composite_signals(rows, rp, idx_chg_by_date=None, chip_tail=400,
             raw[i] = _raw_scores(i)
 
     # ---- 在线训练：每维度「看对率」EWMA + 样本数收缩 ----
-    hits = {d: 0.5 for d in CFG.IND_W}
-    nsamp = {d: 0 for d in CFG.IND_W}
+    base_w = dict(CFG.IND_W)
+    if w_override:
+        base_w.update(w_override)
+    hits = {d: 0.5 for d in base_w}
+    nsamp = {d: 0 for d in base_w}
 
     def _dyn_w(dim):
-        base = CFG.IND_W.get(dim, 1.0)
+        base = base_w.get(dim, 1.0)
         if not CFG.DYN_WEIGHTS:
             return base
         q = hits.get(dim, 0.5) - 0.5           # -0.5 ~ +0.5
@@ -13275,8 +13771,12 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # 预测错位一天）。crypto 7×24：Yahoo 时间戳为 UTC，UTC 当日任何时刻
     # 都可合成实时 bar（v7.5.2）。
     live_ok = bool(snap_d == today_compact and q["price"] > 0)
-    if mk != "crypto":
+    if mk == "cn":
         live_ok = live_ok and 930 <= hhmm < 1500
+    elif mk != "crypto":
+        # v7.5.27：港/美/期按各自交易时段（北京近似）合成实时bar——
+        # 旧版把 A股 9:30~15:00 套所有市场，美股/期货夜盘永远没有实时K线
+        live_ok = live_ok and _market_live_session(mk)
     if live_ok and not (rows and rows[-1]["date"] == today_str):
         pc0 = q["prev_close"] or (rows[-1]["close"] if rows else 0)
         lo0 = q["low"] if q["low"] > 0 else min(q["price"], q["open"] or q["price"])
@@ -13945,7 +14445,10 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
             avg1 = sum(x["n1_cl"] for x in samples if x.get("n1_cl") is not None) / len(samples)
             items.append(("相似样本", 1 if avg1 > 0 else -1,
                           f"次日均涨跌{avg1*100:+.1f}%"))
-        # 各维度加权求和（权重与信号打分共用 CFG.IND_W）
+        # 各维度加权求和（权重与信号打分共用 CFG.IND_W）；
+        # v7.5.26：0 权维度（KDJ）整行剔除，避免 [+]/[-] 标记误导有贡献
+        items = [it for it in items
+                 if CFG.IND_W.get(it[0], 1.0) != 0 or it[0] not in CFG.IND_W]
         score = sum(int(round(s * CFG.IND_W.get(lab, 1.0)))
                     for lab, s, _ in items)
         if score >= 4:
@@ -13975,6 +14478,24 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # ---- 幽灵K线：T+5 / T+10（白色虚线边框，随所选策略融合预测）----
     # T+1 已由 pred 承担（slice_view 追加）；增量加载时同口径重算（见 _apply_progressive）
     ghosts = _build_ghosts(o_today, multi_pred)
+
+    # ---- v7.5.25：新增副图指标（复用策略工坊算法，与工坊同源同参数默认）----
+    # CCI/WR/MFI/ATR 周期14、BIAS 6、ROC/PSY 12、OBV 累计；预热期 None。
+    ind_ext = {}
+    try:
+        _p14 = {"period": 14}
+        ind_ext = {
+            "cci": _st_ind_cci(disp_rows, _p14),
+            "wr": _st_ind_williams_r(disp_rows, _p14),
+            "bias": _st_ind_bias(disp_rows, {"period": 6}),
+            "obv": _st_ind_obv(disp_rows, {}),
+            "mfi": _st_ind_mfi(disp_rows, _p14),
+            "roc": _st_ind_roc(disp_rows, {"period": 12}),
+            "psy": _st_ind_psy(disp_rows, {"period": 12}),
+            "atr": _st_ind_atr(disp_rows, _p14),
+        }
+    except Exception:
+        log.exception("新增副图指标计算失败(忽略)")
 
     return {
         "quote": q, "full_code": full, "disp_rows": disp_rows,
@@ -14009,7 +14530,7 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         "ind": {"ma": mas, "dif": dif, "dea": dea, "mhist": mhist,
                 "k": k_, "d": d_, "j": j_, "rsi6": r6, "rsi12": r12,
                 "boll_mid": b_mid, "boll_up": b_up, "boll_low": b_low, "pdi": pdi_a, "mdi": mdi_a, "adx": adx_a,
-                "vr_arr": vr_arr},
+                "vr_arr": vr_arr, **ind_ext},
         "vols": vols,
         "chips": chips,
         "action": action,
@@ -17524,8 +18045,29 @@ def slice_view(res, show_n, pan=0):
         "signals": [(i - off, dt, t, txt) for i, dt, t, txt in res["signals"]
                     if off <= i < end],
     }
+    # v7.5.25：新增副图指标切片（CCI/WR/BIAS/OBV/MFI/ROC/PSY/ATR）
+    for _k in ("cci", "wr", "bias", "obv", "mfi", "roc", "psy", "atr"):
+        view[_k] = (res["ind"].get(_k)
+                    or [None] * len(res["disp_rows"]))[off:end]
     view["ghost_n"] = len(ghosts)
     return view
+
+
+# ---- v7.5.25：新增副图指标状态标注（图例随多空变色，不再固定色）----
+
+def _ext_obv_state(v, arr, bars):
+    """OBV 能量方向：与 5 根前比较（累计值绝对大小无意义，看趋势）。"""
+    vals = [x for x in arr if x is not None]
+    if len(vals) >= 6:
+        return ("能量上升", "UP") if v > vals[-6] else ("能量下降", "DOWN")
+    return ("", "AXIS_TXT")
+
+
+def _ext_atr_state(v, arr, bars):
+    """ATR 无多空属性：标注相对现价的波动百分比。"""
+    c = next((b.get("close") for b in reversed(bars or [])
+              if b.get("close")), None)
+    return (f"波动 {v / c * 100:.1f}%", "AXIS_TXT") if c else ("", "AXIS_TXT")
 
 
 # ================= GUI =================
@@ -17805,17 +18347,20 @@ def ai_fallback_config():
     return enabled, base, model, key
 
 
-def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True):
+def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True,
+                  base_url=""):
     """主 AI 接口调用；失败自动切备选供应商（Ollama 等 OpenAI 兼容）。
 
-    备选请求会去掉 DeepSeek 专属 thinking/reasoning_effort 字段，避免本地
-    模型拒绝未知参数；主接口 401/格式异常同样会尝试备选（本地兜底）。"""
+    base_url 非空=显式路由到指定接口（v7.5.28 多接口列表），不再自动
+    切备选（用户明确选了接口）。备选请求会去掉 DeepSeek 专属
+    thinking/reasoning_effort 字段，避免本地模型拒绝未知参数。"""
     try:
-        return _ai_http_json(_ai_chat_url(), payload, api_key, timeout,
+        return _ai_http_json(_ai_chat_url(base_url), payload, api_key, timeout,
                              session=session)
     except Exception as exc:
         enabled, base, model, key = ai_fallback_config()
-        if not allow_fallback or not enabled or not base or not model:
+        if base_url or not allow_fallback or not enabled or not base \
+                or not model:
             raise
         p2 = dict(payload)
         p2["model"] = model
@@ -18464,16 +19009,20 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
     从而复用同一份数据（不重复拼装）。model 缺省用 ini 配置的 AI_MODEL。
     system 缺省用 ai_system_prompt()（通用要求+当前风险偏好约束）。
     session 见 _ai_session_id（opencode zen 必需）。
-    return_message=True 时返回原始 message dict（含 reasoning_content）。"""
+    return_message=True 时返回原始 message dict（含 reasoning_content）。
+    v7.5.28：model 支持「接口名/模型ID」自动路由到对应接口。"""
+    _rb, _rk, _rm, _routed = _ai_route_for_model(model or AI_MODEL)
     payload = {
-        "model": model or AI_MODEL,
+        "model": _rm,
         "messages": [{"role": "system",
                       "content": system or ai_system_prompt()}]
                     + list(messages),
         "temperature": 0.3,
     }
     payload.update(_ai_thinking_params(thinking, effort))
-    d = _ai_chat_json(payload, api_key, timeout, session=session)
+    d = _ai_chat_json(payload, (_rk or api_key) if _routed else api_key,
+                      timeout, session=session,
+                      base_url=_rb if _routed else "")
     _ai_usage_add(usage_sink, d.get("usage"))
     try:
         msg = d["choices"][0]["message"]
@@ -20179,7 +20728,11 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          thinking=None, effort=None):
     """带工具调用的多轮 chat（OpenAI 兼容，DeepSeek/Claude/GLM 等均可用）。
     返回 (content, reasoning_content)。DeepSeek 工具轮内必须回传
-    reasoning_content；其它网关无该字段时省略。"""
+    reasoning_content；其它网关无该字段时省略。
+    v7.5.28：model 支持「接口名/模型ID」自动路由。"""
+    _rb, _rk, _rm, _routed = _ai_route_for_model(model or AI_MODEL)
+    _key = (_rk or api_key) if _routed else api_key
+    _base = _rb if _routed else ""
     msgs = [{"role": "system", "content": system or ai_system_prompt()}]
     msgs += [dict(m) for m in messages]
     tools = ai_tool_specs()
@@ -20188,14 +20741,15 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         if on_event:
             on_event("round", str(rnd + 1))
         payload = {
-            "model": model or AI_MODEL,
+            "model": _rm,
             "messages": msgs,
             "tools": tools,
             "tool_choice": "auto",
             "temperature": 0.3,
         }
         payload.update(_ai_thinking_params(thinking, effort))
-        d = _ai_chat_json(payload, api_key, timeout, session=session)
+        d = _ai_chat_json(payload, _key, timeout, session=session,
+                          base_url=_base)
         _ai_usage_add(usage_sink, d.get("usage"))
         try:
             msg = d["choices"][0]["message"]
@@ -20280,6 +20834,62 @@ def _load_sm_brand_logo(master, width=560):
         return None
 
 
+class _EmbedWin(tk.Frame):
+    """设置嵌入容器（v7.5.30）：伪装 Toplevel 窗口 API（title/geometry/
+    transient 等空操作），让既有设置构建代码零改动嵌入右侧栏；
+    destroy()=关闭面板并切回预测参考。"""
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=DARK_BG)
+        self._app = app
+
+    def title(self, *a):
+        pass
+
+    def geometry(self, *a):
+        pass
+
+    def transient(self, *a):
+        pass
+
+    def resizable(self, *a):
+        pass
+
+    def minsize(self, *a):
+        pass
+
+    def maxsize(self, *a):
+        pass
+
+    def attributes(self, *a):
+        pass
+
+    def protocol(self, *a):
+        pass
+
+    def iconphoto(self, *a):
+        pass
+
+    def lift(self, *a):
+        pass
+
+    def deiconify(self, *a):
+        pass
+
+    def focus_force(self, *a):
+        pass
+
+    def destroy(self):
+        app = self._app
+        try:
+            app._rt_panels.pop("设置", None)
+            if getattr(app, "_rt_choice", "") == "设置":
+                app._switch_rt("预测参考")
+        except Exception:
+            pass
+        super().destroy()
+
+
 class App:
     PANEL_H = {"main": 400, "vol": 110, "ind": 160}
     REFRESH_MS = 15 * 60 * 1000     # 完整重分析间隔
@@ -20324,6 +20934,13 @@ class App:
         # 初始值仅作构建期上限；实际宽度由 _rt_fit_width() 按当前面板
         # 内容自适应（预测参考/AI/盘口/插件各自不同），不再固定占 29% 屏宽。
         self._rt_width = max(330, min(480, int(sw * 0.24)))
+        _rtw = (getattr(self, "settings", {}) or {}).get("rt_width")
+        if _rtw:
+            try:
+                self._rt_width = max(220, min(620, int(_rtw)))
+                self._rt_width_manual = True
+            except (TypeError, ValueError):
+                pass
         self._rt_collapsed = False
         self._rt_col = None
         self._rt_handle_btn = None
@@ -20376,17 +20993,20 @@ class App:
         self._axis_lpad = 0            # 轴标签左边距让位（_draw_main 计算）
         self.show_n = tk.IntVar(value=30 if self.compact else 60)
         self.ind_name = tk.StringVar(value="MACD")
-        self.show_chips = tk.BooleanVar(value=not self.compact)
+        self.show_chips = tk.BooleanVar(value=False)   # v7.5.30 默认收起
         # 小屏默认折叠副图（成交量/指标），纵向空间全给主图（类同花顺）；
         # 分辨率检测：主图预估高度不足 380px 也默认折叠
         self.fold_sub = tk.BooleanVar(
             value=self.compact or self.PANEL_H["main"] < 380)
         self._fold_manual = False      # 用户手动切换后不再自动干预
         self.view_pan = 0       # 平移偏移：0=最新，正=往左看更早
-        self.ma_on = {nn: tk.BooleanVar(value=True) for nn in MA_COLORS}
-        self.show_boll = tk.BooleanVar(value=True)    # BOLL 独立打勾（与 MA 同位）
+        # v7.5.30：默认只开 MA5/20/60，BOLL 收起（右键主图可开关）
+        self.ma_on = {nn: tk.BooleanVar(value=(nn in (5, 20, 60)))
+                      for nn in MA_COLORS}
+        self.show_boll = tk.BooleanVar(value=False)
         self.minute_mode = tk.BooleanVar(value=False)  # 分时视图（v6.6.5）
         self.minute_view = tk.StringVar(value="日K")  # 日K/分时/1分K...（v7.5.5）
+        self.minute_ind = tk.StringVar(value="MACD")  # 分时副图指标（v7.5.29）
         self._minute_n = None         # 分时可视根数（None=全部）
         self._minute_pan = 0          # 分时平移：0=最新，正=往左看更早
         self._minute_code = ""        # 分时缩放状态所属代码
@@ -20653,18 +21273,8 @@ class App:
             self.cmb_minute_tf.pack(side="left", padx=2)
             self.cmb_minute_tf.bind("<<ComboboxSelected>>",
                                     lambda e: self._minute_tf_changed())
-            ttk.Label(top2, text="根数:").pack(side="left")
-            cb = ttk.Combobox(top2, textvariable=self.show_n, width=4,
-                              state="readonly", values=[15, 30, 45, 60])
-            cb.pack(side="left", padx=2)
-            cb.bind("<<ComboboxSelected>>", lambda e: self._n_changed())
-            ttk.Label(top2, text="副图:").pack(side="left")
-            ci = ttk.Combobox(top2, textvariable=self.ind_name, width=6,
-                              state="readonly", values=["MACD", "KDJ", "RSI", "ADX", "量比"])
-            ci.pack(side="left", padx=2)
-            ci.bind("<<ComboboxSelected>>", lambda e: self._rerender())
-            ttk.Checkbutton(top2, text="BOLL", width=5, variable=self.show_boll,
-                            command=self._rerender).pack(side="left", padx=2)
+            # v7.5.30：指标切换改右键副图；根数/均线/BOLL 打钩移除
+            #（滚轮缩放调根数；右键主图开关 MA/BOLL/筹码峰）
             ttk.Checkbutton(top2, text="AI线", width=5,
                             variable=self.show_ai_lines,
                             command=self._rerender).pack(side="left", padx=2)
@@ -20692,22 +21302,7 @@ class App:
             self.cmb_minute_tf.pack(side="left", padx=3)
             self.cmb_minute_tf.bind("<<ComboboxSelected>>",
                                     lambda e: self._minute_tf_changed())
-            ttk.Label(top, text="根数:").pack(side="left")
-            cb = ttk.Combobox(top, textvariable=self.show_n, width=5,
-                              state="readonly", values=[30, 60, 90, 120])
-            cb.pack(side="left", padx=3)
-            cb.bind("<<ComboboxSelected>>", lambda e: self._n_changed())
-            ttk.Label(top, text="副图指标:").pack(side="left")
-            ci = ttk.Combobox(top, textvariable=self.ind_name, width=6,
-                              state="readonly",
-                              values=["MACD", "KDJ", "RSI", "ADX", "量比"])
-            ci.pack(side="left", padx=3)
-            ci.bind("<<ComboboxSelected>>", lambda e: self._rerender())
-            tk.Checkbutton(top, text="BOLL", variable=self.show_boll,
-                           command=self._rerender, font=("Consolas", 8),
-                           bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
-                           activeforeground=FG_MAIN,
-                           selectcolor=FIELD_BG).pack(side="left")
+            # v7.5.30：指标切换改右键副图；根数/均线/BOLL 打钩移除
             tk.Checkbutton(top, text="AI线", variable=self.show_ai_lines,
                            command=self._rerender, font=("Consolas", 8),
                            bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
@@ -20736,17 +21331,7 @@ class App:
         else:
             ttk.Separator(top, orient="vertical").pack(side="left", fill="y",
                                                        padx=8)
-            for nn in sorted(MA_COLORS):
-                tk.Checkbutton(top, text=f"MA{nn}", variable=self.ma_on[nn],
-                               command=self._rerender, font=("Consolas", 8),
-                               bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
-                               activeforeground=FG_MAIN,
-                               selectcolor=FIELD_BG).pack(side="left")
-            tk.Checkbutton(top, text="筹码峰", variable=self.show_chips,
-                           command=self._rerender, font=("Consolas", 8),
-                           bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
-                           activeforeground=FG_MAIN,
-                           selectcolor=FIELD_BG).pack(side="left")
+            # v7.5.30：MA/BOLL/筹码峰开关移入主图右键菜单
             tk.Checkbutton(top, text="折叠副图", variable=self.fold_sub,
                            command=self._toggle_sub, font=("Consolas", 8),
                            bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
@@ -20827,6 +21412,9 @@ class App:
             rt_col.pack(side="right", fill="y", padx=(2, 8), pady=6)
             rt_col.pack_propagate(False)
             self._rt_col = rt_col
+            # v7.5.29：右侧栏宽拖拽分隔条（双击折叠用原 ▶ 按钮）
+            self._sash_rt = self._make_sash(body, "h", 1)
+            self._sash_rt.pack(side="right", fill="y", pady=6)
             right = ttk.LabelFrame(rt_col, text=" 预测参考 ", padding=4)
             right.pack(fill="both", expand=True)
             self._w_right = right
@@ -20873,6 +21461,12 @@ class App:
             self._rt_names.append("盘口")
             self._build_order_book_panel(ob)
 
+            # K线数据表格侧栏（v7.5.28 TradingView 式数据窗）
+            dt = tk.Frame(self._rt_content, bg=PANEL_BG)
+            self._rt_panels["数据表格"] = dt
+            self._rt_names.append("数据表格")
+            self._build_data_table_panel(dt)
+
             # AI Agent 侧栏（嵌入主界面右侧栏；不用独立窗口）
             ai = tk.Frame(self._rt_content, bg=PANEL_BG)
             self._rt_panels["AI Agent"] = ai
@@ -20905,22 +21499,36 @@ class App:
                          fill="x", pady=(3, 0))
         self._w_right = getattr(self, "_w_right", None)
 
-        # ---- 左侧：自选池（固定宽度；小屏省略）----
+        # ---- 左侧：自选池（v7.5.29 拖拽调宽/双击折叠；小屏省略）----
         if not self.compact:
+            _wfw = (getattr(self, "settings", {}) or {}).get("wf_width")
+            if _wfw:
+                try:
+                    self._wf_width = max(150, min(520, int(_wfw)))
+                except (TypeError, ValueError):
+                    pass
             wf = ttk.LabelFrame(body, text=" 自选池 ", padding=4)
             wf.pack(side="left", fill="y", padx=(8, 2), pady=2)
             wf.pack_propagate(False)
             wf.config(width=self._wf_width)
             self._wf_frame = wf
+            self._sash_wf = self._make_sash(body, "h", 0)
+            self._sash_wf.pack(side="left", fill="y", pady=2)
 
             self._wf_content = tk.Frame(wf, bg=DARK_BG)
             self._wf_content.pack(fill="both", expand=True)
 
             self.watch_list = ttk.Treeview(
-                self._wf_content, show="tree", selectmode="browse",
-                style="Watch.Treeview")
-            self.watch_list.column("#0", width=max(120, self._wf_width - 18),
-                                   stretch=True)
+                self._wf_content, show="tree headings", selectmode="browse",
+                style="Watch.Treeview", columns=("name", "px", "chg"))
+            # v7.5.28 TradingView 式多列行情表：代码 | 名称 | 现价 | 涨跌%
+            self.watch_list.heading("name", text="名称")
+            self.watch_list.heading("px", text="现价")
+            self.watch_list.heading("chg", text="涨跌%")
+            self.watch_list.column("#0", width=92, stretch=False)
+            self.watch_list.column("name", width=72, anchor="w", stretch=True)
+            self.watch_list.column("px", width=62, anchor="e", stretch=False)
+            self.watch_list.column("chg", width=64, anchor="e", stretch=False)
             self.watch_list.pack(fill="both", expand=True)
             self.watch_list.bind("<Double-Button-1>", self._on_pick)
             self.watch_list.bind("<Button-3>", self._watch_context_menu)
@@ -20934,6 +21542,23 @@ class App:
             sf = ttk.LabelFrame(self._wf_content, text=" 今日行业 ", padding=2)
             sf.pack(fill="both", expand=True, pady=(6, 0))
             self.sector_frame = sf
+            # v7.5.30：五大指数嵌入本面板顶部（名称/现价/涨跌% 三列）
+            idxf = tk.Frame(sf, bg=DARK_BG)
+            idxf.pack(fill="x", pady=(0, 3))
+            self.idx_labels = {}
+            for _r, (_code, _name) in enumerate(INDEX_CODES):
+                tk.Label(idxf, text=_name, font=("Microsoft YaHei", 8),
+                         fg=AXIS_TXT, bg=DARK_BG).grid(row=_r, column=0,
+                                                       sticky="w")
+                _lp = tk.Label(idxf, text="-", font=("Consolas", 9, "bold"),
+                               fg=FG_MAIN, bg=DARK_BG)
+                _lp.grid(row=_r, column=1, sticky="e", padx=(4, 4))
+                _lc = tk.Label(idxf, text="-", font=("Consolas", 8),
+                               bg=DARK_BG)
+                _lc.grid(row=_r, column=2, sticky="e")
+                self.idx_labels[_code] = (_lp, _lc)
+            idxf.columnconfigure(1, weight=1)
+            ttk.Separator(sf, orient="horizontal").pack(fill="x", pady=(0, 3))
             self.sector_txt = tk.Text(sf, height=8, wrap="word",
                                       font=("Consolas", 9),
                                       bg=PANEL_BG, fg=FG_MAIN, relief="flat",
@@ -20947,38 +21572,36 @@ class App:
         self.cv_main = Chart(left, self.PANEL_H["main"])
         self.cv_vol = Chart(left, self.PANEL_H["vol"])
         self.cv_ind = Chart(left, self.PANEL_H["ind"])
-        # grid 布局：窗口高度变化时三个面板按权重自适应缩放
-        left.grid_rowconfigure(0, weight=6)     # 主图
-        left.grid_rowconfigure(1, weight=2)     # 成交量
-        left.grid_rowconfigure(2, weight=3)     # 指标副图
-        for col in (0,):
-            left.grid_columnconfigure(col, weight=1)
+        # v7.5.29：分隔条拖拽调高 + 双击折叠副图（类 TradingView）
+        # 行布局：0主图 / 1分隔条 / 2成交量 / 3分隔条 / 4指标副图
+        _ph = (getattr(self, "settings", {}) or {}).get("panel_h") \
+            or [self.PANEL_H["main"], self.PANEL_H["vol"],
+                self.PANEL_H["ind"]]
+        try:
+            self._panel_w = [max(40.0, float(x)) for x in _ph][:3]
+            while len(self._panel_w) < 3:
+                self._panel_w.append(120.0)
+        except (TypeError, ValueError):
+            self._panel_w = [400.0, 110.0, 160.0]
+        self._w_left = left
+        self._row_hw(0, self._panel_w[0])
+        self._row_hw(2, self._panel_w[1])
+        self._row_hw(4, self._panel_w[2])
+        self.cv_main.configure(height=int(self._panel_w[0]))
+        self.cv_vol.configure(height=int(self._panel_w[1]))
+        self.cv_ind.configure(height=int(self._panel_w[2]))
+        left.grid_columnconfigure(0, weight=1)
         self.cv_main.grid(row=0, column=0, sticky="nsew", padx=(2, 2))
-        self.cv_vol.grid(row=1, column=0, sticky="nsew", padx=(2, 2))
-        self.cv_ind.grid(row=2, column=0, sticky="nsew", padx=(2, 2))
-        idxbar = ttk.LabelFrame(left, text=" 五大指数 ", padding=(6, 3))
-        idxbar.grid(row=3, column=0, sticky="ew", padx=(2, 2), pady=(4, 0))
-        self.idx_labels = {}
-        # 小屏：指数条不占主界面，收进【工具 → 五大指数】弹窗
-        if not getattr(self, "compact", False):
-            for col, (code, name) in enumerate(INDEX_CODES):
-                idxbar.columnconfigure(col, weight=1, uniform="idx")
-                cell = tk.Frame(idxbar, bg=DARK_BG)
-                cell.grid(row=0, column=col, sticky="nsew", padx=4)
-                tk.Label(cell, text=name, font=("Microsoft YaHei", 9),
-                         fg=AXIS_TXT, bg=DARK_BG).grid(row=0, column=0,
-                                                       sticky="w")
-                lc = tk.Label(cell, text="-", font=("Consolas", 9),
-                              bg=DARK_BG)
-                lc.grid(row=0, column=1, sticky="e", padx=(6, 0))
-                lp = tk.Label(cell, text="-", font=("Consolas", 10, "bold"),
-                              fg=FG_MAIN, bg=DARK_BG)
-                lp.grid(row=1, column=0, columnspan=2, sticky="w")
-                self.idx_labels[code] = (lp, lc)
-        idxbar.columnconfigure(len(INDEX_CODES), weight=0)
-        if getattr(self, "compact", False):
-            idxbar.grid_remove()
-        self._w_idxbar = idxbar
+        self.cv_vol.grid(row=2, column=0, sticky="nsew", padx=(2, 2))
+        self.cv_ind.grid(row=4, column=0, sticky="nsew", padx=(2, 2))
+        self._sash_v1 = self._make_sash(left, "v", 0)
+        self._sash_v1.grid(row=1, column=0, sticky="ew")
+        self._sash_v2 = self._make_sash(left, "v", 1)
+        self._sash_v2.grid(row=3, column=0, sticky="ew")
+        # v7.5.30：五大指数并入左侧「今日行业」面板（不再占图表下方一行；
+        # 小屏仍走 工具→五大指数 弹窗）。idx_labels 契约 (价格, 涨跌) 不变。
+        self.idx_labels = getattr(self, "idx_labels", {})
+        self._w_idxbar = None
 
         bottom = tk.Frame(self.root, bg=DARK_BG)
         bottom.pack(fill="both", padx=8, pady=(2, 6))
@@ -21007,6 +21630,19 @@ class App:
             cv.bind("<B1-Motion>", self._drag_move)
             cv.bind("<ButtonRelease-1>", self._drag_end)
             cv.bind("<Double-Button-1>", self._drag_reset)
+            # v7.5.28 TradingView 式键盘手势：←/→平移、↑/↓(或+/-)缩放、
+            # Home 回最新；点击图表即获得焦点
+            cv.configure(takefocus=1)
+            cv.bind("<Left>", lambda e: self._key_pan(-5))
+            cv.bind("<Right>", lambda e: self._key_pan(5))
+            cv.bind("<Up>", lambda e: self._key_zoom(-10))
+            cv.bind("<Down>", lambda e: self._key_zoom(10))
+            cv.bind("<Key-plus>", lambda e: self._key_zoom(-10))
+            cv.bind("<Key-minus>", lambda e: self._key_zoom(10))
+            cv.bind("<Home>", lambda e: self._drag_reset())
+        # v7.5.30：右键副图 = 指标切换菜单（日K/分时各自列表）
+        self.cv_ind.bind("<Button-3>", self._ind_context_menu)
+        self.cv_vol.bind("<Button-3>", self._ind_context_menu)
         # 用户画线（仅主图）：右键拖拽=直线；Ctrl+左键拖拽=方框（见 _drag_start）
         self.cv_main.bind("<ButtonPress-3>",
                           lambda e: self._user_draw_begin(e, "line"))
@@ -21367,9 +22003,10 @@ class App:
                 self._rt_names.append(name)
 
     def _rt_fit_width(self, name=None):
-        """右侧栏按当前面板内容取"刚好显示完整"的宽度，避免固定占屏。"""
+        """右侧栏按当前面板内容取"刚好显示完整"的宽度，避免固定占屏。
+        v7.5.29：用户拖拽分隔条手动调宽后不再自动适配（尊重手动尺寸）。"""
         col = getattr(self, "_rt_col", None)
-        if col is None:
+        if col is None or getattr(self, "_rt_width_manual", False):
             return
         name = name or getattr(self, "_rt_choice", "预测参考")
         req = (getattr(self, "_rt_req", {}) or {}).get(name)
@@ -21381,6 +22018,15 @@ class App:
                 req = self._rt_width
         req = max(1, int(req))
         sw = self.root.winfo_screenwidth()
+        if name == "设置":
+            # v7.5.30：设置嵌入需要更宽（左导航+右内容），用户仍可拖分隔条
+            target = max(560, min(900, int(sw * 0.62)))
+            try:
+                col.config(width=target)
+            except Exception:
+                return
+            self._rt_width = target
+            return
         cap = max(300, min(560, int(sw * 0.34)))
         # +22：面板内边距 + 滚动条；盘口/预测参考另有内容最小宽度
         target = max(220, min(cap, req + 22))
@@ -21423,6 +22069,9 @@ class App:
                 self._refresh_limit_stocks()
             except Exception:
                 log.debug("切到盘口刷新失败", exc_info=True)
+        if name == "数据表格":
+            # pack 后尚未 mapped，延迟到布局完成再填表
+            self._safe_after(60, self._refresh_data_table)
 
     # ---------- 画线指导侧栏（v7.4.4） ----------
 
@@ -21806,15 +22455,12 @@ class App:
             full = normalize_code(full)
         except ValueError:
             return
-        if _market_of(full) != "cn":
-            self._ob_data = None
-            self._ob_set_text("盘口\n仅支持 A 股")
-            return
+        # v7.5.28：全市场盘口（加密币安depth/期货新浪/港美腾讯），不再 cn-only
         if full != getattr(self, "_ob_code", ""):
             self._ob_data = None
         self._ob_busy = True
         self._ob_code = full
-        self._run_bg(lambda: fetch_order_book(full), self._ob_done)
+        self._run_rt(lambda: fetch_order_book(full), self._ob_done)
 
     def _ob_done(self, data, err):
         self._ob_busy = False
@@ -21841,17 +22487,22 @@ class App:
                  f"{d.get('phase') or '-'}  {d.get('time') or ''}",
                  f"现价 {price:.2f}  {arrow}{pct:+.2f}%",
                  f"昨收 {prev:.2f}  今开 {(d.get('open') or 0):.2f}"]
+        _mk = _market_of(code)
         if d.get("auction"):
             lines.append(f"集合竞价 参考 {price:.2f}  "
                          f"匹配 {(d.get('vol') or 0):.0f}手")
-        else:
+        elif _mk == "cn":
             lines.append(f"开盘竞价 {(d.get('open') or 0):.2f}  "
                          f"总量 {(d.get('vol') or 0):.0f}手")
+        elif d.get("vol"):
+            lines.append(f"总量 {d['vol']:.0f}{d.get('unit') or ''}"
+                         f"  源 {d.get('src') or ''}")
         lines.append("-" * 18)
         asks = list(d.get("asks") or [])
         bids = list(d.get("bids") or [])
         if not asks and not bids:
-            lines.append("（指数/该标的无五档盘口）")
+            lines.append("（休市/该源无盘口档位）" if _mk != "cn"
+                         else "（指数/该标的无五档盘口）")
         for i in range(len(asks) - 1, -1, -1):
             p, v = asks[i]
             lines.append(f"卖{i + 1} {p:>8.2f} {v:>8.0f}")
@@ -21920,7 +22571,8 @@ class App:
         row2.pack(fill="x", padx=6, pady=2)
         tk.Label(row2, text="模型", bg=bg, fg=AXIS_TXT,
                  font=("Microsoft YaHei", 8)).pack(side="left")
-        vals = list(dict.fromkeys(AI_MODEL_CHOICES + [AI_MODEL]))
+        vals = list(dict.fromkeys(AI_MODEL_CHOICES + [AI_MODEL]
+                                  + _AI_PROV_CACHE["labels"]))
         self._ai_model_var = tk.StringVar(value=AI_MODEL)
         self._ai_model_cmb = ttk.Combobox(
             row2, textvariable=self._ai_model_var, values=vals,
@@ -21932,6 +22584,19 @@ class App:
                   bg=BTN_BG, fg=BTN_FG, activebackground=BTN_HOVER,
                   activeforeground=BTN_FG, relief="flat", cursor="hand2",
                   font=("Microsoft YaHei", 8)).pack(side="left")
+
+        # v7.5.29：启动即后台聚合全部接口模型（填充下拉 + 裸模型路由缓存，
+        # 本地 Ollama sm703 等无需手动点刷新即可选）
+        def _prov_models_done(ms, err):
+            if err or not ms:
+                return
+            try:
+                if self._ai_model_cmb.winfo_exists():
+                    self._ai_model_cmb["values"] = list(dict.fromkeys(
+                        ms + AI_MODEL_CHOICES + [AI_MODEL]))
+            except tk.TclError:
+                pass
+        self._run_bg(lambda: fetch_all_provider_models(), _prov_models_done)
 
         qrow = tk.Frame(parent, bg=bg)
         qrow.pack(fill="x", padx=6, pady=(0, 2))
@@ -22600,23 +23265,164 @@ class App:
                   f"({chg:+.2f}%)"),
             fill=TITLE_TXT, font=("Microsoft YaHei", 8, "bold"))
 
-    def _ai_refresh_models(self):
-        key = get_ai_key()
-        if not key:
-            messagebox.showinfo("模型列表", "请先在设置中配置 AI Key",
-                                parent=self.root)
-            return
+    def _ai_provider_manager(self, parent, base_var, key_var):
+        """AI 接口列表管理（v7.5.28）：添加/编辑/删除/设为当前/测试。
+        模型下拉聚合所有启用接口的 /models，「接口名/模型ID」自动路由。"""
+        win = tk.Toplevel(parent)
+        win.title("AI 接口列表（OpenAI 兼容，可添加多个）")
+        win.configure(bg=DARK_BG)
+        win.transient(parent)
+        win.geometry("660x380")
+        cols = ("name", "base", "on", "act")
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=8)
+        for c, h, w in zip(cols, ("名称", "接口地址", "启用", "当前"),
+                           (110, 350, 50, 50)):
+            tv.heading(c, text=h)
+            tv.column(c, width=w, anchor="w" if c == "base" else "center")
+        tv.pack(fill="both", expand=True, padx=10, pady=(10, 4))
 
+        def refresh():
+            tv.delete(*tv.get_children())
+            for p in AI_PROVIDERS:
+                tv.insert("", "end", iid=p["id"], values=(
+                    p.get("name") or p["id"], p.get("base_url") or "",
+                    "✓" if p.get("enabled", True) else "✗",
+                    "★" if p.get("id") == AI_PROVIDER_ACTIVE else ""))
+
+        def _sel():
+            s = tv.selection()
+            return _ai_provider(s[0]) if s else None
+
+        def _edit(p=None):
+            dlg = tk.Toplevel(win)
+            dlg.title("编辑接口" if p else "添加接口")
+            dlg.configure(bg=DARK_BG)
+            dlg.transient(win)
+            dlg.geometry("480x220")
+            nv = tk.StringVar(value=(p or {}).get("name") or "")
+            bv = tk.StringVar(value=(p or {}).get("base_url") or "")
+            kv = tk.StringVar(value=(p or {}).get("api_key") or "")
+            ev = tk.BooleanVar(value=(p or {}).get("enabled", True))
+            for i, (lab, var, show) in enumerate((
+                    ("名称", nv, ""), ("接口地址", bv, ""),
+                    ("API Key(可空)", kv, "*"))):
+                ttk.Label(dlg, text=lab).grid(row=i, column=0, sticky="w",
+                                              padx=8, pady=4)
+                ttk.Entry(dlg, textvariable=var, width=44, show=show).grid(
+                    row=i, column=1, sticky="we", padx=8, pady=4)
+            ttk.Checkbutton(dlg, text="启用（参与模型聚合）",
+                            variable=ev).grid(row=3, column=1, sticky="w",
+                                              padx=8)
+
+            def ok():
+                name, base = nv.get().strip(), bv.get().strip()
+                if not name or not base:
+                    messagebox.showwarning("接口", "名称与接口地址不能为空",
+                                           parent=dlg)
+                    return
+                if any(q.get("name") == name and q is not p
+                       for q in AI_PROVIDERS):
+                    messagebox.showwarning("接口", "名称已存在（用作模型路由前缀）",
+                                           parent=dlg)
+                    return
+                if p is None:
+                    import uuid
+                    AI_PROVIDERS.append({
+                        "id": uuid.uuid4().hex[:8], "name": name,
+                        "base_url": base, "api_key": kv.get().strip(),
+                        "enabled": bool(ev.get())})
+                else:
+                    p.update(name=name, base_url=base,
+                             api_key=kv.get().strip(), enabled=bool(ev.get()))
+                _save_ai_providers()
+                _AI_PROV_CACHE.update(ts=0.0, labels=[])
+                refresh()
+                dlg.destroy()
+            ttk.Button(dlg, text="保存", command=ok).grid(
+                row=4, column=1, sticky="e", padx=8, pady=8)
+
+        def _del():
+            p = _sel()
+            if not p:
+                return
+            if p["id"] == AI_PROVIDER_ACTIVE:
+                messagebox.showinfo("删除接口", "当前接口不能删除，请先设为其它接口。",
+                                    parent=win)
+                return
+            AI_PROVIDERS.remove(p)
+            _save_ai_providers()
+            refresh()
+
+        def _activate():
+            global AI_PROVIDER_ACTIVE
+            p = _sel()
+            if not p:
+                return
+            AI_PROVIDER_ACTIVE = p["id"]
+            base_var.set(p.get("base_url") or "")
+            key_var.set(p.get("api_key") or "")
+            set_ai_base(p.get("base_url") or "")
+            if p.get("api_key"):
+                self.api_key = p["api_key"]
+                self.api_key_source = "ini"
+                try:
+                    cp = configparser.ConfigParser()
+                    cp.read(INI_PATH, encoding="utf-8")
+                    if not cp.has_section("deepseek"):
+                        cp.add_section("deepseek")
+                    cp.set("deepseek", "api_key", p["api_key"])
+                    cp.set("deepseek", "api_key_source", "ini")
+                    with open(INI_PATH, "w", encoding="utf-8") as f:
+                        cp.write(f)
+                except Exception:
+                    log.exception("写当前接口Key失败")
+            _save_ai_providers()
+            refresh()
+            self.progress_var.set(f"当前 AI 接口已切换：{p.get('name')}")
+
+        def _test():
+            p = _sel()
+            if not p:
+                return
+
+            def done(ms, err):
+                if err:
+                    messagebox.showerror("测试接口", str(err), parent=win)
+                else:
+                    messagebox.showinfo(
+                        "测试接口",
+                        f"{p.get('name')}：{len(ms or [])} 个模型\n"
+                        + "、".join((ms or [])[:8]), parent=win)
+            self._run_bg(lambda: fetch_ai_models(
+                (p.get("api_key") or "").strip() or get_ai_key(),
+                p["base_url"]), done)
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=6)
+        for txt, cmd in (("添加", lambda: _edit(None)),
+                         ("编辑", lambda: _edit(_sel())),
+                         ("删除", _del), ("设为当前", _activate),
+                         ("测试/模型", _test)):
+            ttk.Button(bar, text=txt, command=cmd).pack(side="left", padx=3)
+        ttk.Label(win, text="模型下拉显示「名称/模型ID」，选中后请求自动路由到对应接口（含Key）。",
+                  foreground=AXIS_TXT,
+                  font=("Microsoft YaHei", 8)).pack(anchor="w", padx=12,
+                                                   pady=(0, 8))
+        refresh()
+
+    def _ai_refresh_models(self):
+        # v7.5.28：聚合所有启用接口的模型（接口名/模型ID 自动路由）
         def done(models, err):
             if err:
                 self._ai_status_var.set(f"模型列表失败: {err}")
                 return
-            vals = list(dict.fromkeys((models or []) + AI_MODEL_CHOICES))
+            vals = list(dict.fromkeys((models or []) + AI_MODEL_CHOICES
+                                      + [AI_MODEL]))
             self._ai_model_cmb["values"] = vals
-            self._ai_status_var.set(f"模型列表 {len(vals)} 个")
+            self._ai_status_var.set(f"模型列表 {len(vals)} 个（全部接口）")
 
-        self._ai_status_var.set("获取模型列表中...")
-        self._run_bg(lambda: fetch_ai_models(key, AI_BASE_URL), done)
+        self._ai_status_var.set("聚合全部接口模型中...")
+        self._run_bg(lambda: fetch_all_provider_models(force=True), done)
 
     def _ai_send(self):
         if self._ai_agent is None:
@@ -23282,6 +24088,25 @@ class App:
 
         fut.add_done_callback(_cb)
 
+    def _run_rt(self, fn, done):
+        """实时通道（v7.5.29）：行情 tick/分时/盘口专用小池，不被批量
+        后台任务（代码表/板块等慢重试）阻塞。回调语义同 _run_bg。"""
+        try:
+            fut = _RT_EX.submit(fn)
+        except RuntimeError:
+            return
+
+        def _cb(f):
+            try:
+                r = f.result()
+                err = None
+            except Exception as e:
+                log.exception("实时任务失败")
+                r, err = None, e
+            self._safe_after(0, lambda: done(r, err))
+
+        fut.add_done_callback(_cb)
+
     # ---------- 搜索补全（从缓存加载 代码-名称-行业） ----------
 
     def _init_search(self):
@@ -23868,6 +24693,11 @@ class App:
                         continue
                     picked = dict(picked)
                     picked.pop("_stale", None)
+                    # 旧 quant 批次 trades=0 占位 → None（未发布），同
+                    # load_research_ablation 口径，避免 0 笔落进策略缓存。
+                    _va = picked.get("val")
+                    if isinstance(_va, dict) and _va.get("trades") == 0:
+                        _va["trades"] = None
                     picked["ts"] = time.time()
                     _set_meta(conn, _strat_key(code),
                               json.dumps(picked, ensure_ascii=False))
@@ -24005,13 +24835,20 @@ class App:
         btns = ttk.Frame(win)
         btns.pack(side="bottom", fill="x", pady=10)
         if (abl or {}).get("source") == "quant":
+            # v7.5.24：只有本机补算真会跑（local_ablation=1 且无外部策略）
+            # 才提示「后台重算」；否则如实说明，避免用户干等刷新。
+            _recomp = (getattr(CFG, "LOCAL_ABLATION", True)
+                       and not studio_active_strategy())
             _head = (
                 "quant 每日消融批次（三档：保守/稳健/激进）\n"
                 "每档策略由 quant 侧全市场消融选型；CSV 只发布验证集指标，"
-                "训练期显示为 “-”\n"
+                "训练期与未发布的交易笔数显示为 “-”\n"
                 "推荐档=当前风险偏好匹配档（无匹配取验证年化最高）；"
                 "以下胜率/年化/回撤均为【验证集】样本外数据。\n"
-                "本机正在后台重算该股完整消融，完成后自动用本地结果刷新本窗。")
+                + ("本机正在后台重算该股完整消融，完成后自动用本地结果刷新本窗。"
+                   if _recomp else
+                   "本地消融已关闭（设置→预测参数 local_ablation=0），"
+                   "本窗不做本机补算；交易笔数 quant 批次未发布。"))
         else:
             _head = (
                 f"基于近{abl['bars']}个交易日回测选策略 "
@@ -24062,6 +24899,10 @@ class App:
                 return "-"
             return f"{v * 100:+.1f}%" if pct else f"{v:.2f}"
 
+        def _fmt_n(v):
+            # 交易笔数：None=未发布（quant 批次）显示 "-"，不冒充 0 笔
+            return "-" if v is None else str(v)
+
         for i, mode in enumerate(order):
             c = abl["mode_candidates"].get(mode)
             if not c:
@@ -24071,10 +24912,10 @@ class App:
             txt = (f"{mark}{mode}｜{c['label']}\n"
                    f"  验证期: 胜率{_fmt(va.get('winrate'))} "
                    f"年化{_fmt(va.get('ann'))} 回撤{_fmt(va.get('mdd'))} "
-                   f"交易{va.get('trades', 0)}笔\n"
+                   f"交易{_fmt_n(va.get('trades'))}笔\n"
                    f"  训练期: 胜率{_fmt(tr.get('winrate'))} "
                    f"年化{_fmt(tr.get('ann'))} 回撤{_fmt(tr.get('mdd'))} "
-                   f"交易{tr.get('trades', 0)}笔\n"
+                   f"交易{_fmt_n(tr.get('trades'))}笔\n"
                    f"  牛市评分{_fmt(c.get('bull'))}  "
                    f"熊市评分{_fmt(c.get('bear'))}")
             cell = tk.Frame(box, bg=DARK_BG, bd=0,
@@ -24452,6 +25293,10 @@ class App:
                 return "-"
             return f"{v * 100:+.1f}%" if pct else f"{v:.2f}"
 
+        def _fmt_n(v):
+            # 交易笔数：None=未发布（quant 批次）显示 "-"，不冒充 0 笔
+            return "-" if v is None else str(v)
+
         def _calmar(m):
             m = m or {}
             return (m.get("ann") or 0) / max(abs(m.get("mdd") or 0.05), 0.05)
@@ -24540,9 +25385,9 @@ class App:
                 tv.insert("", "end", iid=str(i), values=(
                     mark, _algo_name(c), c.get("mode") or "-",
                     _fmt(tr.get("ann")), _fmt(tr.get("mdd")),
-                    _fmt(tr.get("winrate")), tr.get("trades", 0),
+                    _fmt(tr.get("winrate")), _fmt_n(tr.get("trades")),
                     _fmt(va.get("ann")), _fmt(va.get("mdd")),
-                    _fmt(va.get("winrate")), va.get("trades", 0),
+                    _fmt(va.get("winrate")), _fmt_n(va.get("trades")),
                     _fmt(va.get("pf"), pct=False),
                     _fmt(c.get("bull")), _fmt(c.get("bear"))),
                     tags=("rec",) if tier == rec else
@@ -24786,8 +25631,16 @@ class App:
         if res.get("has_live") and changed:
             live = res["disp_rows"][-1]
             live["close"] = q["price"]
-            live["high"] = max(live["high"], q["price"])
-            live["low"] = min(live["low"], q["price"]) if q.get("low") and q["low"] > 0 else live["low"]
+            # v7.5.27：用快照的真实时段 OHLC/量更新实时bar（TradingView 式
+            # 蜡烛+量柱同步变动），不再只增量 max/min 现价
+            if q.get("open") and q["open"] > 0:
+                live["open"] = q["open"]
+            live["high"] = max(live["high"], q.get("high") or 0, q["price"])
+            _lo = q.get("low") or 0
+            live["low"] = (min(live["low"], _lo) if _lo > 0
+                           else min(live["low"], q["price"]))
+            if q.get("vol"):
+                live["vol"] = q["vol"]
             tp = res["t_pred"]
             for pp in (10, 25, 50, 75, 90):     # 预测区间并入最新高低
                 tp["hi"][pp] = round(max(tp["hi"][pp], live["high"]), 2)
@@ -25220,7 +26073,7 @@ class App:
             return
         self._tick_busy = True
         ttl = _tick_quote_ttl(full)
-        self._run_bg(
+        self._run_rt(
             lambda: fetch_quote_cached(full, ttl=ttl, persist=ttl >= 30),
             self._tick_done)
         # 分时模式：盘中每 60s 重拉一次（收盘/休市走定型缓存，不联网）
@@ -25392,6 +26245,9 @@ class App:
         if stamps and stamps[0][:5] != stamps[-1][:5]:
             span = f"{stamps[0][:5]}~{stamps[-1][:5]}"
         live = market != "cn" or _minute_active()
+        if data.get("stale"):
+            return (f"{label} {span}（{len(data['rows'])}根，"
+                    "⚠数据源失败·显示上次缓存，恢复后自动刷新）")
         return (f"{label} {span}（{len(data['rows'])}根，"
                 f"{'盘中%ds刷新' % self._minute_refresh_sec() if live else '盘后定型缓存'}）")
 
@@ -25416,12 +26272,16 @@ class App:
             self._minute_code = full
             self._minute_n = None
             self._minute_pan = 0
+            # v7.5.29：加密 1 分钟默认 240 根视野（720 根全量每根仅 1px，
+            # 最后一根的实时变动肉眼不可见，看起来像「不会动」）
+            if _market_of(full) == "crypto" and interval == "1m":
+                self._minute_n = 240
         self._minute_gen += 1
         gen = self._minute_gen
         self._minute_busy = True
         self.progress_var.set(f"{label}加载中...")
         ttl = self._minute_refresh_sec()
-        self._run_bg(
+        self._run_rt(
             lambda: fetch_minute_lines(full, interval, ttl=ttl),
             lambda data, err: self._minute_done(data, err, gen))
 
@@ -25672,34 +26532,84 @@ class App:
             macd_h = int(ph3 * 0.64)
             vr_top = T3 + macd_h + 6
             vr_h = max(18, ph3 - macd_h - 6)
-            vals = [x for x in dif + dea + mhist if x is not None]
-            mlo = min(vals + [0.0])
-            mhi = max(vals + [0.0])
-            pad = (mhi - mlo) * 0.08 or 0.01
-            mlo -= pad
-            mhi += pad
 
             def xm3(i):
                 return L3 + i / max(1, n - 1) * (w3 - L3 - R3)
 
+            # v7.5.29：分时指标可选（MACD/KDJ/RSI/ADX/CCI/WR）——完整窗口
+            # 上算完再切片，滚轮缩放不引入 warm-up 偏差；量比保留在下半区
+            mi_name = self.minute_ind.get() if hasattr(self, "minute_ind") \
+                else "MACD"
+            lines3, hist3, guides3 = [], None, ()
+            fix_lo = fix_hi = None
+            if mi_name == "KDJ":
+                k0, d0, j0 = calc_kdj(bars0)
+                lines3 = [(k0[start:end], C_ORANGE), (d0[start:end], C_BLUE),
+                          (j0[start:end], C_PURPLE)]
+                guides3 = (20, 80)
+            elif mi_name == "RSI":
+                rs = calc_rsi(prices0, INDP("RSI_SHORT"))
+                rl = calc_rsi(prices0, INDP("RSI_LONG"))
+                lines3 = [(rs[start:end], C_ORANGE), (rl[start:end], C_BLUE)]
+                guides3 = (30, 70)
+                fix_lo, fix_hi = 0.0, 100.0
+            elif mi_name == "ADX":
+                p0, m0, a0 = calc_adx(bars0)
+                lines3 = [(p0[start:end], C_ORANGE), (m0[start:end], C_BLUE),
+                          (a0[start:end], C_PURPLE)]
+                guides3 = (20, 25)
+                fix_lo = 0.0
+            elif mi_name == "CCI":
+                c0 = _st_ind_cci(bars0, {"period": 14})
+                lines3 = [(c0[start:end], C_ORANGE)]
+                guides3 = (100, -100)
+            elif mi_name == "WR":
+                w0 = _st_ind_williams_r(bars0, {"period": 14})
+                lines3 = [(w0[start:end], C_PURPLE)]
+                guides3 = (-20, -80)
+                fix_lo, fix_hi = -100.0, 0.0
+            else:
+                mi_name = "MACD"
+                lines3 = [(dif, C_ORANGE), (dea, C_BLUE)]
+                hist3 = mhist
+            vals = [x for ser, _c in lines3 for x in ser if x is not None]
+            if hist3:
+                vals += [x for x in hist3 if x is not None]
+            mlo = fix_lo if fix_lo is not None else min(vals + [0.0])
+            mhi = fix_hi if fix_hi is not None else max(vals + [0.0])
+            if fix_lo is None or fix_hi is None:
+                pad = (mhi - mlo) * 0.08 or 0.01
+                mlo -= pad
+                mhi += pad
+
             def ymacd(v):
                 return T3 + (mhi - v) / max(1e-9, mhi - mlo) * macd_h
 
-            zero = ymacd(0)
-            cv3.create_line(L3, zero, w3 - R3, zero, fill=GRID_C)
-            mbw = max(1.2, (w3 - L3 - R3) / n * 0.3)
-            for i, hv in enumerate(mhist):
-                if hv is None:
-                    continue
-                c = UP if hv >= 0 else DOWN
-                y = ymacd(hv)
-                cv3.create_rectangle(xm3(i) - mbw, min(y, zero),
-                                     xm3(i) + mbw, max(y, zero),
-                                     fill=c, outline=c)
-            self._line(cv3, xm3, dif, ymacd, C_ORANGE)
-            self._line(cv3, xm3, dea, ymacd, C_BLUE)
-            cv3.create_text(L3 - 4, zero, text="0", anchor="e",
-                            font=("Consolas", 7), fill=AXIS_TXT)
+            if mlo < 0 < mhi:
+                zero = ymacd(0)
+                cv3.create_line(L3, zero, w3 - R3, zero, fill=GRID_C)
+                cv3.create_text(L3 - 4, zero, text="0", anchor="e",
+                                font=("Consolas", 7), fill=AXIS_TXT)
+            for gv in guides3:
+                if mlo <= gv <= mhi:
+                    gy = ymacd(gv)
+                    cv3.create_line(L3, gy, w3 - R3, gy,
+                                    fill=GUIDE_C, dash=(4, 3))
+                    cv3.create_text(L3 - 4, gy, text=f"{gv:g}", anchor="e",
+                                    font=("Consolas", 7), fill=AXIS_TXT)
+            if hist3:
+                zero = ymacd(0)
+                mbw = max(1.2, (w3 - L3 - R3) / n * 0.3)
+                for i, hv in enumerate(hist3):
+                    if hv is None:
+                        continue
+                    c = UP if hv >= 0 else DOWN
+                    y = ymacd(hv)
+                    cv3.create_rectangle(xm3(i) - mbw, min(y, zero),
+                                         xm3(i) + mbw, max(y, zero),
+                                         fill=c, outline=c)
+            for ser, col in lines3:
+                self._line(cv3, xm3, ser, ymacd, col)
 
             vr_vals = [x for x in vr_series if x is not None]
             vmax = max([2.0] + vr_vals) * 1.1
@@ -25716,21 +26626,25 @@ class App:
                                 anchor="e", font=("Consolas", 7),
                                 fill=AXIS_TXT)
             self._line(cv3, xm3, vr_series, yvr, C_PURPLE)
-            ld = [x for x in dif if x is not None]
-            la = [x for x in dea if x is not None]
+            _l3 = [x for x in (lines3[0][0] if lines3 else [])
+                   if x is not None]
+            info = f"{mi_name}:{_l3[-1]:.2f}" if _l3 else mi_name
+            if mi_name == "MACD":
+                ld = [x for x in dif if x is not None]
+                la = [x for x in dea if x is not None]
+                if ld and la:
+                    info = f"DIF:{ld[-1]:.3f} DEA:{la[-1]:.3f}"
             lv = [x for x in vr_series if x is not None]
-            info = (f"DIF:{ld[-1]:.3f} DEA:{la[-1]:.3f}"
-                    if ld and la else "MACD")
             if lv:
                 info += f"  量比:{lv[-1]:.2f}"
             # 标题按可用宽度逐级降级，窄窗口下也不会横向截断
             avail = max(80, w3 - (L3 + 2) - R3 - 6)
             macd_head = "分时" if not is_k else f"{view_label}K"
-            title = "MACD / 量比"
-            for cand in (f"{macd_head}MACD / 量比（自动）  {info}",
-                         f"{macd_head}MACD / 量比  {info}",
-                         f"MACD / 量比  {info}",
-                         f"{macd_head}MACD / 量比（自动）"):
+            title = f"{mi_name} / 量比"
+            for cand in (f"{macd_head}{mi_name} / 量比  {info}",
+                         f"{macd_head}{mi_name} / 量比",
+                         f"{mi_name} / 量比  {info}",
+                         f"{mi_name} / 量比"):
                 if self._text_px(cv3, cand, size=8,
                                  family="Microsoft YaHei") <= avail:
                     title = cand
@@ -25985,9 +26899,12 @@ class App:
                 self._draw_adx()
             elif name == "量比":
                 self._draw_vol_ratio()
+            elif name in self._EXT_IND:
+                self._draw_ext_ind(name)
         if getattr(self, "side_txt", None):
             self._write_side()
         self._write_report()
+        self._refresh_data_table()
 
     def _n_read_cap(self):
         """按主图可用宽度估算「可读K线」根数上限。
@@ -26044,12 +26961,26 @@ class App:
             else:
                 step = -10 if event.delta > 0 else 10
             try:
-                n = int(self.show_n.get()) + step
+                old_n = int(self.show_n.get())
             except Exception:
-                n = 60
-            n = max(20, min(250, n))
+                old_n = 60
+            n = max(20, min(250, old_n + step))
+            # v7.5.28 TradingView 式光标锚定缩放：鼠标下的K线保持原位，
+            # 不再固定右边缘（旧版缩放时视野右端不动，左端伸缩）
+            sg_ = (getattr(self, "scales", None) or {}).get("main")
+            v = getattr(self, "view", None) or {}
+            if sg_ and sg_.get("bw") and v.get("bars"):
+                plot_w = max(1, sg_["w"] - sg_["L"] - sg_["R"])
+                frac = max(0.0, min(1.0, (event.x - sg_["L"]) / plot_w))
+                xi = max(0, min(int((event.x - sg_["L"]) / sg_["bw"]),
+                                len(v["bars"]) - 1))
+                anchor = v.get("off", 0) + xi      # 锚定K线绝对索引
+                total = len(self.res["disp_rows"])
+                new_off = anchor - frac * n
+                pan = total - n - new_off
+                self.view_pan = max(0, min(int(round(pan)), total - 20))
             self.show_n.set(n)
-            self.progress_var.set(f"K线根数: {n}")
+            self.progress_var.set(f"K线根数: {n}（光标锚定缩放）")
         if getattr(self, "_wheel_job", None):
             self.root.after_cancel(self._wheel_job)
         self._wheel_job = self.root.after(60, self._rerender)
@@ -26124,18 +27055,139 @@ class App:
     def _apply_fold(self):
         """按 fold_sub 收起/恢复成交量与指标副图（不重绘）。
 
-        收起时同时把两行的 grid 权重清零——只 grid_remove 的话空行仍按
-        权重 2:3 占据高度，露出父容器底色（浅灰白带）。"""
+        v7.5.29：行布局改 0主图/1分隔条/2量/3分隔条/4指标；收起时副图行
+        与分隔条行权重全部清零并隐藏，避免空行露出父容器底色。"""
         if self.fold_sub.get():
             self.cv_vol.grid_remove()
             self.cv_ind.grid_remove()
-            self._w_left.grid_rowconfigure(1, weight=0)
-            self._w_left.grid_rowconfigure(2, weight=0)
+            for _s in ("_sash_v1", "_sash_v2"):
+                getattr(self, _s).grid_remove()
+            for r in (1, 2, 3, 4):
+                self._row_hw(r, 0)
         else:
             self.cv_vol.grid()
             self.cv_ind.grid()
-            self._w_left.grid_rowconfigure(1, weight=2)
-            self._w_left.grid_rowconfigure(2, weight=3)
+            self._sash_v1.grid()
+            self._sash_v2.grid()
+            self._row_hw(1, 0)
+            self._row_hw(2, self._panel_w[1])
+            self._row_hw(3, 0)
+            self._row_hw(4, self._panel_w[2])
+            self.cv_vol.configure(height=int(self._panel_w[1]))
+            self.cv_ind.configure(height=int(self._panel_w[2]))
+
+    # ---------- 分隔条：长宽可调 / 双击折叠（v7.5.29） ----------
+
+    def _row_hw(self, row, h):
+        """grid 行像素尺寸（v7.5.29）：minsize=目标高 + weight=同值——
+        拖拽 1:1 跟手（纯 weight 只分配剩余空间，拖不动），窗口缩放时
+        按 weight 比例伸缩。h=0 即折叠（minsize/weight 全零）。"""
+        h = max(0, int(round(h)))
+        self._w_left.grid_rowconfigure(row, minsize=h, weight=h)
+
+    def _make_sash(self, parent, orient, idx):
+        """拖拽分隔条：orient=v 调图表高度（idx 0=主/量 1=量/指标），
+        orient=h 调宽度（idx 0=自选池 1=右侧栏）；双击折叠/恢复相邻面板。"""
+        s = tk.Frame(parent, bg=BTN_BG,
+                   cursor="sb_v_double_arrow" if orient == "v"
+                   else "sb_h_double_arrow",
+                   height=6 if orient == "v" else 6,
+                   width=6 if orient == "h" else 6)
+        s.bind("<ButtonPress-1>",
+               lambda e: self._sash_press(e, orient, idx))
+        s.bind("<B1-Motion>",
+               lambda e: self._sash_drag(e, orient, idx))
+        s.bind("<ButtonRelease-1>", lambda e: self._sash_save())
+        s.bind("<Double-Button-1>",
+               lambda e: self._sash_collapse(orient, idx))
+        return s
+
+    def _sash_press(self, event, orient, idx):
+        self._sash_pos = event.y_root if orient == "v" else event.x_root
+        self._sash_w0 = list(self._panel_w)
+        self._sash_h0 = [self.cv_main.winfo_height(),
+                         self.cv_vol.winfo_height(),
+                         self.cv_ind.winfo_height()]
+        wf = getattr(self, "_wf_frame", None)
+        rt = getattr(self, "_rt_col", None)
+        self._sash_px0 = (wf.winfo_width() if wf is not None else 0,
+                          rt.winfo_width() if rt is not None else 0)
+
+    def _sash_drag(self, event, orient, idx):
+        if not hasattr(self, "_sash_pos"):
+            return
+        if orient == "v":
+            dy = event.y_root - self._sash_pos
+            h = self._sash_h0
+            a, b = (0, 1) if idx == 0 else (1, 2)
+            pair = h[a] + h[b]
+            na = max(40.0, min(pair - 40.0, h[a] + dy))
+            nb = pair - na
+            self._panel_w[a], self._panel_w[b] = na, nb
+            rows = (0, 2, 4)
+            cvs = (self.cv_main, self.cv_vol, self.cv_ind)
+            for k in (a, b):
+                self._row_hw(rows[k], self._panel_w[k])
+                cvs[k].configure(height=int(self._panel_w[k]))
+        else:
+            dx = event.x_root - self._sash_pos
+            if idx == 0:
+                wf = getattr(self, "_wf_frame", None)
+                if wf is None:
+                    return
+                nw = max(150, min(520, self._sash_px0[0] + dx))
+                wf.config(width=nw)
+                self._wf_width = nw
+            else:
+                rt = getattr(self, "_rt_col", None)
+                if rt is None:
+                    return
+                nw = max(220, min(620, self._sash_px0[1] - dx))
+                rt.config(width=nw)
+                self._rt_width = nw
+                self._rt_width_manual = True   # 手动调宽后不再自动适配
+        if getattr(self, "_sash_job", None):
+            self.root.after_cancel(self._sash_job)
+        self._sash_job = self.root.after(80, self._rerender)
+
+    def _sash_save(self):
+        try:
+            self.settings["panel_h"] = [int(x) for x in self._panel_w]
+            self.settings["wf_width"] = int(self._wf_width)
+            self.settings["rt_width"] = int(self._rt_width)
+            self._save_ini()
+        except Exception:
+            log.debug("分隔条尺寸持久化失败", exc_info=True)
+
+    def _sash_collapse(self, orient, idx):
+        """双击分隔条：折叠/恢复相邻面板。"""
+        if orient == "v":
+            cv = self.cv_vol if idx == 0 else self.cv_ind
+            row = 2 if idx == 0 else 4
+            try:
+                visible = bool(cv.grid_info())
+            except tk.TclError:
+                visible = False
+            if visible:
+                cv.grid_remove()
+                self._row_hw(row, 0)
+            else:
+                cv.grid()
+                _h = self._panel_w[1 if idx == 0 else 2]
+                self._row_hw(row, _h)
+                cv.configure(height=int(_h))
+        else:
+            wf = getattr(self, "_wf_frame", None)
+            sash = getattr(self, "_sash_wf", None)
+            if wf is None or sash is None:
+                return
+            if wf.winfo_manager():
+                wf.pack_forget()
+            else:
+                wf.pack(side="left", fill="y", padx=(8, 2), pady=2,
+                        before=sash)
+        self.root.update_idletasks()
+        self._rerender()
 
     def _toggle_sub(self):
         """折叠/展开成交量与指标副图：小屏把纵向空间让给主图（类同花顺）。"""
@@ -26148,6 +27200,10 @@ class App:
         self._rerender()
 
     def _drag_start(self, event):
+        try:
+            event.widget.focus_set()    # v7.5.28：点击图表获得键盘焦点
+        except Exception:
+            pass
         # Ctrl+左键：主图画方框（自动吸附）；不进入平移
         if (event.state & 0x4) and event.widget is self.cv_main \
                 and not self.minute_mode.get():
@@ -26159,6 +27215,42 @@ class App:
         self._drag_pan = (self._minute_pan if self.minute_mode.get()
                           else self.view_pan)
         self._drag_moved = False
+
+    def _key_pan(self, step):
+        """键盘 ←/→ 平移（v7.5.28）：日K移视野，分时移分钟窗。"""
+        if not self.res:
+            return "break"
+        if self.minute_mode.get():
+            total = len((self._minute_data or {}).get("rows") or [])
+            cur_n = self._minute_n or total
+            self._minute_pan = max(0, min(self._minute_pan - step,
+                                          max(0, total - cur_n)))
+            self._draw_minute_view()
+            return "break"
+        self.view_pan = max(0, min(self.view_pan - step,
+                                   len(self.res["disp_rows"]) - 20))
+        self._rerender()
+        return "break"
+
+    def _key_zoom(self, step):
+        """键盘 ↑/↓/+/- 缩放（v7.5.28）：右缘锚定（键盘无光标位置）。"""
+        if not self.res:
+            return "break"
+        if self.minute_mode.get():
+            total = len((self._minute_data or {}).get("rows") or [])
+            cur_n = self._minute_n or total
+            new_n = max(20, min(total, cur_n + step))
+            self._minute_n = None if new_n >= total else new_n
+            self._minute_pan = min(self._minute_pan, max(0, total - new_n))
+            self._draw_minute_view()
+            return "break"
+        try:
+            n = int(self.show_n.get()) + step
+        except Exception:
+            n = 60
+        self.show_n.set(max(20, min(250, n)))
+        self._rerender()
+        return "break"
 
     def _drag_move(self, event):
         if getattr(self, "_udraw", None):
@@ -26391,7 +27483,13 @@ class App:
         self._udraw = None
         self._user_draw_clear_preview(u)
         code = (self.res or {}).get("full_code")
-        if not ok or not code:
+        if not ok:
+            self.hover_var.set("")
+            if kind == "line":
+                # v7.5.30：右键单击（未拖动）= 主图显示开关菜单
+                self._main_context_menu(event)
+            return
+        if not code:
             self.hover_var.set("")
             return
         items = self._user_lines.setdefault(code, [])
@@ -26404,6 +27502,46 @@ class App:
         self._sync_user_lines()
         self.hover_var.set("已保存画线（右键直线 / Ctrl+左键方框，Esc 取消）")
         self._rerender()
+
+    def _main_context_menu(self, event):
+        """主图右键菜单（v7.5.30）：MA/BOLL/筹码峰/折叠副图开关——
+        替代工具栏打钩（右键拖拽仍是画线，单击才出菜单）。"""
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
+                    activebackground=SEL_BG, activeforeground=FG_MAIN,
+                    font=("Microsoft YaHei", 9))
+        for nn in sorted(MA_COLORS):
+            m.add_checkbutton(label=f"MA{nn}", variable=self.ma_on[nn],
+                              command=self._rerender)
+        m.add_separator()
+        m.add_checkbutton(label="BOLL 布林带", variable=self.show_boll,
+                          command=self._rerender)
+        m.add_checkbutton(label="筹码峰", variable=self.show_chips,
+                          command=self._rerender)
+        m.add_checkbutton(label="折叠副图", variable=self.fold_sub,
+                          command=self._toggle_sub)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
+    def _ind_context_menu(self, event):
+        """副图右键菜单（v7.5.30）：指标切换（日K 13 种 / 分时 6 种）。"""
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
+                    activebackground=SEL_BG, activeforeground=FG_MAIN,
+                    font=("Microsoft YaHei", 9))
+        if self.minute_mode.get():
+            for nm in ("MACD", "KDJ", "RSI", "ADX", "CCI", "WR"):
+                m.add_radiobutton(label=nm, variable=self.minute_ind,
+                                  value=nm, command=self._draw_minute_view)
+        else:
+            for nm in ("MACD", "KDJ", "RSI", "ADX", "量比", "CCI", "WR",
+                       "BIAS", "OBV", "MFI", "ROC", "PSY", "ATR"):
+                m.add_radiobutton(label=nm, variable=self.ind_name,
+                                  value=nm, command=self._rerender)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
 
     def _user_draw_cancel(self):
         u = getattr(self, "_udraw", None)
@@ -26701,6 +27839,15 @@ class App:
                     if x is not None]
             if vals:
                 samples.append(f"{max(vals):.2f}")
+        elif self.ind_name.get() in self._EXT_IND:
+            # v7.5.25：新指标轴标签同样预留左距（OBV 累计量可达亿级）
+            cfg = self._EXT_IND[self.ind_name.get()]
+            vals = [abs(x) for x in (v.get(cfg["key"]) or [])
+                    if x is not None]
+            if vals:
+                af = cfg.get("axis") or "{:.2f}"
+                mx = max(vals)
+                samples.append(af(mx) if callable(af) else af.format(mx))
         lpad = max(self._text_px(cv, s) + 8 - base_l for s in samples)
         self._axis_lpad = max(0, lpad)
         g = self._geom(cv, len(bars), chips=has_chips,
@@ -27096,6 +28243,8 @@ class App:
                 lx += 70
         step = max(1, len(bars) // 10)
         for i in range(0, len(bars), step):
+            cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
+                           fill=GRID_C, dash=(2, 3))
             cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
                            font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "main", lo, hi, v["dates"])
@@ -27299,12 +28448,26 @@ class App:
                        font=("Microsoft YaHei", 8), fill=TITLE_TXT)
         step = max(1, n // 10)
         for i in range(0, n, step):
+            cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
+                           fill=GRID_C, dash=(2, 3))
             cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
                            font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "vol", lo, hi, v["dates"],
                            fmt=lambda v: fmt_vol_cn(v) + "手")
 
     # ---------- 可选指标 ----------
+
+    def _ind_legend(self, cv, g, parts):
+        """副图图例分段着色（v7.5.25）：parts=[(文本, 颜色), ...] 逐段绘制，
+        数值段用对应线色、状态段随多空变色。替代旧版单条 create_text 固定
+        TITLE_TXT（颜色标注不随行情变化，且 ADX 色名与实际线色不符）。"""
+        x = g["L"] + 2
+        for txt, col in parts:
+            if not txt:
+                continue
+            cv.create_text(x, g["T"] - 3, text=txt, anchor="w",
+                           font=("Microsoft YaHei", 8), fill=col)
+            x += self._text_px(cv, txt, 8, "Microsoft YaHei")
 
     def _draw_vol_ratio(self):
         """量比副图：近5日均量/前15日均量 折线 + 0.8/1.0/1.2 阈值线。
@@ -27333,14 +28496,15 @@ class App:
         self._axes(cv, g, lo, hi, "{:.1f}", 2)
         self._line(cv, xs, vr, ymap, C_ORANGE)
         lastv = next((x for x in reversed(vr) if x is not None), None)
-        info = (f"量比={lastv:.2f}（{vol_regime(lastv)}）"
-                if lastv is not None else "")
-        cv.create_text(g["L"] + 2, g["T"] - 3,
-                       text=f"量比(近5/前15)  橙线    {info}",
-                       anchor="w", font=("Microsoft YaHei", 8),
-                       fill=TITLE_TXT)
+        parts = [("量比(近5/前15)  ", TITLE_TXT)]
+        if lastv is not None:
+            c = UP if lastv > 1.2 else DOWN if lastv < 0.8 else C_ORANGE
+            parts.append((f"量比={lastv:.2f}（{vol_regime(lastv)}）", c))
+        self._ind_legend(cv, g, parts)
         step = max(1, n // 10)
         for i in range(0, n, step):
+            cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
+                           fill=GRID_C, dash=(2, 3))
             cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
                            font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
@@ -27374,14 +28538,23 @@ class App:
         self._line(cv, xs, adx, ymap, C_PURPLE, width=ind_w())
         lv = lambda arr: [x for x in arr if x is not None]
         lp_, lm_, la_ = lv(pdi), lv(mdi), lv(adx)
-        info = (f"+DI:{lp_[-1]:.0f} -DI:{lm_[-1]:.0f} ADX:{la_[-1]:.0f}"
-                if lp_ and lm_ and la_ else "")
-        cv.create_text(g["L"] + 2, g["T"] - 3,
-                       text=("ADX/DMI  橙+DI / 绿-DI / 蓝ADX    " + info),
-                       anchor="w", font=("Microsoft YaHei", 8),
-                       fill=TITLE_TXT)
+        parts = [("ADX/DMI  ", TITLE_TXT)]
+        if lp_ and lm_ and la_:
+            p_, m_, a_ = lp_[-1], lm_[-1], la_[-1]
+            parts += [(f"+DI:{p_:.0f}", C_ORANGE),
+                      (f"  -DI:{m_:.0f}", C_BLUE),
+                      (f"  ADX:{a_:.0f}", C_PURPLE)]
+            side = (("多头占优", UP) if p_ > m_
+                    else ("空头占优", DOWN) if p_ < m_
+                    else ("多空均衡", AXIS_TXT))
+            strength = ("强趋势" if a_ >= 25 else "趋势形成"
+                        if a_ >= INDP("ADX_TH") else "无趋势·震荡")
+            parts.append((f"  {strength}·{side[0]}", side[1]))
+        self._ind_legend(cv, g, parts)
         step = max(1, n // 10)
         for i in range(0, n, step):
+            cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
+                           fill=GRID_C, dash=(2, 3))
             cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
                            font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
@@ -27418,11 +28591,15 @@ class App:
         self._line(cv, xs, dea, ymap, C_BLUE)
         lv = lambda arr: [x for x in arr if x is not None]
         ld, la, lh = (lv(dif), lv(dea), lv(mh))
-        info = f"DIF:{ld[-1]:.3f}  DEA:{la[-1]:.3f}  MACD:{lh[-1]:.3f}" \
-            if ld and la and lh else ""
-        cv.create_text(g["L"] + 2, g["T"] - 3,
-                       text=f"MACD  橙DIF / 蓝DEA / 红绿柱    {info}",
-                       anchor="w", font=("Microsoft YaHei", 8), fill=TITLE_TXT)
+        parts = [("MACD  ", TITLE_TXT)]
+        if ld and la and lh:
+            d_, a_, h_ = ld[-1], la[-1], lh[-1]
+            parts += [(f"DIF:{d_:.3f}", C_ORANGE),
+                      (f"  DEA:{a_:.3f}", C_BLUE),
+                      (f"  MACD:{h_:.3f}", UP if h_ >= 0 else DOWN),
+                      ("  多头" if d_ > a_ else "  空头",
+                       UP if d_ > a_ else DOWN)]
+        self._ind_legend(cv, g, parts)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
                            fmt=lambda v: f"{v:.3f}")
 
@@ -27449,10 +28626,18 @@ class App:
         self._line(cv, xs, k, ymap, C_ORANGE)
         self._line(cv, xs, d, ymap, C_BLUE)
         self._line(cv, xs, j, ymap, C_PURPLE)
-        cv.create_text(g["L"] + 2, g["T"] - 3,
-                       text=(f"KDJ  橙K / 蓝D / 紫J    "
-                             f"K:{k[-1]:.1f}  D:{d[-1]:.1f}  J:{j[-1]:.1f}"),
-                       anchor="w", font=("Microsoft YaHei", 8), fill=TITLE_TXT)
+        lv = lambda arr: [x for x in arr if x is not None]
+        lk, ld, lj = lv(k), lv(d), lv(j)
+        parts = [("KDJ  ", TITLE_TXT)]
+        if lk and ld and lj:
+            kv, dv, jv = lk[-1], ld[-1], lj[-1]
+            parts += [(f"K:{kv:.1f}", C_ORANGE),
+                      (f"  D:{dv:.1f}", C_BLUE),
+                      (f"  J:{jv:.1f}", C_PURPLE)]
+            st = (("超买", DOWN) if kv >= 80 else ("超卖", UP) if kv <= 20
+                  else ("多头", UP) if kv > dv else ("空头", DOWN))
+            parts.append(("  " + st[0], st[1]))
+        self._ind_legend(cv, g, parts)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
                            fmt=lambda v: f"{v:.1f}")
 
@@ -27479,13 +28664,184 @@ class App:
         self._line(cv, xs, v["rsi12"], ymap, C_BLUE)
         last6 = [x for x in v["rsi6"] if x is not None]
         last12 = [x for x in v["rsi12"] if x is not None]
-        label = (f"RSI  橙RSI{INDP("RSI_SHORT")}:{last6[-1]:.1f} / "
-                 f"蓝RSI{INDP("RSI_LONG")}:{last12[-1]:.1f}") \
-            if last6 and last12 else "RSI"
-        cv.create_text(g["L"] + 2, g["T"] - 3, text=label, anchor="w",
-                       font=("Microsoft YaHei", 8), fill=TITLE_TXT)
+        parts = [("RSI  ", TITLE_TXT)]
+        if last6 and last12:
+            s_, l_ = last6[-1], last12[-1]
+            parts += [(f"RSI{INDP('RSI_SHORT')}:{s_:.1f}", C_ORANGE),
+                      (f"  RSI{INDP('RSI_LONG')}:{l_:.1f}", C_BLUE)]
+            st = (("超买", DOWN) if s_ >= 70 else ("超卖", UP) if s_ <= 30
+                  else ("中性", AXIS_TXT))
+            parts.append(("  " + st[0], st[1]))
+        self._ind_legend(cv, g, parts)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
                            fmt=lambda v: f"{v:.1f}")
+
+    # v7.5.25：新增副图指标（算法复用策略工坊 _st_ind_*，参数=常用默认）。
+    # color/state 颜色存常量名，绘制时 globals() 解析（跟随主题切换）。
+    _EXT_IND = {
+        "CCI": {"key": "cci", "label": "CCI(14)", "color": "C_ORANGE",
+                "guides": (100, -100), "base": (0,),
+                "fmt": lambda v: f"{v:.1f}", "axis": "{:.0f}",
+                "state": lambda v, arr, bars: (
+                    ("强势", "UP") if v > 100 else
+                    ("弱势", "DOWN") if v < -100 else
+                    ("常态区", "AXIS_TXT"))},
+        "WR": {"key": "wr", "label": "WR(14)", "color": "C_PURPLE",
+               "guides": (-20, -80), "base": (-100, 0),
+               "fmt": lambda v: f"{v:.1f}", "axis": "{:.0f}",
+               "state": lambda v, arr, bars: (
+                   ("超买", "DOWN") if v >= -20 else
+                   ("超卖", "UP") if v <= -80 else
+                   ("中性", "AXIS_TXT"))},
+        "BIAS": {"key": "bias", "label": "BIAS(6)", "color": "C_ORANGE",
+                 "guides": (0,), "base": (0,),
+                 "fmt": lambda v: f"{v:+.2f}%", "axis": "{:.1f}",
+                 "state": lambda v, arr, bars: (
+                     ("正乖离", "UP") if v > 0 else
+                     ("负乖离", "DOWN") if v < 0 else
+                     ("持平", "AXIS_TXT"))},
+        "OBV": {"key": "obv", "label": "OBV能量潮", "color": "C_BLUE",
+                "guides": (), "base": (0,),
+                "fmt": lambda v: fmt_vol_cn(v) + "手",
+                "axis": lambda x: fmt_vol_cn(x),
+                "state": _ext_obv_state},
+        "MFI": {"key": "mfi", "label": "MFI(14)", "color": "C_PURPLE",
+                "guides": (20, 80), "base": (0, 100),
+                "fmt": lambda v: f"{v:.1f}", "axis": "{:.0f}",
+                "state": lambda v, arr, bars: (
+                    ("超买", "DOWN") if v > 80 else
+                    ("超卖", "UP") if v < 20 else
+                    ("中性", "AXIS_TXT"))},
+        "ROC": {"key": "roc", "label": "ROC(12)", "color": "C_ORANGE",
+                "guides": (0,), "base": (0,),
+                "fmt": lambda v: f"{v:+.2f}%", "axis": "{:.1f}",
+                "state": lambda v, arr, bars: (
+                    ("正动能", "UP") if v > 0 else
+                    ("负动能", "DOWN") if v < 0 else
+                    ("持平", "AXIS_TXT"))},
+        "PSY": {"key": "psy", "label": "PSY(12)", "color": "C_BLUE",
+                "guides": (25, 75), "base": (0, 100),
+                "fmt": lambda v: f"{v:.1f}", "axis": "{:.0f}",
+                "state": lambda v, arr, bars: (
+                    ("超买", "DOWN") if v > 75 else
+                    ("超卖", "UP") if v < 25 else
+                    ("中性", "AXIS_TXT"))},
+        "ATR": {"key": "atr", "label": "ATR(14)", "color": "C_PURPLE",
+                "guides": (), "base": (0,),
+                "fmt": lambda v: f"{v:.2f}", "axis": "{:.2f}",
+                "state": _ext_atr_state},
+    }
+
+    def _draw_ext_ind(self, name):
+        """新增指标通用副图（v7.5.25）：单线 + 参考线 + 分段着色图例
+        （数值用线色、状态标注随多空变色）。"""
+        cfg = self._EXT_IND[name]
+        cv, v = self.cv_ind, self.view
+        cv.delete("all")
+        arr = v.get(cfg["key"]) or []
+        n = len(v["bars"])
+        g = self._geom(cv, n, chips=bool(self.show_chips.get()
+                                         and v.get("chips")),
+                       lpad=getattr(self, "_axis_lpad", 0))
+        vals = [x for x in arr if x is not None]
+        base = list(cfg.get("base") or (0,))
+        lo, hi = self._pad_range(min(vals + base), max(vals + base), 0.08)
+
+        def ymap(val):
+            return g["T"] + (hi - val) / (hi - lo) * g["ph"]
+
+        def xs(i):
+            return g["L"] + g["bw"] * (i + 0.5)
+        for gv in cfg.get("guides") or ():
+            if not (lo <= gv <= hi):
+                continue
+            cv.create_line(g["L"], ymap(gv), g["w"] - g["R"], ymap(gv),
+                           fill=GUIDE_C, dash=(4, 3))
+            cv.create_text(g["L"] - 4, ymap(gv), text=f"{gv:g}",
+                           font=("Consolas", 7), fill=AXIS_TXT, anchor="e")
+        self._axes(cv, g, lo, hi, cfg.get("axis") or "{:.2f}", 2)
+        col = globals().get(cfg["color"], C_ORANGE)
+        self._line(cv, xs, arr, ymap, col)
+        parts = [(cfg["label"] + "  ", TITLE_TXT)]
+        if vals:
+            last = vals[-1]
+            parts.append((f"{name}:{cfg['fmt'](last)}", col))
+            st_txt, st_col = cfg["state"](last, arr, v["bars"])
+            if st_txt:
+                parts.append(("  " + st_txt,
+                              globals().get(st_col, AXIS_TXT)))
+        self._ind_legend(cv, g, parts)
+        step = max(1, n // 10)
+        for i in range(0, n, step):
+            cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
+                           fill=GRID_C, dash=(2, 3))
+            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
+                           font=("Consolas", 7), fill=AXIS_TXT)
+        self._finish_panel(cv, g, "ind", lo, hi, v["dates"], fmt=cfg["fmt"])
+
+    # ---------- K线数据表格（v7.5.28 TradingView 式数据窗） ----------
+
+    def _build_data_table_panel(self, parent):
+        cols = ("date", "open", "high", "low", "close", "chg", "vol")
+        heads = ("日期", "开", "高", "低", "收", "涨跌%", "量")
+        wids = (52, 56, 56, 56, 56, 58, 66)
+        tv = ttk.Treeview(parent, columns=cols, show="headings", height=20)
+        for c_, h_, w_ in zip(cols, heads, wids):
+            tv.heading(c_, text=h_)
+            tv.column(c_, width=w_, anchor="e" if c_ != "date" else "w",
+                      stretch=(c_ == "vol"))
+        tv.pack(fill="both", expand=True, padx=4, pady=(4, 2))
+        tv.tag_configure("up", foreground=UP)
+        tv.tag_configure("dn", foreground=DOWN)
+        ttk.Label(parent, text="当前视野K线（最新在前；缩放/平移/刷新同步）",
+                  foreground=AXIS_TXT,
+                  font=("Microsoft YaHei", 8)).pack(anchor="w", padx=6,
+                                                   pady=(0, 4))
+        self._data_tv = tv
+        # 面板变为可见时立即填表（避免 pack→mapped 时序竞态空表）
+        tv.bind("<Map>", lambda e: self._refresh_data_table())
+        self._refresh_data_table()
+
+    def _refresh_data_table(self):
+        tv = getattr(self, "_data_tv", None)
+        if tv is None:
+            return
+        try:
+            if not tv.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        v = getattr(self, "view", None) or {}
+        bars = v.get("bars") or []
+        rows = (self.res or {}).get("disp_rows") or []
+        off = v.get("off", 0)
+        try:
+            if not tv.winfo_ismapped():
+                return          # 面板不可见时不做无谓刷新（切页时补）
+        except tk.TclError:
+            return
+        tv.delete(*tv.get_children())
+        # 最新在前；上限 150 行保平移/缩放节流下的流畅
+        for i in range(len(bars) - 1, max(-1, len(bars) - 151), -1):
+            b = bars[i]
+            dt = b.get("date") or ""
+            if dt.endswith("预测"):
+                continue            # 幽灵K线不入数据表
+            gi = off + i
+            pc = rows[gi - 1]["close"] if 0 < gi <= len(rows) else None
+            try:
+                chg = (b["close"] / pc - 1) * 100 if pc else 0.0
+            except (KeyError, TypeError, ZeroDivisionError):
+                chg = 0.0
+            tag = "up" if chg >= 0 else "dn"
+            try:
+                tv.insert("", "end", values=(
+                    dt[5:], f"{b['open']:.2f}", f"{b['high']:.2f}",
+                    f"{b['low']:.2f}", f"{b['close']:.2f}",
+                    f"{chg:+.2f}", fmt_vol_cn(b.get("vol") or 0)),
+                    tags=(tag,))
+            except (KeyError, TypeError):
+                continue
 
     # ---------- 十字光标 ----------
 
@@ -27556,26 +28912,41 @@ class App:
         v = self.view
         ind_txt = ""
         name = self.ind_name.get()
-        if b["date"] != "T+1预测" and idx < len(v["dif"]) \
-                and v["dif"][idx] is not None:
+        # v7.5.25：按指标显式分发——此前 else 兜底当 RSI，选 ADX/新指标
+        # 时十字光标读数错显示成 RSI；各分支自带 None/越界防护。
+        def _at(key):
+            arr = v.get(key) or []
+            return arr[idx] if idx < len(arr) else None
+        if b["date"] != "T+1预测":
             if name == "MACD":
-                if v["dea"][idx] is not None and v["mhist"][idx] is not None:
-                    ind_txt = (f"  DIF:{v['dif'][idx]:.3f} "
-                               f"DEA:{v['dea'][idx]:.3f} "
-                               f"MACD:{v['mhist'][idx]:.3f}")
+                d_, a_, h_ = _at("dif"), _at("dea"), _at("mhist")
+                if None not in (d_, a_, h_):
+                    ind_txt = (f"  DIF:{d_:.3f} DEA:{a_:.3f} "
+                               f"MACD:{h_:.3f}")
             elif name == "KDJ":
-                ind_txt = (f"  K:{v['k'][idx]:.1f} D:{v['d'][idx]:.1f} "
-                           f"J:{v['j'][idx]:.1f}")
+                k_, d_, j_ = _at("k"), _at("d"), _at("j")
+                if None not in (k_, d_, j_):
+                    ind_txt = f"  K:{k_:.1f} D:{d_:.1f} J:{j_:.1f}"
+            elif name == "RSI":
+                r6, r12 = _at("rsi6"), _at("rsi12")
+                if r6 is not None:
+                    ind_txt = (f"  RSI{INDP('RSI_SHORT')}:{r6:.1f} "
+                               f"RSI{INDP('RSI_LONG')}:"
+                               + (f"{r12:.1f}" if r12 is not None else "-"))
+            elif name == "ADX":
+                p_, m_, a_ = _at("pdi"), _at("mdi"), _at("adx")
+                if None not in (p_, m_, a_):
+                    ind_txt = (f"  +DI:{p_:.0f} -DI:{m_:.0f} "
+                               f"ADX:{a_:.0f}")
             elif name == "量比":
-                vr_v = v.get("vr_arr", [None] * n)[idx] \
-                    if idx < len(v.get("vr_arr", [])) else None
+                vr_v = _at("vr_arr")
                 ind_txt = (f"  量比:{vr_v:.2f}"
                            if vr_v is not None else "  量比:-")
-            else:
-                r6 = v["rsi6"][idx]
-                r12 = v["rsi12"][idx]
-                ind_txt = (f"  RSI{INDP("RSI_SHORT")}:%.1f RSI{INDP("RSI_LONG")}:%s"
-                           % (r6, f"{r12:.1f}" if r12 is not None else "-"))
+            elif name in self._EXT_IND:
+                cfg = self._EXT_IND[name]
+                xv = _at(cfg["key"])
+                ind_txt = (f"  {name}:{cfg['fmt'](xv)}"
+                           if xv is not None else f"  {name}:-")
         if b["date"] in ("T+1预测", "T日预测", "T+5预测", "T+10预测"):
             tag = {"T+1预测": "预测T+1", "T日预测": "预测T日",
                    "T+5预测": "预测T+5(累计)", "T+10预测": "预测T+10(累计)"
@@ -28318,51 +29689,38 @@ class App:
         self.watch_list.tag_configure("down", foreground=DOWN)
         self.watch_list.tag_configure("flat", foreground=AXIS_TXT)
         quotes = getattr(self, "_wl_quotes", {}) or {}
-        try:
-            wl_font = tkfont.Font(family="Consolas", size=8)
-        except Exception:
-            wl_font = None
-        max_px = 0
         for c in self.watchlist:
             q = quotes.get(c) or {}
             name = q.get("name") or getattr(self, "_names", {}).get(c, "")
             chg = q.get("chg")
+            px = q.get("price")
             if chg is None:
-                px, prev = q.get("price"), q.get("prev_close")
+                prev = q.get("prev_close")
                 if px and prev:
                     chg = (px / prev - 1) * 100
-            pin = "★ " if c in pins else ""
-            if chg is None:
-                txt = f"{pin}{c} {name} -".rstrip()
-                tag = "flat"
-            else:
-                txt = f"{pin}{c} {name} {chg:+.2f}%".rstrip()
-                tag = "up" if chg >= 0 else "down"
-            if wl_font is not None:
-                try:
-                    max_px = max(max_px, wl_font.measure(txt))
-                except Exception:
-                    pass
+            pin = "★" if c in pins else ""
+            px_txt = f"{px:.2f}" if px else "-"
+            chg_txt = f"{chg:+.2f}" if chg is not None else "-"
+            tag = "flat" if chg is None else ("up" if chg >= 0 else "down")
             try:
-                self.watch_list.insert("", "end", iid=c, text=txt,
+                self.watch_list.insert("", "end", iid=c, text=f"{pin}{c}",
+                                       values=(name[:6], px_txt, chg_txt),
                                        tags=(tag,))
             except Exception:
                 # iid 冲突（历史脏数据重复代码）时退回自动 iid
-                self.watch_list.insert("", "end", text=txt, tags=(tag,))
-        # 宽度按最长一行自动加宽（含 Treeview 缩进/内边距），上限屏宽 18%
-        if max_px > 0:
+                self.watch_list.insert("", "end", text=f"{pin}{c}",
+                                       values=(name[:6], px_txt, chg_txt),
+                                       tags=(tag,))
+        # v7.5.28：多列表固定列宽，框架宽=列宽和（上限屏宽 20%）
+        try:
             sw = self.root.winfo_screenwidth()
-            cap = max(184, min(280, int(sw * 0.18)))
-            col_w = max(120, min(cap - 18, max_px + 24))
-            frame_w = col_w + 18
+            frame_w = max(240, min(340, int(sw * 0.20)))
             self._wf_width = frame_w
-            try:
-                self.watch_list.column("#0", width=col_w)
-                wf = getattr(self, "_wf_frame", None)
-                if wf is not None:
-                    wf.config(width=frame_w)
-            except Exception:
-                pass
+            wf = getattr(self, "_wf_frame", None)
+            if wf is not None:
+                wf.config(width=frame_w)
+        except Exception:
+            pass
         try:
             for c in sel:
                 if self.watch_list.exists(c):
@@ -28470,7 +29828,7 @@ class App:
                 else:
                     lp.config(text="-")
                     lc.config(text="-", fg=AXIS_TXT)
-        self._run_bg(fn, done)
+        self._run_rt(fn, done)   # v7.5.30：实时池，不被启动批量任务饿死
 
     def _index_loop(self):
         self._update_indices()
@@ -30404,7 +31762,28 @@ class App:
     # ---------- 设置 ----------
 
     def open_settings(self):
-        win = tk.Toplevel(self.root)
+        # v7.5.30：设置嵌入右侧栏面板（不再单独窗口；小屏保留独立窗口）
+        if not getattr(self, "compact", False):
+            _old = self._rt_panels.get("设置")
+            if _old is not None:
+                try:
+                    if _old.winfo_exists():
+                        self._switch_rt("设置")
+                        return
+                except tk.TclError:
+                    pass
+                self._rt_panels.pop("设置", None)
+            win = _EmbedWin(self._rt_content, self)
+            self._rt_panels["设置"] = win
+            if "设置" not in self._rt_names:
+                self._rt_names.append("设置")
+                if getattr(self, "_rt_select", None) is not None:
+                    try:
+                        self._rt_select.config(values=self._rt_names)
+                    except tk.TclError:
+                        pass
+        else:
+            win = tk.Toplevel(self.root)
         win.title("设置")
         win.configure(bg=DARK_BG)
         win.transient(self.root)
@@ -30703,29 +32082,26 @@ class App:
                       font=("Microsoft YaHei", 8)).grid(
                           row=2, column=1, columnspan=2, sticky="e")
 
-        ttk.Label(frm, text="接口地址(OpenAI兼容)").grid(
+        ttk.Label(frm, text="当前接口(OpenAI兼容)").grid(
             row=3, column=0, sticky="w", pady=4)
         base_var = tk.StringVar(value=AI_BASE_URL)
-        ttk.Entry(frm, textvariable=base_var, width=42).grid(
-            row=3, column=1, columnspan=2, sticky="we", pady=4)
+        ttk.Entry(frm, textvariable=base_var, width=32).grid(
+            row=3, column=1, sticky="we", pady=4)
+        ttk.Button(frm, text="接口列表…",
+                   command=lambda: self._ai_provider_manager(
+                       win, base_var, key_var)).grid(
+                           row=3, column=2, sticky="e", pady=4)
 
         ttk.Label(frm, text="AI 分析模型").grid(row=4, column=0, sticky="w",
                                                 pady=4)
         model_var = tk.StringVar(value=AI_MODEL)
         cmb_model = ttk.Combobox(frm, textvariable=model_var, width=26,
-                                 values=["deepseek-v4-pro", "deepseek-chat",
-                                         "deepseek-reasoner"])
+                                 values=[AI_MODEL] + AI_MODEL_CHOICES)
         cmb_model.grid(row=4, column=1, sticky="w", pady=4)
 
         def _fetch_models(auto=False):
-            key = key_var.get().strip() or ENV_API_KEY or self.api_key
-            if not key:
-                if not auto:
-                    messagebox.showinfo("获取模型", "请先填写 AI Key",
-                                        parent=win)
-                return
-            base_now = base_var.get().strip()
-
+            # v7.5.28：聚合**所有启用接口**的模型（接口名/模型ID），
+            # 选择后自动路由到对应接口；单接口失败不影响其它。
             def done(res, err):
                 try:
                     if not win.winfo_exists():
@@ -30742,18 +32118,17 @@ class App:
                         cmb_model["values"] = names
                     except Exception:
                         return          # 窗口刚销毁（保存/关闭）
-                    if model_var.get() not in names:
+                    if not model_var.get().strip():
                         model_var.set(names[0])
                     self.progress_var.set(
-                        f"已获取模型列表 {len(names)} 个"
-                        + ("（首个已自动选中）" if not auto else ""))
-            self._run_bg(lambda: fetch_ai_models(key, base_now), done)
+                        f"已聚合 {len(AI_PROVIDERS)} 个接口，"
+                        f"模型 {len(names)} 个")
+            self._run_bg(lambda: fetch_all_provider_models(force=True), done)
 
-        ttk.Button(frm, text="获取模型列表",
+        ttk.Button(frm, text="获取全部接口模型",
                    command=lambda: _fetch_models(False)).grid(
                        row=4, column=2, sticky="e", pady=4)
-        if key_var.get().strip() or ENV_API_KEY or self.api_key:
-            self._safe_after(300, lambda: _fetch_models(True))
+        self._safe_after(300, lambda: _fetch_models(True))
 
         ttk.Label(frm, text="网络代理").grid(row=5, column=0, sticky="w",
                                             pady=4)
@@ -31918,6 +33293,24 @@ class App:
                         cp2.write(f)
                 except Exception:
                     log.exception("保存备选 AI 供应商失败")
+                # v7.5.28：接口列表同步（当前接口 base/key + Ollama备选条目）
+                try:
+                    _act = _ai_provider(AI_PROVIDER_ACTIVE)
+                    if _act is not None:
+                        _act["base_url"] = base_var.get().strip() \
+                            or _act.get("base_url")
+                        if new_key:
+                            _act["api_key"] = new_key
+                    _fb = next((p for p in AI_PROVIDERS
+                                if p.get("id") == "fallback"), None)
+                    if _fb is not None:
+                        _fb["base_url"] = fallback_base_var.get().strip()
+                        _fb["api_key"] = fallback_key_var.get().strip()
+                        _fb["enabled"] = bool(fallback_on_var.get())
+                    _save_ai_providers()
+                    _AI_PROV_CACHE.update(ts=0.0, labels=[])
+                except Exception:
+                    log.exception("同步AI接口列表失败")
                 self._save_ini()
             apply_theme(self.settings["theme"], self.settings["updown"],
                        ma_colors=ma_store, boll_colors=boll_store)
@@ -32329,6 +33722,8 @@ class App:
         _fs_init_size()
         nav_tree.selection_set("ui")
         _show("ui")
+        if isinstance(win, _EmbedWin):
+            self._switch_rt("设置")
 
     def _shutdown_confirm(self):
         """小屏设备专用：确认后关机（需 sudoers 免密授权 shutdown）。"""

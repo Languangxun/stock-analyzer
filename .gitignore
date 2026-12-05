@@ -113,3 +113,7 @@ backfill_failed.json
 backfill_state.json
 backfill_tdx.pid
 logs/
+
+# 多维评分优化研究产物（backtest_composite_opt.py 可重跑；明细随研究包分发）
+research/composite_opt_v*/
+research/composite_opt_latest.json
