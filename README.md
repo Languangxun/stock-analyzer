@@ -1299,7 +1299,11 @@ python auto_lines.py --csv bars.csv --days 240
 
 ## 许可证
 
-MIT License — 详见 [LICENSE](LICENSE)。
+GNU Affero General Public License v3.0 (AGPL-3.0) — 详见 [LICENSE](LICENSE)。
+
+本项目为自由软件：你可以自由使用、修改和分发，但**衍生作品必须以相同的
+AGPL-3.0 许可证开源**；若通过网络向用户提供服务（如部署为 Web 服务），
+也必须向使用者提供完整源代码（AGPL 第 13 条）。
 
 ---
 
