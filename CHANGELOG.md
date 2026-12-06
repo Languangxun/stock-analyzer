@@ -5,6 +5,12 @@
 
 ## 版本历史
 
+> **v7.5.44：启动页图标修复（Pillow 无 ImageTk 导致回退占位图）（2026-12-06）**：
+> 本机 Pillow 缺 `ImageTk`，logo/smlogo 加载全部异常回退。改用 **Tk 原生
+> `tk.PhotoImage` PNG + 整数降采样**：启动页显示 `assets/logo.png`（S 图标）、
+> “powered by”后显示 `assets/smlogo.png`；不再依赖 PIL。`APP_VERSION=7.5.44`。
+
+
 > **v7.5.43：启动页用项目内 S 图标 + powered by [smlogo] 图（2026-12-06）**：
 > logo 改为整图裁方 + iOS 圆角（不再加暗底板/缩小）；“powered by”后直接
 > 绘制 `assets/smlogo.png` 图片（缺失回退文字 sm701）。`APP_VERSION=7.5.43`，

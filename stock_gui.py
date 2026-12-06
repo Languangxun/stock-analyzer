@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.43"
+APP_VERSION = "7.5.44"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21200,22 +21200,12 @@ def _sm701_powered():
 
 
 def _splash_logo(size, master=None):
-    """桌面 logo → iOS 风格圆角 App 图标 PhotoImage（PIL；缺失返回 None）。"""
-    from PIL import Image, ImageDraw, ImageTk
+    """assets/logo.png → PhotoImage（Tk 原生 PNG，无需 PIL；整数降采样到 ~size）。"""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "assets", "logo.png")
-    im = Image.open(path).convert("RGBA")
-    w, h = im.size
-    side = min(w, h)
-    im = im.crop(((w - side) // 2, (h - side) // 2,
-                  (w + side) // 2, (h + side) // 2))
-    im = im.resize((size, size), Image.LANCZOS)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, size - 1, size - 1), radius=int(size * 0.225), fill=255)
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(im, (0, 0), mask)
-    return ImageTk.PhotoImage(out, master=master)
+    img = tk.PhotoImage(master=master, file=path)
+    f = max(1, int(round(max(img.width(), img.height()) / float(size))))
+    return img.subsample(f, f) if f > 1 else img
 
 
 class AppSplash(tk.Toplevel):
