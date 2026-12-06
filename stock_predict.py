@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.39"
+APP_VERSION = "7.5.40"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -266,12 +266,12 @@ L3_DEFAULT_N = 100              # 同市值层抽样数
 _STATE_LOCK = threading.RLock()
 
 # 共享线程池：预取/分析/后台任务复用，避免每次新建线程池开销
-_SHARED_EX = ThreadPoolExecutor(max_workers=8, thread_name_prefix="data")
+_SHARED_EX = ThreadPoolExecutor(max_workers=12, thread_name_prefix="data")
 _BG_EX = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bg")
 # v7.5.29：实时通道专用池——行情 tick/分时/盘口不与批量任务（代码表预热/
 # 板块排行等慢网络重试）抢同一个池。此前 max_workers=2 被启动期网络任务
 # 占满，加密 1 分钟K的刷新任务排队几十秒不执行 → 图表「不会动」。
-_RT_EX = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rt")
+_RT_EX = ThreadPoolExecutor(max_workers=3, thread_name_prefix="rt")
 
 
 class CFG:
