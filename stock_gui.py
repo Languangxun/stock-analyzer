@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.47"
+APP_VERSION = "7.5.48"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -33059,7 +33059,8 @@ class App:
         # ---- 布局：左分区导航（PyCharm 式）+ 右内容页（可滚动）----
         # v6.3.2：设置按「外观/预测参数/指标参数/荐股/AI/关于」分区，点左侧切页；
         # 底部按钮栏固定（不随内容滚动，滚轮绑到全部子控件）。
-        btns = ttk.Frame(win)          # 底部固定按钮栏（先创建，供 _fs_fit 计量）
+        btns = ttk.Frame(win)          # 底部固定按钮栏（先 pack，避免被内容挤掉）
+        btns.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
         body = ttk.Frame(win)
         body.pack(side="top", fill="both", expand=True)
         nav_w = 104 if getattr(self, "compact", False) else 132
@@ -33196,7 +33197,6 @@ class App:
                 _show(sel[0])
         nav_tree.bind("<<TreeviewSelect>>", _on_nav)
 
-        btns.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
 
         ttk.Label(frm, text="界面主题").grid(row=0, column=0, sticky="w", pady=4)
         theme_var = tk.StringVar(value=self.settings["theme"])
