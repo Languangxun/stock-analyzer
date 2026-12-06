@@ -21505,6 +21505,13 @@ class App:
             self.root.deiconify()
         except Exception:
             pass
+        try:
+            if self._splash is not None:      # 启动页保持在主窗之上
+                self._splash.lift()
+                self._splash.attributes("-topmost", True)
+                self._splash.update()
+        except Exception:
+            pass
         self._init_chart_tabs()
         self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():
