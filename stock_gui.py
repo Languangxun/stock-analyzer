@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.49"
+APP_VERSION = "7.5.50"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21441,6 +21441,7 @@ class App:
         self.show_n = tk.IntVar(value=30 if self.compact else 60)
         self.ind_name = tk.StringVar(value="MACD")
         self.show_chips = tk.BooleanVar(value=False)   # v7.5.30 默认收起
+        self.show_ma = tk.BooleanVar(value=True)       # v7.5.50 均线总开关
         # 小屏默认折叠副图（成交量/指标），纵向空间全给主图（类同花顺）；
         # 分辨率检测：主图预估高度不足 380px 也默认折叠
         self.fold_sub = tk.BooleanVar(
@@ -21806,6 +21807,17 @@ class App:
             ttk.Separator(top, orient="vertical").pack(side="left", fill="y",
                                                        padx=8)
             # v7.5.30：MA/BOLL/筹码峰开关移入主图右键菜单
+            # v7.5.50：均线（单钩子，默认 MA5/20/60）与 BOLL 复活
+            tk.Checkbutton(top, text="均线", variable=self.show_ma,
+                           command=self._toggle_all_ma,
+                           font=("Consolas", 8), bg=DARK_BG, fg=FG_MAIN,
+                           activebackground=DARK_BG, activeforeground=FG_MAIN,
+                           selectcolor=FIELD_BG).pack(side="left", padx=(0, 6))
+            tk.Checkbutton(top, text="BOLL", variable=self.show_boll,
+                           command=self._rerender, font=("Consolas", 8),
+                           bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
+                           activeforeground=FG_MAIN,
+                           selectcolor=FIELD_BG).pack(side="left", padx=(0, 6))
             # v7.5.49：筹码峰开关复活到工具栏（折叠副图旁）
             tk.Checkbutton(top, text="筹码峰", variable=self.show_chips,
                            command=self._rerender, font=("Consolas", 8),
@@ -22163,7 +22175,7 @@ class App:
                  font=("Microsoft YaHei", 10)).pack(side="left")
         ai_mode = "AI自动(按偏好)"
         MODES = ((ai_mode,) if pconf["ai_auto_tier"] else ()) + \
-            ("稳健", "均衡", "激进", "综合(18策略)")
+            ("稳健", "均衡", "激进", "综合(18策略)", "sm701精选(1205)")
         default_mode = ai_mode if pconf["ai_auto_tier"] else \
             (pconf["risk_pref"] if pconf["risk_pref"] in MODES else "稳健")
         mode = tk.StringVar(value=default_mode)
@@ -22193,6 +22205,36 @@ class App:
                     self._safe_after(0, lambda: self._picks_fill_chd(
                         win, lb, data))
                 threading.Thread(target=worker, daemon=True).start()
+            elif m.startswith("sm701精选"):
+                lb.insert("end", "1205 模型全市场评分（含 2024+ 前向验证，"
+                                 "首次约 2 分钟）…")
+
+                def worker_q():
+                    try:
+                        from external import sm701_quality as q
+                        from external.sm701_ext import sm701_paths
+                        sd = (sm701_paths() or {}).get("dir")
+                        cap = self._picks_capital() or 20000.0
+                        out_dir = os.path.join(
+                            os.path.dirname(os.path.abspath(__file__)),
+                            "reports")
+                        os.makedirs(out_dir, exist_ok=True)
+                        data = q.run(
+                            DB_PATH, sd, capital=cap,
+                            out_json=os.path.join(
+                                out_dir, "sm701_quality_picks.json"),
+                            out_md=os.path.join(
+                                out_dir, "sm701_quality_picks.md"),
+                            validate=True,
+                            progress=lambda s: self._safe_after(
+                                0, lambda: self.progress_var.set(s)))
+                    except Exception as e:
+                        self._safe_after(0, lambda: lb.delete(0, "end") or
+                                         lb.insert("end", f"失败: {e}"))
+                        return
+                    self._safe_after(0, lambda: self._picks_fill_sm701(
+                        win, lb, data))
+                threading.Thread(target=worker_q, daemon=True).start()
             else:
                 _src = "v6.2.3 三档引擎"
                 lb.insert("end", f"{m}：加载 {_src}"
@@ -22340,6 +22382,75 @@ class App:
         lb.insert("end", "")
         lb.insert("end", "综合分 = 共振数 ×100 + 命中策略均分；"
                          "双击某行 → 直接分析该股")
+
+        def pick(_e=None):
+            sel = lb.curselection()
+            if sel and sel[0] in self._picks_rows:
+                code = self._picks_rows[sel[0]]
+                win.destroy()
+                self.code_var.set(code)
+                self.run()
+        lb.bind("<Double-Button-1>", pick)
+
+    def _picks_fill_sm701(self, win, lb, data):
+        """sm701 1205 高质量选股（h10 Top5 + 2024+ 前向验证）。"""
+        lb.delete(0, "end")
+        self._picks_rows = {}
+        self._picks_codes = []
+        if not data:
+            lb.insert("end", "无数据")
+            return
+        q = data.get("validation", {}).get("model_h10") or {}
+        lb.insert("end",
+                  f"信号日 {data.get('signal_date')} · 1205 "
+                  f"{data.get('model')} · h10排序 Top{data.get('top')}"
+                  f" / 持有 {data.get('hold_days')} 日 / 每 "
+                  f"{data.get('rebalance_days')} 日调仓 · "
+                  f"资金 ¥{data.get('capital', 0):,.0f}")
+        lb.insert("end", f"{data.get('rule')}；闸门：{data.get('gate')}"
+                         f"（{'启用' if data.get('gate_enabled') else '未启用'}）")
+        if q:
+            lb.insert("end",
+                      f"验证 2024+：年化 {q.get('ann', 0)*100:+.1f}% · "
+                      f"MDD {q.get('mdd', 0)*100:.1f}% · "
+                      f"10日均 {q.get('mean_10d', 0)*100:+.2f}% · "
+                      f"10日胜率 {q.get('win_10d', 0)*100:.1f}% · "
+                      f"超额 {(q.get('excess_10d') or 0)*100:+.2f}%")
+        lb.insert("end", "")
+        picks = data.get("picks") or []
+        watch = data.get("watchlist") or []
+        rows = picks if picks else watch
+        if picks:
+            lb.insert("end", f"{'代码':<10}{'名称':<9}{'行业':<10}"
+                             f"{'现价':>7}{'P(h10)':>7}{'综合':>7}"
+                             f"{'20日':>7}{'距高':>6}{'手数':>5}{'金额':>7}")
+            base = lb.size()
+            for i, x in enumerate(rows):
+                nm = str(x.get("name") or "")[:6]
+                ind = str(x.get("industry") or "")[:8]
+                lb.insert("end",
+                          f"{x['code']:<10}{nm:<9}{ind:<10}"
+                          f"{x['close']:>7.2f}{x['prob_h10']:>7.3f}"
+                          f"{x['score']:>7.3f}{x['ret20']:>+6.1f}%"
+                          f"{x['dist_high60']:>5.0f}%{x['lots']:>5}"
+                          f"{x['cost']:>7.0f}")
+                self._picks_rows[base + i] = x["code"]
+                self._picks_codes.append(x["code"])
+        else:
+            lb.insert("end", "本期无符合条件且可整手买入的标的（宁缺毋滥）")
+            if watch:
+                lb.insert("end", "观察名单：")
+                for x in watch[:8]:
+                    lb.insert("end",
+                              f"  {x['code']} {x.get('name', '')} "
+                              f"P(h10)={x.get('prob_h10', 0):.3f} "
+                              f"现价 {x.get('close', 0):.2f}")
+        lb.insert("end", "")
+        lb.insert("end", "说明：h10 概率排序 Top5；只在模型头部做整手可执行"
+                         "过滤（价格/流动性/ST/涨停），不加趋势/低波等主观"
+                         "过滤（验证显示会显著削弱 1205 尾部 alpha）。")
+        lb.insert("end", "双击某行 → 直接分析该股；验证曲线见 "
+                         "reports/sm701_quality_picks.json。")
 
         def pick(_e=None):
             sel = lb.curselection()
@@ -28418,6 +28529,18 @@ class App:
         self.root.update_idletasks()
         self._rerender()
 
+    def _toggle_all_ma(self):
+        """工具栏「均线」总开关（v7.5.50）：开=MA5/20/60，关=全部隐藏；
+        右键菜单仍可对单条 MA 微调。"""
+        on = bool(self.show_ma.get())
+        for nn in self.ma_on:
+            self.ma_on[nn].set(bool(on and nn in (5, 20, 60)))
+        self._rerender()
+
+    def _ma_menu_changed(self):
+        self.show_ma.set(any(v.get() for v in self.ma_on.values()))
+        self._rerender()
+
     def _toggle_sub(self):
         """折叠/展开成交量与指标副图：小屏把纵向空间让给主图（类同花顺）。"""
         self._fold_manual = True
@@ -28749,7 +28872,7 @@ class App:
         m = self._mk_menu()
         for nn in sorted(MA_COLORS):
             m.add_checkbutton(label=f"MA{nn}", variable=self.ma_on[nn],
-                              command=self._rerender)
+                              command=self._ma_menu_changed)
         m.add_separator()
         m.add_checkbutton(label="BOLL 布林带", variable=self.show_boll,
                           command=self._rerender)
