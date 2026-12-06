@@ -21265,19 +21265,19 @@ class AppSplash(tk.Toplevel):
                 _p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                   "assets", "smlogo.png")
                 _im = tk.PhotoImage(master=self, file=_p)
-                _f = max(1, int(round(_im.height() / 22.0)))
+                _f = max(1, int(round(_im.height() / 30.0)))
                 self._sm_img = _im.subsample(_f, _f) if _f > 1 else _im
             except Exception:
                 self._sm_img = None
             _famp = _ui_font_family()
-            self.cv.create_text(cx + 40, cy + 148, anchor="e",
+            self.cv.create_text(cx + 28, cy + 150, anchor="e",
                                 text="powered by", fill=AXIS_TXT,
                                 font=(_famp, 9))
             if self._sm_img is not None:
-                self.cv.create_image(cx + 46, cy + 148, anchor="w",
+                self.cv.create_image(cx + 36, cy + 150, anchor="w",
                                      image=self._sm_img)
             else:
-                self.cv.create_text(cx + 46, cy + 148, anchor="w",
+                self.cv.create_text(cx + 36, cy + 150, anchor="w",
                                     text="sm701", fill=ACCENT,
                                     font=(_famp, 10, "bold"))
         self._arc = self.cv.create_arc(cx - 64, cy - 64, cx + 64, cy + 64,
