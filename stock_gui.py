@@ -27526,7 +27526,7 @@ class App:
                               textvariable=_indv)
         _indcb.pack(side="right", padx=(2, 4))
         _indcb.bind("<<ComboboxSelected>>",
-                    lambda e, v=_indv, p=p: self._apply_ind_var(p, v))
+                    lambda e, v=_indv: self._apply_ind_var_var(v))
         ent.bind("<Return>", lambda e, p=None: self._run_pane(
             self._pane_of_entry(e.widget), e.widget.get()))
         nm.bind("<Button-1>", lambda e, w=nm: self._focus_pane(
@@ -27559,6 +27559,15 @@ class App:
         pf.bind("<Configure>", lambda e, p=pane: self._pane_size(p))
         self._bind_pane_events(pane)
         return pane
+
+    def _apply_ind_var_var(self, var):
+        """按变量找 pane 再重绘（标题栏下拉回调；pane 字典创建前不能闭包引用）。"""
+        for t in self.tabs:
+            for p in t["panes"]:
+                if p.get("ind_name") is var:
+                    with self._pane_ctx(p):
+                        self._rerender()
+                    return
 
     def _apply_ind_var(self, pane, var):
         """标题栏副图下拉：写入该 pane 的 ind_name 并重绘（v7.5.39）。"""
