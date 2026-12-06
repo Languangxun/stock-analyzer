@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.36"
+APP_VERSION = "7.5.37"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21530,26 +21530,26 @@ class App:
                                   command=self.run)
         self.btn_run.pack(side="left", padx=3)
         # v7.5.35：画线/分屏图标按钮（悬停显示快捷键手势）
-        self._btn_draw = ttk.Button(top, text="✎", width=3,
-                                    style="Tool.TButton",
-                                    command=self._draw_menu)
-        self._btn_draw.pack(side="left", padx=1)
-        self._bind_tip(self._btn_draw,
-                       "画线：右键拖拽=直线 · Ctrl+左键拖拽=方框\n"
-                       "Esc 取消预览 · 点图标=撤销/清空\n"
-                       "双击图表=复位视图 · ←→平移 · ↑↓缩放")
-        self._btn_split = ttk.Button(top, text="⊞", width=3,
+        self._btn_split = ttk.Button(top, text="分屏", width=5,
                                      style="Tool.TButton",
                                      command=self._split_menu)
         self._btn_split.pack(side="left", padx=1)
         self._bind_tip(self._btn_split,
-                       "分屏布局：1/2/4 屏（Ctrl+1/2/4）\n"
-                       "每屏独立标的/缩放/画线 · 点击后台屏聚焦\n"
-                       "图表上方标签页切换布局")
+                       "分屏：1/2/4 屏（Ctrl+1/2/4），4屏默认自选前四\n"
+                       "每屏独立标的/指标/缩放/画线 · 点击后台屏聚焦\n"
+                       "标签页切换布局")
         for _n in (1, 2, 4):
             self.root.bind_all(
                 f"<Control-Key-{_n}>",
                 lambda e, n=_n: self._set_split(n))
+        self._btn_draw = ttk.Button(top, text="画线", width=5,
+                                    style="Tool.TButton",
+                                    command=self._draw_menu)
+        self._btn_draw.pack(side="left", padx=1)
+        self._bind_tip(self._btn_draw,
+                       "画线:右键拖拽=直线 · Ctrl+左键拖拽=方框\n"
+                       "Esc 取消预览 · 点图标=撤销/清空\n"
+                       "双击图表=复位视图 · ←→平移 · ↑↓缩放")
 
         if self.compact:
             # 两行工具条，保证 320px 宽全部可见（label/entry/分析预测已在上）
@@ -26478,6 +26478,7 @@ class App:
             log.exception("AI 侧栏绑定失败(忽略)")
         self._pane_active()["symbol"] = res["full_code"]
         self._update_pane_hdr(self._pane_active())
+        self._rebuild_tab_bar()
 
     def _maybe_refresh_tools_bt(self):
         """工具窗「信号胜率」自动补算（v7.5.20）。
@@ -27241,7 +27242,7 @@ class App:
     # 属性，切入后台 pane 时先同步活动 pane 再交换，退出时还原。
     PANE_ATTRS = (
         "res", "view", "view_pan", "scales", "cv_main", "cv_vol", "cv_ind",
-        "chart_keys", "minute_mode", "minute_view", "_minute_pan",
+        "chart_keys", "ind_name", "minute_mode", "minute_view", "_minute_pan",
         "_minute_n", "_minute_code", "_minute_data", "_minute_busy",
         "_minute_ts", "_minute_gen", "_udraw", "_drag_x", "_drag_pan",
         "_drag_moved", "_drag_job", "_wheel_job", "_resize_job",
@@ -27379,6 +27380,7 @@ class App:
         pane = {"symbol": symbol, "_pane_frame": pf,
                 "_pane_inner": inner, "_pane_hdr": (hdr, ent, nm),
                 "res": None, "view": None, "view_pan": 0, "scales": {},
+                "ind_name": tk.StringVar(value="MACD"),
                 "minute_mode": tk.BooleanVar(value=False),
                 "minute_view": tk.StringVar(value="日K"),
                 "_minute_pan": 0, "_minute_n": None, "_minute_code": "",
@@ -27472,16 +27474,29 @@ class App:
         for ch in bar.winfo_children():
             ch.destroy()
         for i, tab in enumerate(self.tabs):
-            b = tk.Button(bar, text=f" {tab['name']} ",
-                          bg=SEL_BG if i == self.tab_idx else BTN_BG,
-                          fg=FG_MAIN, relief="flat", padx=6, pady=1,
-                          font=("Microsoft YaHei", 8),
-                          command=lambda i=i: self._switch_tab(i))
-            b.pack(side="left", padx=(0, 2))
+            active = i == self.tab_idx
+            box = tk.Frame(bar, bg=ACCENT if active else BTN_BG)
+            box.pack(side="left", padx=(0, 3), pady=2)
+            p0 = tab["panes"][0] if tab["panes"] else {}
+            sym = (p0.get("symbol") or "")
+            r = p0.get("res")
+            nm = ((r.get("quote") or {}).get("name") or "")[:6] if r else ""
+            lab = (sym or "新标签") + (f" {nm}" if nm else "")
+            b = tk.Label(box, text=lab, bg=ACCENT if active else BTN_BG,
+                         fg="#0b1220" if active else FG_MAIN, padx=8, pady=2,
+                         font=("Microsoft YaHei", 8))
+            b.pack(side="left")
+            b.bind("<Button-1>", lambda e, i=i: self._switch_tab(i))
             b.bind("<Button-3>", lambda e, i=i: self._tab_menu(e, i))
-        tk.Button(bar, text=" + ", bg=BTN_BG, fg=FG_MAIN, relief="flat",
-                  padx=4, pady=1, font=("Consolas", 9),
-                  command=self._new_tab).pack(side="left", padx=(2, 8))
+            x = tk.Label(box, text="×", bg=ACCENT if active else BTN_BG,
+                         fg="#0b1220" if active else AXIS_TXT, padx=5,
+                         font=("Consolas", 9, "bold"))
+            x.pack(side="left")
+            if len(self.tabs) > 1:
+                x.bind("<Button-1>", lambda e, i=i: self._close_tab(i))
+        tk.Button(bar, text="+", bg=BTN_BG, fg=FG_MAIN, relief="flat",
+                  bd=0, padx=8, pady=2, font=("Consolas", 10, "bold"),
+                  command=self._new_tab).pack(side="left", padx=4)
 
     def _bind_tip(self, w, text):
         """悬停提示（v7.5.36 热修）：600ms 延迟显示、4s 自动消失、
@@ -27534,20 +27549,16 @@ class App:
             self._tip_win = None
 
     def _draw_menu(self):
-        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
-                    font=("Microsoft YaHei", 9))
+        m = self._mk_menu()
         m.add_command(label="撤销最后一条线", command=self.undo_user_line)
         m.add_command(label="清空本股画线", command=self._clear_user_lines)
         m.add_separator()
         m.add_command(label="右键拖拽 = 直线", state="disabled")
         m.add_command(label="Ctrl+左键拖拽 = 方框", state="disabled")
         m.add_command(label="Esc = 取消预览", state="disabled")
-        try:
-            m.tk_popup(self._btn_draw.winfo_rootx(),
-                       self._btn_draw.winfo_rooty()
-                       + self._btn_draw.winfo_height())
-        finally:
-            m.grab_release()
+        m.tk_popup(self._btn_draw.winfo_rootx(),
+                   self._btn_draw.winfo_rooty()
+                   + self._btn_draw.winfo_height())
 
     def _clear_user_lines(self):
         code = self._user_lines_code()
@@ -27559,24 +27570,26 @@ class App:
         self._rerender()
 
     def _split_menu(self):
-        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
-                    font=("Microsoft YaHei", 9))
+        m = self._mk_menu()
         for n, lab in ((1, "1 屏"), (2, "2 屏（左右）"), (4, "4 屏（2×2）")):
             m.add_command(label=lab + ("  ✓" if self.tabs[self.tab_idx]["split"] == n else ""),
                           command=lambda n=n: self._set_split(n))
-        try:
-            m.tk_popup(self._btn_split.winfo_rootx(),
-                       self._btn_split.winfo_rooty()
-                       + self._btn_split.winfo_height())
-        finally:
-            m.grab_release()
+        m.tk_popup(self._btn_split.winfo_rootx(),
+                   self._btn_split.winfo_rooty()
+                   + self._btn_split.winfo_height())
 
     def _tab_menu(self, event, i):
-        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN)
-        m.add_command(label="重命名", command=lambda: self._rename_tab(i))
+        m = self._mk_menu()
         if len(self.tabs) > 1:
             m.add_command(label="关闭标签", command=lambda: self._close_tab(i))
+        m.add_command(label="关闭其他标签",
+                      command=lambda: self._close_other_tabs(i))
         m.tk_popup(event.x_root, event.y_root)
+
+    def _close_other_tabs(self, i):
+        for j in range(len(self.tabs) - 1, -1, -1):
+            if j != i:
+                self._close_tab(j)
 
     def _rename_tab(self, i):
         from tkinter import simpledialog
@@ -27629,9 +27642,9 @@ class App:
         tab = self.tabs[self.tab_idx]
         if tab["split"] == n:
             return
+        old = tab["split"]
         tab["split"] = n
         while len(tab["panes"]) < n:
-            # 新 pane 空标的（各自输入代码），不再复制当前标的造成重复分析
             tab["panes"].append(self._make_pane(""))
         while len(tab["panes"]) > n:
             p = tab["panes"].pop()
@@ -27639,8 +27652,17 @@ class App:
                 self._cv_owner.pop(cv[1], None)
             p["_pane_frame"].destroy()
         self.pane_idx = min(self.pane_idx, n - 1)
+        # v7.5.37：空 pane 默认填自选前 N 只（TradingView 布局习惯）
+        wl = list(self.watchlist or [])
+        if n >= 2 and wl:
+            for i, p in enumerate(tab["panes"]):
+                if not p.get("symbol") and i < len(wl):
+                    p["symbol"] = wl[i]
         self._layout_panes()
         self._apply_focus(self.panes[self.pane_idx])
+        for p in tab["panes"]:
+            if p.get("symbol") and not p.get("res"):
+                self._run_pane(p, p["symbol"])
         self._save_ini()
 
     def _focus_pane(self, pane):
@@ -27725,6 +27747,7 @@ class App:
         _p["res"] = res
         self._sync_user_lines()
         self._update_pane_hdr(_p)
+        self._rebuild_tab_bar()
         self._rerender()
         self._maybe_finish_signals(res)
         if res.get("quick"):
@@ -27741,10 +27764,10 @@ class App:
                     split = 1
                 syms = (t.get("symbols") or [""])[:split]
                 while len(syms) < split:
-                    syms.append(syms[0] if syms else "")
+                    syms.append("")
                 tabs.append({"name": str(t.get("name") or "布局")[:12],
                              "split": split,
-                             "panes": [self._make_pane(s) for s in syms]})
+                             "panes": [self._make_pane(sym) for sym in syms]})
         except Exception:
             tabs = []
         if not tabs:
@@ -28459,9 +28482,7 @@ class App:
     def _main_context_menu(self, event):
         """主图右键菜单（v7.5.30）：MA/BOLL/筹码峰/折叠副图开关——
         替代工具栏打钩（右键拖拽仍是画线，单击才出菜单）。"""
-        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
-                    activebackground=SEL_BG, activeforeground=FG_MAIN,
-                    font=("Microsoft YaHei", 9))
+        m = self._mk_menu()
         for nn in sorted(MA_COLORS):
             m.add_checkbutton(label=f"MA{nn}", variable=self.ma_on[nn],
                               command=self._rerender)
@@ -28472,16 +28493,11 @@ class App:
                           command=self._rerender)
         m.add_checkbutton(label="折叠副图", variable=self.fold_sub,
                           command=self._toggle_sub)
-        try:
-            m.tk_popup(event.x_root, event.y_root)
-        finally:
-            m.grab_release()
+        m.tk_popup(event.x_root, event.y_root)
 
     def _ind_context_menu(self, event):
         """副图右键菜单（v7.5.30）：指标切换（日K 13 种 / 分时 6 种）。"""
-        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
-                    activebackground=SEL_BG, activeforeground=FG_MAIN,
-                    font=("Microsoft YaHei", 9))
+        m = self._mk_menu()
         if self.minute_mode.get():
             for nm in ("MACD", "KDJ", "RSI", "ADX", "CCI", "WR"):
                 m.add_radiobutton(label=nm, variable=self.minute_ind,
@@ -28491,10 +28507,7 @@ class App:
                        "BIAS", "OBV", "MFI", "ROC", "PSY", "ATR"):
                 m.add_radiobutton(label=nm, variable=self.ind_name,
                                   value=nm, command=self._rerender)
-        try:
-            m.tk_popup(event.x_root, event.y_root)
-        finally:
-            m.grab_release()
+        m.tk_popup(event.x_root, event.y_root)
 
     def _user_draw_cancel(self):
         u = getattr(self, "_udraw", None)
