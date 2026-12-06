@@ -177,7 +177,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.35"
+APP_VERSION = "7.5.36"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20313,6 +20313,124 @@ def _ai_tool_user_lines(ctx, args):
     })
 
 
+def _ai_tool_order_book(ctx, args):
+    """order book tool: five levels + auction + price/prev_close."""
+    res = (ctx or {}).get("res") or {}
+    code = (args or {}).get("code") or res.get("full_code") or ""
+    if not code:
+        return _ai_tool_json({"error": "缺少代码：请先分析一只股票"})
+    full = normalize_code(str(code))
+    d = fetch_order_book(full, ttl=3) or {}
+    out = {
+        "code": d.get("code") or full, "name": d.get("name") or "",
+        "price": d.get("price"), "prev_close": d.get("prev_close"),
+        "open": d.get("open"), "phase": d.get("phase") or "",
+        "bids": [{"price": p, "vol": v} for p, v in (d.get("bids") or [])],
+        "asks": [{"price": p, "vol": v} for p, v in (d.get("asks") or [])],
+        "bid_vol": d.get("bid_vol"), "ask_vol": d.get("ask_vol"),
+        "note": "vol 单位为手；休市时可能为空/为最近快照。",
+    }
+    return _ai_tool_json(out)
+
+
+_LIMIT_STATS_CACHE = {"t": 0.0, "v": None}
+
+
+def market_limit_stats(ttl=300):
+    """A股最新交易日涨停/跌停家数（本地库近似口径：|涨跌|≥9.8%）。
+
+    主板 10% / 创业板科创板 20% / 北交所 30% 未分离，仅作情绪参考；
+    5 分钟缓存。返回 {date, up_limit, down_limit, stocks, note}。"""
+    now = time.time()
+    hit = _LIMIT_STATS_CACHE
+    if hit["v"] is not None and now - hit["t"] < ttl:
+        return hit["v"]
+    try:
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT date, COUNT(*) FROM daily_bars GROUP BY date "
+                "ORDER BY date DESC LIMIT 2").fetchall()
+            if len(rows) < 2:
+                return None
+            d1, d0 = rows[0][0], rows[1][0]
+            cur = dict(conn.execute(
+                "SELECT code, close FROM daily_bars WHERE date=?", (d1,)))
+            prev = dict(conn.execute(
+                "SELECT code, close FROM daily_bars WHERE date=?", (d0,)))
+    except Exception:
+        log.exception("涨跌停统计失败")
+        return None
+    up = down = total = 0
+    for code, c in cur.items():
+        p = prev.get(code)
+        if not p or not c or p <= 0:
+            continue
+        if code.startswith(("sh000", "sz399", "sh950", "bj")):
+            continue
+        try:
+            if _is_etf(code):
+                continue
+        except Exception:
+            pass
+        chg = (c / p - 1) * 100
+        total += 1
+        if chg >= 9.8:
+            up += 1
+        elif chg <= -9.8:
+            down += 1
+    v = {"date": d1, "up_limit": up, "down_limit": down,
+         "stocks": total,
+         "note": "|涨跌|≥9.8% 近似（主板10%/双创20%/北交所30%未分离）"}
+    _LIMIT_STATS_CACHE.update(t=now, v=v)
+    return v
+
+
+def _ai_tool_market_overview(ctx, args):
+    """Market panorama: breadth + limit stats + sector leaders/laggards + indices."""
+    res = (ctx or {}).get("res") or {}
+    mk = _market_of(res.get("full_code") or "") or "cn"
+    out = {"market": mk}
+    try:
+        out["breadth"] = fetch_market_breadth()
+    except Exception as e:
+        out["breadth_error"] = str(e)[:80]
+    if mk == "cn":
+        try:
+            lead, lag = fetch_top_sectors()
+            out["sectors_up"] = lead
+            out["sectors_down"] = lag
+        except Exception as e:
+            out["sectors_error"] = str(e)[:80]
+        st = market_limit_stats()
+        if st:
+            out["limit"] = st
+    try:
+        out["indices"] = market_index_rows(mk)
+    except Exception as e:
+        out["indices_error"] = str(e)[:80]
+    try:
+        out["market_brief"] = _ai_market_brief_full()
+    except Exception:
+        pass
+    return _ai_tool_json(out)
+
+
+def _ai_tool_open_stock(ctx, args):
+    """open_stock tool: switch the main chart to another symbol (GUI only)."""
+    cb = (ctx or {}).get("on_open")
+    if not callable(cb):
+        return "当前会话不支持切换标的（仅 GUI 可用）。"
+    code = (args or {}).get("code") or ""
+    if not code:
+        return "请提供 code（如 600519 / hk00700 / usAAPL）。"
+    try:
+        cb(code)
+    except Exception as e:
+        return f"切换失败：{type(e).__name__}: {e}"[:200]
+    return (f"已请求主界面切换到 {code}；K线与预测将在后台加载完成后更新。"
+            "如需基于新标的分析，可再次调用 get_kline/get_indicators。")
+
+
 def _ai_tool_draw_lines(ctx, args):
     """draw_lines 工具：把模型的结构化画线交给主线程落图。"""
     cb = (ctx or {}).get("on_lines")
@@ -20492,6 +20610,9 @@ def _ai_tool_knowledge(ctx, args):
 
 
 _AI_TOOL_FUNCS = {
+    "open_stock": _ai_tool_open_stock,
+    "get_order_book": _ai_tool_order_book,
+    "get_market_overview": _ai_tool_market_overview,
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
     "get_indicators": _ai_tool_indicators,
@@ -20521,6 +20642,28 @@ def ai_tool_specs():
                            "持仓明细（成本价/现价/市值/浮动盈亏/今日买入）。"
                            "涉及仓位管理、加减仓建议、风险控制或“我现在持有什么”"
                            "时调用。",
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": "open_stock",
+            "description": "切换主界面到另一只股票/ETF/港股/美股/期货/加密并开始"
+                           "分析（打开其K线页）。用户说“打开某某的K线”“看看另一只”"
+                           "“对比某某”时调用。",
+            "parameters": {"type": "object", "properties": {
+                "code": {"type": "string",
+                         "description": "代码，如 600519 / hk00700 / usAAPL / cryptobtcusdt"}},
+                "required": ["code"]}}},
+        {"type": "function", "function": {
+            "name": "get_order_book",
+            "description": "获取盘口五档：买卖价与挂单量、集合竞价、现价/昨收。"
+                           "判断短线买卖力量、支撑压力、冲板/破位时调用。",
+            "parameters": {"type": "object", "properties": {
+                "code": {"type": "string",
+                         "description": "可选代码，默认当前标的"}}}}},
+        {"type": "function", "function": {
+            "name": "get_market_overview",
+            "description": "获取大盘全景：涨跌家数、涨停/跌停家数（A股本地库近似）、"
+                           "行业板块涨幅前/后三、主要指数涨跌与市场简报。"
+                           "判断市场情绪、风险偏好、板块轮动时调用。",
             "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {
             "name": "get_kline",

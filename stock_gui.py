@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.35"
+APP_VERSION = "7.5.36"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20441,6 +20441,124 @@ def _ai_tool_user_lines(ctx, args):
     })
 
 
+def _ai_tool_order_book(ctx, args):
+    """order book tool: five levels + auction + price/prev_close."""
+    res = (ctx or {}).get("res") or {}
+    code = (args or {}).get("code") or res.get("full_code") or ""
+    if not code:
+        return _ai_tool_json({"error": "缺少代码：请先分析一只股票"})
+    full = normalize_code(str(code))
+    d = fetch_order_book(full, ttl=3) or {}
+    out = {
+        "code": d.get("code") or full, "name": d.get("name") or "",
+        "price": d.get("price"), "prev_close": d.get("prev_close"),
+        "open": d.get("open"), "phase": d.get("phase") or "",
+        "bids": [{"price": p, "vol": v} for p, v in (d.get("bids") or [])],
+        "asks": [{"price": p, "vol": v} for p, v in (d.get("asks") or [])],
+        "bid_vol": d.get("bid_vol"), "ask_vol": d.get("ask_vol"),
+        "note": "vol 单位为手；休市时可能为空/为最近快照。",
+    }
+    return _ai_tool_json(out)
+
+
+_LIMIT_STATS_CACHE = {"t": 0.0, "v": None}
+
+
+def market_limit_stats(ttl=300):
+    """A股最新交易日涨停/跌停家数（本地库近似口径：|涨跌|≥9.8%）。
+
+    主板 10% / 创业板科创板 20% / 北交所 30% 未分离，仅作情绪参考；
+    5 分钟缓存。返回 {date, up_limit, down_limit, stocks, note}。"""
+    now = time.time()
+    hit = _LIMIT_STATS_CACHE
+    if hit["v"] is not None and now - hit["t"] < ttl:
+        return hit["v"]
+    try:
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT date, COUNT(*) FROM daily_bars GROUP BY date "
+                "ORDER BY date DESC LIMIT 2").fetchall()
+            if len(rows) < 2:
+                return None
+            d1, d0 = rows[0][0], rows[1][0]
+            cur = dict(conn.execute(
+                "SELECT code, close FROM daily_bars WHERE date=?", (d1,)))
+            prev = dict(conn.execute(
+                "SELECT code, close FROM daily_bars WHERE date=?", (d0,)))
+    except Exception:
+        log.exception("涨跌停统计失败")
+        return None
+    up = down = total = 0
+    for code, c in cur.items():
+        p = prev.get(code)
+        if not p or not c or p <= 0:
+            continue
+        if code.startswith(("sh000", "sz399", "sh950", "bj")):
+            continue
+        try:
+            if _is_etf(code):
+                continue
+        except Exception:
+            pass
+        chg = (c / p - 1) * 100
+        total += 1
+        if chg >= 9.8:
+            up += 1
+        elif chg <= -9.8:
+            down += 1
+    v = {"date": d1, "up_limit": up, "down_limit": down,
+         "stocks": total,
+         "note": "|涨跌|≥9.8% 近似（主板10%/双创20%/北交所30%未分离）"}
+    _LIMIT_STATS_CACHE.update(t=now, v=v)
+    return v
+
+
+def _ai_tool_market_overview(ctx, args):
+    """Market panorama: breadth + limit stats + sector leaders/laggards + indices."""
+    res = (ctx or {}).get("res") or {}
+    mk = _market_of(res.get("full_code") or "") or "cn"
+    out = {"market": mk}
+    try:
+        out["breadth"] = fetch_market_breadth()
+    except Exception as e:
+        out["breadth_error"] = str(e)[:80]
+    if mk == "cn":
+        try:
+            lead, lag = fetch_top_sectors()
+            out["sectors_up"] = lead
+            out["sectors_down"] = lag
+        except Exception as e:
+            out["sectors_error"] = str(e)[:80]
+        st = market_limit_stats()
+        if st:
+            out["limit"] = st
+    try:
+        out["indices"] = market_index_rows(mk)
+    except Exception as e:
+        out["indices_error"] = str(e)[:80]
+    try:
+        out["market_brief"] = _ai_market_brief_full()
+    except Exception:
+        pass
+    return _ai_tool_json(out)
+
+
+def _ai_tool_open_stock(ctx, args):
+    """open_stock tool: switch the main chart to another symbol (GUI only)."""
+    cb = (ctx or {}).get("on_open")
+    if not callable(cb):
+        return "当前会话不支持切换标的（仅 GUI 可用）。"
+    code = (args or {}).get("code") or ""
+    if not code:
+        return "请提供 code（如 600519 / hk00700 / usAAPL）。"
+    try:
+        cb(code)
+    except Exception as e:
+        return f"切换失败：{type(e).__name__}: {e}"[:200]
+    return (f"已请求主界面切换到 {code}；K线与预测将在后台加载完成后更新。"
+            "如需基于新标的分析，可再次调用 get_kline/get_indicators。")
+
+
 def _ai_tool_draw_lines(ctx, args):
     """draw_lines 工具：把模型的结构化画线交给主线程落图。"""
     cb = (ctx or {}).get("on_lines")
@@ -20620,6 +20738,9 @@ def _ai_tool_knowledge(ctx, args):
 
 
 _AI_TOOL_FUNCS = {
+    "open_stock": _ai_tool_open_stock,
+    "get_order_book": _ai_tool_order_book,
+    "get_market_overview": _ai_tool_market_overview,
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
     "get_indicators": _ai_tool_indicators,
@@ -20649,6 +20770,28 @@ def ai_tool_specs():
                            "持仓明细（成本价/现价/市值/浮动盈亏/今日买入）。"
                            "涉及仓位管理、加减仓建议、风险控制或“我现在持有什么”"
                            "时调用。",
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": "open_stock",
+            "description": "切换主界面到另一只股票/ETF/港股/美股/期货/加密并开始"
+                           "分析（打开其K线页）。用户说“打开某某的K线”“看看另一只”"
+                           "“对比某某”时调用。",
+            "parameters": {"type": "object", "properties": {
+                "code": {"type": "string",
+                         "description": "代码，如 600519 / hk00700 / usAAPL / cryptobtcusdt"}},
+                "required": ["code"]}}},
+        {"type": "function", "function": {
+            "name": "get_order_book",
+            "description": "获取盘口五档：买卖价与挂单量、集合竞价、现价/昨收。"
+                           "判断短线买卖力量、支撑压力、冲板/破位时调用。",
+            "parameters": {"type": "object", "properties": {
+                "code": {"type": "string",
+                         "description": "可选代码，默认当前标的"}}}}},
+        {"type": "function", "function": {
+            "name": "get_market_overview",
+            "description": "获取大盘全景：涨跌家数、涨停/跌停家数（A股本地库近似）、"
+                           "行业板块涨幅前/后三、主要指数涨跌与市场简报。"
+                           "判断市场情绪、风险偏好、板块轮动时调用。",
             "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {
             "name": "get_kline",
@@ -23143,7 +23286,9 @@ class App:
             self._safe_after(0, _apply)
 
         agent = AIAgent(res, brief, full, on_lines,
-                        account=self._plugin_account)
+                        account=self._plugin_account,
+                        on_open=lambda code: self._safe_after(
+                            0, lambda c=code: self._ai_switch_stock(c)))
         agent.set_opts(thinking=self._ai_think_var.get(),
                        effort=self._ai_effort_var.get(),
                        tools=self._ai_tools_var.get(),
@@ -27267,24 +27412,18 @@ class App:
         return self._pane_active()
 
     def _pane_size(self, pane):
-        """分屏>1 时按 pane 高度比例分配主/量/副（单屏走 sash）。"""
+        """分屏>1：行按权重分配并让画布 sticky 填满（不设像素高，防溢出）。"""
         tab = self.tabs[self.tab_idx]
         if tab["split"] == 1 and pane is self.panes[0]:
             return
-        pf = pane["_pane_frame"]
-        h = pf.winfo_height()
-        if h < 80:
-            return
-        hdr_h = pane["_pane_hdr"][0].winfo_height() or 22
-        avail = max(60, h - hdr_h)
-        mh, vh = int(avail * 0.62), int(avail * 0.18)
-        ih = max(30, avail - mh - vh - 8)
         inner = pane["_pane_inner"]
-        for row, hh in ((0, mh), (2, vh), (4, ih)):
-            inner.grid_rowconfigure(row, minsize=hh, weight=hh)
-        pane["cv_main"].configure(height=mh)
-        pane["cv_vol"].configure(height=vh)
-        pane["cv_ind"].configure(height=ih)
+        for row, w in ((0, 62), (2, 18), (4, 20)):
+            inner.grid_rowconfigure(row, minsize=10, weight=w)
+        for cv in (pane["cv_main"], pane["cv_vol"], pane["cv_ind"]):
+            try:
+                cv.configure(height=10)
+            except Exception:
+                pass
 
     def _layout_panes(self):
         for tab in self.tabs:
@@ -27313,6 +27452,12 @@ class App:
             for row, hh in ((0, self._panel_w[0]), (2, self._panel_w[1]),
                             (4, self._panel_w[2])):
                 self._row_hw(row, hh)
+            self.panes[0]["cv_main"].configure(
+                height=int(self._panel_w[0]))
+            self.panes[0]["cv_vol"].configure(
+                height=int(self._panel_w[1]))
+            self.panes[0]["cv_ind"].configure(
+                height=int(self._panel_w[2]))
         else:
             if s1:
                 s1.grid_remove()
@@ -27339,21 +27484,45 @@ class App:
                   command=self._new_tab).pack(side="left", padx=(2, 8))
 
     def _bind_tip(self, w, text):
-        """悬停提示（v7.5.35）：图标按钮的快捷键/手势说明。"""
+        """悬停提示（v7.5.36 热修）：600ms 延迟显示、4s 自动消失、
+        点击/移出即收起，避免提示卡在图表上。"""
         def show(_e):
             self._hide_tip()
-            tip = tk.Toplevel(self.root)
-            tip.wm_overrideredirect(True)
-            tip.configure(bg=PANEL_BG)
-            tk.Label(tip, text=text, bg=PANEL_BG, fg=FG_MAIN,
-                     font=("Microsoft YaHei", 8), justify="left",
-                     padx=6, pady=4).pack()
-            tip.wm_geometry(f"+{w.winfo_rootx()}+"
-                            f"{w.winfo_rooty() + w.winfo_height() + 4}")
-            self._tip_win = tip
+
+            def pop():
+                self._tip_job = None
+                try:
+                    if not w.winfo_exists():
+                        return
+                    self._hide_tip()
+                    tip = tk.Toplevel(self.root)
+                    tip.wm_overrideredirect(True)
+                    tip.configure(bg=PANEL_BG)
+                    tk.Label(tip, text=text, bg=PANEL_BG, fg=FG_MAIN,
+                             font=("Microsoft YaHei", 8), justify="left",
+                             padx=6, pady=4).pack()
+                    tip.wm_geometry(f"+{w.winfo_rootx()}+"
+                                    f"{w.winfo_rooty() + w.winfo_height() + 4}")
+                    self._tip_win = tip
+                    tip.after(4000, self._hide_tip)
+                except Exception:
+                    self._hide_tip()
+
+            self._tip_job = self.root.after(600, pop)
+
+        def hide(_e=None):
+            job = getattr(self, "_tip_job", None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                self._tip_job = None
+            self._hide_tip()
 
         w.bind("<Enter>", show)
-        w.bind("<Leave>", lambda _e: self._hide_tip())
+        w.bind("<Leave>", hide)
+        w.bind("<ButtonPress-1>", hide)
 
     def _hide_tip(self):
         t = getattr(self, "_tip_win", None)
@@ -27462,8 +27631,8 @@ class App:
             return
         tab["split"] = n
         while len(tab["panes"]) < n:
-            base = self._pane_active().get("symbol") or ""
-            tab["panes"].append(self._make_pane(base))
+            # 新 pane 空标的（各自输入代码），不再复制当前标的造成重复分析
+            tab["panes"].append(self._make_pane(""))
         while len(tab["panes"]) > n:
             p = tab["panes"].pop()
             for cv in p["chart_keys"]:
@@ -27472,9 +27641,6 @@ class App:
         self.pane_idx = min(self.pane_idx, n - 1)
         self._layout_panes()
         self._apply_focus(self.panes[self.pane_idx])
-        for p in tab["panes"][1:]:
-            if p.get("symbol") and not p.get("res"):
-                self._run_pane(p, p["symbol"])
         self._save_ini()
 
     def _focus_pane(self, pane):
@@ -30577,6 +30743,17 @@ class App:
             self._wl_menu_code = ""
             self._save_ini()
             self._render_watchlist()
+
+    def _ai_switch_stock(self, code):
+        """open_stock 工具：主线程切换活动 pane 到指定代码并分析。"""
+        try:
+            full = normalize_code(str(code or "").strip())
+        except ValueError:
+            self.progress_var.set(f"AI 切换标的失败：代码无效 {code}")
+            return
+        self.code_var.set(full)
+        self._auto_switch_market(full)
+        self.run()
 
     def _on_pick(self, event=None):
         row = self.watch_list.identify_row(event.y) if event is not None else ""
@@ -34744,13 +34921,14 @@ class AIAgent:
     """单会话 AI Agent：工具取数、思考、统计表、用量统计与事件队列。"""
 
     def __init__(self, res, brief_prompt, full_prompt, on_lines=None,
-                 account=None):
+                 account=None, on_open=None):
         self.res = res or {}
         self.code = self.res.get("full_code") or ""
         self.name = ((self.res.get("quote") or {}).get("name") or "")
         self.brief_prompt = brief_prompt or ""
         self.full_prompt = full_prompt or ""
         self.on_lines = on_lines
+        self.on_open = on_open    # v7.5.36：open_stock 工具（切换主界面标的）
         self.account = account    # v7.5.15：账本持仓回调（get_positions 工具）
         self.lock = threading.Lock()
         self.api_msgs = []
@@ -34960,7 +35138,8 @@ class AIAgent:
                    "search": self.opts["search"],
                    "account": self.account,
                    "on_table": self._on_table,
-                   "on_lines": self._on_draw_lines}
+                   "on_lines": self._on_draw_lines,
+                   "on_open": self._on_open_stock}
 
             def ev(kind, name="", args=None, cid=""):
                 if kind == "round":
@@ -35016,6 +35195,15 @@ class AIAgent:
             self.on_lines(txt)
         except Exception:
             log.exception("draw_lines 回传主图失败(忽略)")
+
+    def _on_open_stock(self, code):
+        """open_stock 工具回调：主线程切换主界面标的（v7.5.36）。"""
+        if not self.on_open:
+            return
+        try:
+            self.on_open(code)
+        except Exception:
+            log.exception("open_stock 回传主界面失败(忽略)")
 
     def _finish(self, text, reasoning, reasons):
         display = _ai_strip_lines_block(text or "")
