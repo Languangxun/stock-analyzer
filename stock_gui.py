@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.45"
+APP_VERSION = "7.5.47"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -18501,6 +18501,9 @@ def ai_fallback_config():
     return enabled, base, model, key
 
 
+_AI_LAST_FALLBACK = {}
+
+
 def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True,
                   base_url=""):
     """主 AI 接口调用；失败自动切备选供应商（Ollama 等 OpenAI 兼容）。
@@ -18508,6 +18511,7 @@ def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True,
     base_url 非空=显式路由到指定接口（v7.5.28 多接口列表），不再自动
     切备选（用户明确选了接口）。备选请求会去掉 DeepSeek 专属
     thinking/reasoning_effort 字段，避免本地模型拒绝未知参数。"""
+    _AI_LAST_FALLBACK.clear()
     try:
         return _ai_http_json(_ai_chat_url(base_url), payload, api_key, timeout,
                              session=session)
@@ -18523,8 +18527,11 @@ def _ai_chat_json(payload, api_key, timeout=90, session="", allow_fallback=True,
         log.warning("主 AI 接口失败，切换备选供应商 %s (%s): %s",
                     base, model, exc)
         try:
-            return _ai_http_json(_ai_chat_url(base), p2, key,
-                                 max(120, int(timeout or 0)))
+            d = _ai_http_json(_ai_chat_url(base), p2, key,
+                              max(120, int(timeout or 0)))
+            _AI_LAST_FALLBACK.update(
+                {"reason": str(exc)[:160], "model": model, "base": base})
+            return d
         except Exception as exc2:
             raise RuntimeError(
                 f"主接口失败（{exc}）；备选 {model} 也失败（{exc2}）") from exc2
@@ -21049,6 +21056,12 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         payload.update(_ai_thinking_params(thinking, effort))
         d = _ai_chat_json(payload, _key, timeout, session=session,
                           base_url=_base)
+        if _AI_LAST_FALLBACK and on_event:
+            on_event("fallback",
+                     f"主接口失败（{_AI_LAST_FALLBACK.get('reason', '')[:90]}）"
+                     f"→ 已回退备选 {_AI_LAST_FALLBACK.get('model', '')}"
+                     "（备选可能不支持工具调用）")
+            _AI_LAST_FALLBACK.clear()
         _ai_usage_add(usage_sink, d.get("usage"))
         try:
             msg = d["choices"][0]["message"]
@@ -35402,6 +35415,9 @@ class AIAgent:
             def ev(kind, name="", args=None, cid=""):
                 if kind == "round":
                     self._set_status(f"深度思考中（第{name}轮）...")
+                elif kind == "fallback":
+                    self._set_status(str(name))
+                    log.warning("AI 工具轮回退备选：%s", name)
                 elif kind == "tool":
                     self._push("tool", {"id": cid or name, "name": name,
                                         "args": args or {},
