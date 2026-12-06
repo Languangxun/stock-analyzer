@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.48"
+APP_VERSION = "7.5.49"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21806,6 +21806,12 @@ class App:
             ttk.Separator(top, orient="vertical").pack(side="left", fill="y",
                                                        padx=8)
             # v7.5.30：MA/BOLL/筹码峰开关移入主图右键菜单
+            # v7.5.49：筹码峰开关复活到工具栏（折叠副图旁）
+            tk.Checkbutton(top, text="筹码峰", variable=self.show_chips,
+                           command=self._rerender, font=("Consolas", 8),
+                           bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
+                           activeforeground=FG_MAIN,
+                           selectcolor=FIELD_BG).pack(side="left", padx=(0, 6))
             tk.Checkbutton(top, text="折叠副图", variable=self.fold_sub,
                            command=self._toggle_sub, font=("Consolas", 8),
                            bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
