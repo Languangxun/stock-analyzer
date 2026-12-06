@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.44"
+APP_VERSION = "7.5.45"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21233,12 +21233,12 @@ class AppSplash(tk.Toplevel):
         self.configure(bg=DARK_BG)
         try:
             self.attributes("-topmost", True)
-            self.attributes("-alpha", 0.985)
         except Exception:
             pass
-        self.W = root.winfo_screenwidth()
-        self.H = root.winfo_screenheight()
-        self.geometry(f"{self.W}x{self.H}+0+0")
+        self.W, self.H = 480, 300
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        self.geometry(f"{self.W}x{self.H}"
+                      f"+{(sw - self.W) // 2}+{(sh - self.H) // 2}")
         self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=DARK_BG,
                             highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
@@ -21324,6 +21324,17 @@ class App:
         self._splash_sched = False
         self._splash_t0 = 0.0
         self._ind_click_pending = False
+        # v7.5.45：先隐藏主窗，先出启动页（ZCode 式：启动页先于界面）
+        try:
+            root.withdraw()
+        except Exception:
+            pass
+        try:
+            self._splash = AppSplash(root)
+            self._splash_t0 = time.time()
+            root.update()
+        except Exception:
+            self._splash = None
         self.root = root
         root.title("股票形态相似度预测工具 · 增强版")
         # 窗口尺寸自适应屏幕分辨率；桌面端默认最大化，面板高度按比例分配
@@ -21490,14 +21501,10 @@ class App:
             self._refresh_names()       # 启动即拉取自选池名称（后台）
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
-        # v7.5.41：UI 构建完成后创建全窗口覆盖动画并先画出，再开始加载
         try:
-            self.root.update_idletasks()
-            self._splash = AppSplash(self.root)
-            self._splash_t0 = time.time()
-            self.root.update()      # 立刻把覆盖层画出来（遮住空白图表区）
+            self.root.deiconify()
         except Exception:
-            self._splash = None
+            pass
         self._init_chart_tabs()
         self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():

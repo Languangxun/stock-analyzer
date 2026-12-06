@@ -5,6 +5,13 @@
 
 ## 版本历史
 
+> **v7.5.45：启动页改 ZCode 式小窗先出（非全屏、非覆盖）（2026-12-06）**：
+> 主窗先 `withdraw()`，**启动页先出现**（480×300 居中、方形 S 图标、旋转
+> 光环、powered by smlogo），UI 在背后构建，构建完成后 `deiconify()`；
+> 首帧渲染完成 + 最短 900ms 再关闭。不再全屏覆盖，也不会先闪主界面。
+> `APP_VERSION=7.5.45`。
+
+
 > **v7.5.44：启动页图标修复（Pillow 无 ImageTk 导致回退占位图）（2026-12-06）**：
 > 本机 Pillow 缺 `ImageTk`，logo/smlogo 加载全部异常回退。改用 **Tk 原生
 > `tk.PhotoImage` PNG + 整数降采样**：启动页显示 `assets/logo.png`（S 图标）、
