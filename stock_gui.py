@@ -21501,17 +21501,6 @@ class App:
             self._refresh_names()       # 启动即拉取自选池名称（后台）
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
-        try:
-            self.root.deiconify()
-        except Exception:
-            pass
-        try:
-            if self._splash is not None:      # 启动页保持在主窗之上
-                self._splash.lift()
-                self._splash.attributes("-topmost", True)
-                self._splash.update()
-        except Exception:
-            pass
         self._init_chart_tabs()
         self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():
@@ -26627,6 +26616,14 @@ class App:
         self._splash = None
         try:
             sp.destroy()
+        except Exception:
+            pass
+        try:
+            self.root.deiconify()          # v7.5.46：启动页结束后才显示主窗
+            self.root.lift()
+            self.root.update_idletasks()
+            if getattr(self, "res", None):
+                self._rerender()
         except Exception:
             pass
 
