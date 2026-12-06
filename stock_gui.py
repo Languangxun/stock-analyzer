@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.42"
+APP_VERSION = "7.5.43"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21209,19 +21209,12 @@ def _splash_logo(size, master=None):
     side = min(w, h)
     im = im.crop(((w - side) // 2, (h - side) // 2,
                   (w + side) // 2, (h + side) // 2))
-    # iOS 式圆角深色底板（logo 缩到 74% 居中）
+    im = im.resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, size - 1, size - 1), radius=int(size * 0.225), fill=255)
     out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(out)
-    r = int(size * 0.225)
-    d.rounded_rectangle((0, 0, size - 1, size - 1), radius=r,
-                        fill=(24, 34, 46, 255))
-    d.rounded_rectangle((1, 1, size - 2, size - 2), radius=r - 1,
-                        outline=(77, 163, 255, 80),
-                        width=max(1, size // 56))
-    inner = int(size * 0.74)
-    logo = im.resize((inner, inner), Image.LANCZOS)
-    off = (size - inner) // 2
-    out.paste(logo, (off, off), logo)
+    out.paste(im, (0, 0), mask)
     return ImageTk.PhotoImage(out, master=master)
 
 
