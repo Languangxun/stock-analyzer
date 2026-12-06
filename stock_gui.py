@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.38"
+APP_VERSION = "7.5.39"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21189,6 +21189,113 @@ class _EmbedWin(tk.Frame):
         super().destroy()
 
 
+
+def _sm701_powered():
+    """sm701 模型是否已接入（启动页 powered by）。"""
+    try:
+        import external.sm701_ext as _x
+        return bool(_x.sm701_has_model("cn"))
+    except Exception:
+        return False
+
+
+def _splash_logo(size, master=None):
+    """桌面 logo → iOS 风格圆角 App 图标 PhotoImage（PIL；缺失返回 None）。"""
+    from PIL import Image, ImageDraw, ImageTk
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "assets", "logo.png")
+    im = Image.open(path).convert("RGBA")
+    w, h = im.size
+    side = min(w, h)
+    im = im.crop(((w - side) // 2, (h - side) // 2,
+                  (w + side) // 2, (h + side) // 2))
+    im = im.resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, size - 1, size - 1), radius=int(size * 0.225), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
+    return ImageTk.PhotoImage(out, master=master)
+
+
+class AppSplash(tk.Toplevel):
+    """启动动画（v7.5.39）：圆角 App 图标 + 旋转光环，加载完成即销毁。"""
+
+    W, H = 460, 300
+
+    def __init__(self, root):
+        self._splash = None
+        self._ind_click_pending = False
+        _splash = None
+        try:
+            _splash = AppSplash(root)
+            root.update_idletasks()
+        except Exception:
+            _splash = None
+        self._splash = _splash
+        super().__init__(root)
+        self.overrideredirect(True)
+        self.configure(bg=DARK_BG)
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        x = max(0, (sw - self.W) // 2)
+        y = max(0, (sh - self.H) // 3)
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=DARK_BG,
+                            highlightthickness=0)
+        self.cv.pack(fill="both", expand=True)
+        cx, cy = self.W // 2, 104
+        self.cx, self.cy = cx, cy
+        self._img = None
+        try:
+            self._img = _splash_logo(96, master=self)
+        except Exception:
+            self._img = None
+        if self._img is not None:
+            self.cv.create_image(cx, cy, image=self._img)
+        else:
+            self.cv.create_oval(cx - 48, cy - 48, cx + 48, cy + 48,
+                                fill=ACCENT, width=0)
+        self.cv.create_text(cx, 178, text="股票形态相似度预测工具",
+                            fill=FG_MAIN,
+                            font=("Microsoft YaHei", 13, "bold"))
+        self.cv.create_text(cx, 200, text="正在加载行情与预测引擎…",
+                            fill=AXIS_TXT, font=("Microsoft YaHei", 9))
+        if _sm701_powered():
+            self.cv.create_text(cx, 224, text="powered by sm701",
+                                fill=ACCENT, font=("Consolas", 9, "bold"))
+        self._arc = self.cv.create_arc(cx - 64, cy - 64, cx + 64, cy + 64,
+                                       start=0, extent=60, style="arc",
+                                       outline=ACCENT, width=3)
+        self._dot = self.cv.create_oval(cx, cy - 64, cx, cy - 64,
+                                        fill=ACCENT, width=0)
+        self._ang = 0
+        self._alive = True
+        self.bind("<Destroy>", self._on_destroy)
+        self.after(40, self._tick)
+
+    def _on_destroy(self, _e=None):
+        self._alive = False
+
+    def _tick(self):
+        if not self._alive:
+            return
+        try:
+            import math
+            self._ang = (self._ang + 14) % 360
+            self.cv.itemconfigure(self._arc, start=self._ang)
+            a = math.radians(self._ang + 30)
+            bx = self.cx + 64 * math.cos(a)
+            by = self.cy + 64 * math.sin(a)
+            self.cv.coords(self._dot, bx - 2.5, by - 2.5, bx + 2.5, by + 2.5)
+            self.after(40, self._tick)
+        except Exception:
+            self._alive = False
+
+
 class App:
     PANEL_H = {"main": 400, "vol": 110, "ind": 160}
     REFRESH_MS = 15 * 60 * 1000     # 完整重分析间隔
@@ -21367,6 +21474,7 @@ class App:
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
         self._init_chart_tabs()
+        self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():
             self.run()
         self._update_indices()          # 立即刷新指数
@@ -26468,7 +26576,17 @@ class App:
                 and time.time() - self._minute_ts > self._minute_refresh_sec():
             self._load_minute()
 
+    def _splash_done(self):
+        sp = getattr(self, "_splash", None)
+        if sp is not None:
+            self._splash = None
+            try:
+                sp.destroy()
+            except Exception:
+                pass
+
     def _fail(self, msg):
+        self._splash_done()
         self.btn_run.config(state="normal")
         self.progress_var.set("失败")
         messagebox.showerror("错误", msg)
@@ -26480,6 +26598,7 @@ class App:
             self._ai_msgs = []
         self.res = res
         self._pane_active()["res"] = res   # v7.5.35：活动pane字典同步（tick/等待检测）
+        self._splash_done()
         self._last_full = res["full_code"]   # 只持久化有效代码（v7.5.20）
         self._sync_user_lines()
         self.ai_text = ""
@@ -27399,6 +27518,15 @@ class App:
         nm = tk.Label(hdr, text="", bg=PANEL_BG, fg=AXIS_TXT,
                       font=("Microsoft YaHei", 8), anchor="w")
         nm.pack(side="left", fill="x", expand=True, padx=2)
+        _indv = tk.StringVar(value="MACD")
+        _indcb = ttk.Combobox(hdr, width=6, state="readonly",
+                              values=("MACD", "KDJ", "RSI", "ADX", "量比",
+                                      "CCI", "WR", "BIAS", "OBV", "MFI",
+                                      "ROC", "PSY", "ATR"),
+                              textvariable=_indv)
+        _indcb.pack(side="right", padx=(2, 4))
+        _indcb.bind("<<ComboboxSelected>>",
+                    lambda e, v=_indv, p=p: self._apply_ind_var(p, v))
         ent.bind("<Return>", lambda e, p=None: self._run_pane(
             self._pane_of_entry(e.widget), e.widget.get()))
         nm.bind("<Button-1>", lambda e, w=nm: self._focus_pane(
@@ -27406,7 +27534,7 @@ class App:
         pane = {"symbol": symbol, "_pane_frame": pf,
                 "_pane_inner": inner, "_pane_hdr": (hdr, ent, nm),
                 "res": None, "view": None, "view_pan": 0, "scales": {},
-                "ind_name": tk.StringVar(value="MACD"),
+                "ind_name": _indv,
                 "minute_mode": tk.BooleanVar(value=False),
                 "minute_view": tk.StringVar(value="日K"),
                 "_minute_pan": 0, "_minute_n": None, "_minute_code": "",
@@ -27431,6 +27559,15 @@ class App:
         pf.bind("<Configure>", lambda e, p=pane: self._pane_size(p))
         self._bind_pane_events(pane)
         return pane
+
+    def _apply_ind_var(self, pane, var):
+        """标题栏副图下拉：写入该 pane 的 ind_name 并重绘（v7.5.39）。"""
+        try:
+            pane["ind_name"].set(var.get())
+        except Exception:
+            pass
+        with self._pane_ctx(pane):
+            self._rerender()
 
     def _pane_of_entry(self, w):
         for p in self.panes:
@@ -27824,6 +27961,14 @@ class App:
         nm = tk.Label(hdr, text="", bg=PANEL_BG, fg=AXIS_TXT,
                       font=("Microsoft YaHei", 8), anchor="w")
         nm.pack(side="left", fill="x", expand=True, padx=2)
+        _indcb0 = ttk.Combobox(hdr, width=6, state="readonly",
+                               values=("MACD", "KDJ", "RSI", "ADX", "量比",
+                                       "CCI", "WR", "BIAS", "OBV", "MFI",
+                                       "ROC", "PSY", "ATR"),
+                               textvariable=p0["ind_name"])
+        _indcb0.pack(side="right", padx=(2, 4))
+        _indcb0.bind("<<ComboboxSelected>>",
+                     lambda e: self._apply_ind_var(p0, p0["ind_name"]))
         ent.bind("<Return>", lambda e: self._run_pane(p0, ent.get()))
         nm.bind("<Button-1>", lambda e: self._focus_pane(p0))
         p0["_pane_hdr"] = (hdr, ent, nm)
@@ -28206,11 +28351,13 @@ class App:
             event.widget.focus_set()    # v7.5.28：点击图表获得键盘焦点
         except Exception:
             pass
-        # v7.5.38：单击副图顶部指标名 → 指标菜单（换指标入口）
-        if event.widget is self.cv_ind and event.y <= 24 and event.x <= 150 \
+        # v7.5.39：副图指标名单击——按下先记录，松开再弹菜单（按下即弹
+        # 会被紧随的 ButtonRelease 立即选中/关闭，表现为“点了没反应”）
+        if event.widget is self.cv_ind and event.y <= 34 \
                 and not self.minute_mode.get():
-            self._ind_context_menu(event)
+            self._ind_click_pending = True
             return
+        self._ind_click_pending = False
         # Ctrl+左键：主图画方框（自动吸附）；不进入平移
         if (event.state & 0x4) and event.widget is self.cv_main \
                 and not self.minute_mode.get():
@@ -28295,6 +28442,10 @@ class App:
                 self._drag_job = self.root.after(60, self._rerender)
 
     def _drag_end(self, event):
+        if getattr(self, "_ind_click_pending", False):
+            self._ind_click_pending = False
+            self._ind_context_menu(event)
+            return
         if getattr(self, "_udraw", None):
             if self._udraw.get("kind") == "rect":
                 self._user_draw_end(event)
