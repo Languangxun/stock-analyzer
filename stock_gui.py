@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.40"
+APP_VERSION = "7.5.41"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21225,14 +21225,9 @@ class AppSplash(tk.Toplevel):
 
     def __init__(self, root):
         self._splash = None
+        self._splash_sched = False
+        self._splash_t0 = 0.0
         self._ind_click_pending = False
-        _splash = None
-        try:
-            _splash = AppSplash(root)
-            root.update_idletasks()
-        except Exception:
-            _splash = None
-        self._splash = _splash
         super().__init__(root)
         self.overrideredirect(True)
         self.configure(bg=DARK_BG)
@@ -21247,7 +21242,7 @@ class AppSplash(tk.Toplevel):
         self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=DARK_BG,
                             highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
-        cx, cy = self.W // 2, 104
+        cx, cy = self.W // 2, self.H // 2 - 70
         self.cx, self.cy = cx, cy
         self._img = None
         try:
@@ -21259,14 +21254,14 @@ class AppSplash(tk.Toplevel):
         else:
             self.cv.create_oval(cx - 48, cy - 48, cx + 48, cy + 48,
                                 fill=ACCENT, width=0)
-        self.cv.create_text(cx, 178, text="股票形态相似度预测工具",
+        self.cv.create_text(cx, cy + 84, text="股票形态相似度预测工具",
                             fill=FG_MAIN,
-                            font=("Microsoft YaHei", 13, "bold"))
-        self.cv.create_text(cx, 200, text="正在加载行情与预测引擎…",
-                            fill=AXIS_TXT, font=("Microsoft YaHei", 9))
+                            font=("Microsoft YaHei", 14, "bold"))
+        self.cv.create_text(cx, cy + 112, text="正在加载行情、K线与预测引擎…",
+                            fill=AXIS_TXT, font=("Microsoft YaHei", 10))
         if _sm701_powered():
-            self.cv.create_text(cx, 224, text="powered by sm701",
-                                fill=ACCENT, font=("Consolas", 9, "bold"))
+            self.cv.create_text(cx, cy + 140, text="powered by sm701",
+                                fill=ACCENT, font=("Consolas", 10, "bold"))
         self._arc = self.cv.create_arc(cx - 64, cy - 64, cx + 64, cy + 64,
                                        start=0, extent=60, style="arc",
                                        outline=ACCENT, width=3)
@@ -21473,6 +21468,14 @@ class App:
             self._refresh_names()       # 启动即拉取自选池名称（后台）
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
+        # v7.5.41：UI 构建完成后创建全窗口覆盖动画并先画出，再开始加载
+        try:
+            self.root.update_idletasks()
+            self._splash = AppSplash(self.root)
+            self._splash_t0 = time.time()
+            self.root.update()      # 立刻把覆盖层画出来（遮住空白图表区）
+        except Exception:
+            self._splash = None
         self._init_chart_tabs()
         self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():
@@ -26579,12 +26582,17 @@ class App:
 
     def _splash_done(self):
         sp = getattr(self, "_splash", None)
-        if sp is not None:
-            self._splash = None
-            try:
-                sp.destroy()
-            except Exception:
-                pass
+        if sp is None:
+            return
+        left = 900 - int((time.time() - getattr(self, "_splash_t0", 0)) * 1000)
+        if left > 0:                 # 最短展示 900ms（热缓存也看得见）
+            self.root.after(left + 20, self._splash_done)
+            return
+        self._splash = None
+        try:
+            sp.destroy()
+        except Exception:
+            pass
 
     def _fail(self, msg):
         self._splash_done()
