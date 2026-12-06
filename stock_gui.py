@@ -21199,6 +21199,20 @@ def _sm701_powered():
         return False
 
 
+def _ui_font_family():
+    """可用中文字体族（Windows 雅黑 / Linux Noto，都没有则回退默认）。"""
+    try:
+        import tkinter.font as _tf
+        fams = set(_tf.families())
+        for n in ("Microsoft YaHei", "Noto Sans CJK SC",
+                  "WenQuanYi Micro Hei", "Source Han Sans SC", "SimHei"):
+            if n in fams:
+                return n
+    except Exception:
+        pass
+    return "TkDefaultFont"
+
+
 def _splash_logo(size, master=None):
     """assets/logo.png → PhotoImage（Tk 原生 PNG，无需 PIL；整数降采样到 ~size）。"""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -21246,8 +21260,26 @@ class AppSplash(tk.Toplevel):
         self.cv.create_text(cx, cy + 112, text="正在加载行情、K线与预测引擎…",
                             fill=AXIS_TXT, font=("Microsoft YaHei", 10))
         if _sm701_powered():
-            self.cv.create_text(cx, cy + 140, text="powered by sm701",
-                                fill=ACCENT, font=("Consolas", 10, "bold"))
+            self._sm_img = None
+            try:
+                _p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "assets", "smlogo.png")
+                _im = tk.PhotoImage(master=self, file=_p)
+                _f = max(1, int(round(_im.height() / 22.0)))
+                self._sm_img = _im.subsample(_f, _f) if _f > 1 else _im
+            except Exception:
+                self._sm_img = None
+            _famp = _ui_font_family()
+            self.cv.create_text(cx + 40, cy + 148, anchor="e",
+                                text="powered by", fill=AXIS_TXT,
+                                font=(_famp, 9))
+            if self._sm_img is not None:
+                self.cv.create_image(cx + 46, cy + 148, anchor="w",
+                                     image=self._sm_img)
+            else:
+                self.cv.create_text(cx + 46, cy + 148, anchor="w",
+                                    text="sm701", fill=ACCENT,
+                                    font=(_famp, 10, "bold"))
         self._arc = self.cv.create_arc(cx - 64, cy - 64, cx + 64, cy + 64,
                                        start=0, extent=60, style="arc",
                                        outline=ACCENT, width=3)
