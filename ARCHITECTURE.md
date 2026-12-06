@@ -233,6 +233,9 @@ Tailscale 内网 quant 机（`quant.tail6a6cc8.ts.net`，达事实测五市场�
 `_tick_done` 用快照真实时段 OHLC/量原地更新实时 bar（蜡烛+量柱同步变动，
 不再只增量 max/min 现价）；`market_phase_text` 港/美/期按各自时段标注。
 `ini [predict] live_chart=0` 关闭（回 60s 快照、不跑 quant live）。
+**本地库优先 + 后台补最新（v7.5.38）**：`_get_daily_market` 在本地已有 ≥60 根
+但落后于最新交易日时直接返回本地数据，并以 `_MKT_SWR`（10 分钟防抖）起后台
+线程补最新入库；HK/US 大库（hk 753 万根/2693 只、us 184 万根/503 只）秒开。
 **纳斯达克 23/5（v7.5.34）**：`us_235=auto` 到 2026-12-06 21:00 ET 自动生效
 （`1`/`0` 强制开/关）；生效后 `_market_live_session("us")` 改按 ET 精确窗口
 （`_us_235_open`：周日21:00→周五20:00，周一~周四 20:00-21:00 维护暂停、
@@ -1735,6 +1738,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.38**<br>（2026-12-06） | **指标菜单单击 + 本地库 SWR**：副图指标名单击弹菜单；多市场日K本地库落后时立即返回+后台补最新（`_MKT_SWR` 防抖 10min），HK/US 本地库秒开；pane 启动错峰 0.2s |
 | **v7.5.37**<br>（2026-12-06） | **标签页/分屏 TV 化 + 菜单热修**：标签条活动高亮/代码+名称/×关闭/关闭其他；4 屏默认自选前四自动加载；每 pane 独立 `ind_name` 副图指标；右键菜单去 `grab_release`（可点外部关闭）+ `selectcolor` 高对比对钩 + Esc；工具栏纯汉字「分屏」「画线」 |
 | **v7.5.36**<br>（2026-12-06） | **分屏热修 + AI Agent 升级**：①四屏溢出/重叠热修（pane 行权重+sticky）、新 pane 空标的防重复分析、悬停提示延迟+自动消失；②AI 新工具 `open_stock`（切换任意标的 K线页）/`get_order_book`（盘口五档）/`get_market_overview`（涨跌停家数 `market_limit_stats` + 涨跌家数 + 板块前/后三 + 指数 + 简报）；③画线 levels/segs/notes/zones 全支持并实测落图；3.9/3.18 节与 README/CHANGELOG 同步 |
 | **v7.5.35**<br>（2026-12-06） | **分屏标签页（TradingView 式）**：图表上方布局标签（新建/重命名/关闭，`ini [ui] chart_tabs` 持久化）；1/2/4 分屏在工具栏 ⊞ 图标与 `Ctrl+1/2/4`；每 pane 独立标的/缩放/画线/分时/分析（`PANE_ATTRS` + `_pane_ctx` 上下文交换、事件按 widget 路由、`run_gen` 防过期回调、tick/自动刷新逐 pane）；侧栏/AI/数据表格跟随活动 pane；修复分屏 pane 画线绑定缺失（右键直线/Ctrl+方框/Esc），工具栏新增 ✎ 画线图标（悬停显示手势快捷键，撤销/清空）；3.18 节与 README/CHANGELOG 同步 |

@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.37"
+APP_VERSION = "7.5.38"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -7121,6 +7121,7 @@ _CUR_MARKET = ["cn"]            # 当前模式（normalize 的无前缀输入归
 # {code: (utc_today, 下次允许重试的 epoch)}——成功=两天后（本日不再拉），
 # 失败=10 分钟后（离线时不至于每次刷新都撞网络）。
 _MKT_FINALIZED = {}
+_MKT_SWR = {}    # v7.5.38：本地库落后时的后台补最新防抖
 
 _MARKET_POOLS = {
     "hk": [("00700", "腾讯控股"), ("09988", "阿里巴巴-W"),
@@ -7887,6 +7888,31 @@ def _get_daily_market(full, tail=None):
             or finalize)
     if rows and not need:
         _fstat_inc("hit")
+        return _display_rows(full, rows, tail)
+    if rows and len(rows) >= 60 and rows[-1]["date"] < fresh:
+        # v7.5.38：本地库已有历史只是落后 → 立即用本地显示，后台静默补最新，
+        # 不再阻塞在网络竞速/超时上（quant/Yahoo 挂时尤其明显）。
+        last = _MKT_SWR.get(full)
+        if not last or time.time() - last > 600:
+            _MKT_SWR[full] = time.time()
+
+            def _bg_pull(code=full):
+                try:
+                    data = [r for r in fetch_market_daily(code) if _keep(r)]
+                    if data:
+                        with db_conn(commit=True) as conn:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO daily_bars"
+                                "(code,date,open,high,low,close,vol) "
+                                "VALUES(?,?,?,?,?,?,?)",
+                                [(code, r["date"], r["open"], r["high"],
+                                  r["low"], r["close"], r["vol"])
+                                 for r in data])
+                except Exception as e:
+                    flog.debug("后台补最新失败 %s: %s", code, e)
+
+            threading.Thread(target=_bg_pull, daemon=True).start()
+        _fstat_inc("hit_stale")
         return _display_rows(full, rows, tail)
 
     def _keep(r):
@@ -27806,7 +27832,7 @@ class App:
         # 其余 pane 启动后台加载（错峰）
         for i, p in enumerate(self.panes[1:], 1):
             if p.get("symbol"):
-                self._safe_after(1200 * i,
+                self._safe_after(200 * i,
                                  lambda p=p: self._run_pane(p, p["symbol"]))
         for ti, tab in enumerate(self.tabs):
             if ti == self.tab_idx:
@@ -27814,7 +27840,7 @@ class App:
             for i, p in enumerate(tab["panes"]):
                 if p.get("symbol"):
                     self._safe_after(
-                        2500 + 1200 * i,
+                        800 + 200 * i,
                         lambda p=p, ti=ti: self._run_pane_bg_tab(p, ti))
 
     def _run_pane_bg_tab(self, pane, ti):
@@ -28180,6 +28206,11 @@ class App:
             event.widget.focus_set()    # v7.5.28：点击图表获得键盘焦点
         except Exception:
             pass
+        # v7.5.38：单击副图顶部指标名 → 指标菜单（换指标入口）
+        if event.widget is self.cv_ind and event.y <= 24 and event.x <= 150 \
+                and not self.minute_mode.get():
+            self._ind_context_menu(event)
+            return
         # Ctrl+左键：主图画方框（自动吸附）；不进入平移
         if (event.state & 0x4) and event.widget is self.cv_main \
                 and not self.minute_mode.get():
