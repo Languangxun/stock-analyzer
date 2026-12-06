@@ -21231,21 +21231,17 @@ class AppSplash(tk.Toplevel):
     W, H = 460, 300
 
     def __init__(self, root):
-        self._splash = None
-        self._splash_sched = False
-        self._splash_t0 = 0.0
-        self._ind_click_pending = False
         super().__init__(root)
         self.overrideredirect(True)
         self.configure(bg=DARK_BG)
         try:
             self.attributes("-topmost", True)
+            self.attributes("-alpha", 0.985)
         except Exception:
             pass
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        x = max(0, (sw - self.W) // 2)
-        y = max(0, (sh - self.H) // 3)
-        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+        self.W = root.winfo_screenwidth()
+        self.H = root.winfo_screenheight()
+        self.geometry(f"{self.W}x{self.H}+0+0")
         self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=DARK_BG,
                             highlightthickness=0)
         self.cv.pack(fill="both", expand=True)
@@ -21309,6 +21305,10 @@ class App:
     PREFETCH_CHUNK = 20             # 每批预取代码数（批间 sleep 限速）
 
     def __init__(self, root):
+        self._splash = None
+        self._splash_sched = False
+        self._splash_t0 = 0.0
+        self._ind_click_pending = False
         self.root = root
         root.title("股票形态相似度预测工具 · 增强版")
         # 窗口尺寸自适应屏幕分辨率；桌面端默认最大化，面板高度按比例分配
