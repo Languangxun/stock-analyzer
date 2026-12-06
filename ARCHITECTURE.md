@@ -1572,6 +1572,25 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
   `auto_lines` tag；「自动线」勾选显隐，小屏工具菜单同入口。
   `build_client_zip.py` 将 `auto_lines.py` 一并打包。
 
+### 3.18 分屏标签页（v7.5.35，TradingView 式）
+
+- **多排布标签**：图表上方标签条（`_tab_bar`），每标签 = 一套布局（名称/分屏数/
+  各 pane 标的），`+` 新建、右键重命名/关闭；`ini [ui] chart_tabs/chart_tab`
+  持久化（JSON），重启恢复。
+- **1/2/4 分屏**在工具栏 ⊞ 图标或 `Ctrl+1/2/4`，每 pane 独立标的/缩放/画线/分时，
+  标题栏显示 代码+名称+阶段+聚焦标记；点击后台 pane 手势后自动聚焦，
+  左侧栏/右侧栏/AI/数据表格跟随活动 pane。
+- **pane 状态上下文**：`PANE_ATTRS`（res/view/view_pan/scales/画线预览/分时状态/
+  canvas 等 30 项）逐 pane 持有；`_pane_ctx` 切入后台 pane 前同步活动 pane、
+  退出还原；`_wrap_pane_events` 按事件 widget 归属路由鼠标/滚轮/键盘/画线事件；
+  `_rerender`/`_apply_progressive`/`_signals_done` 按 res 归属路由。
+- **后台加载**：每 pane 独立 `analyze` 线程 + `run_gen` 代际号防过期结果
+  覆盖（换股/重复触发安全）；tick 与 15 分钟自动刷新逐 pane 轮询。
+- **画线**：分屏 pane 完整绑定 右键拖拽直线 / Ctrl+左键方框 / Esc 取消 /
+  B3 预览；工具栏 ✎ 图标（悬停显示手势与快捷键）提供撤销/清空本股画线。
+- **布局细节**：pane 双层 frame（pack 标题 + grid 画布），单屏保留 sash 拖拽
+  高度，分屏按 pane 高度比例分配主/量/副。
+
 ---
 
 ## 四、研究与发布流程
@@ -1716,6 +1735,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.35**<br>（2026-12-06） | **分屏标签页（TradingView 式）**：图表上方布局标签（新建/重命名/关闭，`ini [ui] chart_tabs` 持久化）；1/2/4 分屏在工具栏 ⊞ 图标与 `Ctrl+1/2/4`；每 pane 独立标的/缩放/画线/分时/分析（`PANE_ATTRS` + `_pane_ctx` 上下文交换、事件按 widget 路由、`run_gen` 防过期回调、tick/自动刷新逐 pane）；侧栏/AI/数据表格跟随活动 pane；修复分屏 pane 画线绑定缺失（右键直线/Ctrl+方框/Esc），工具栏新增 ✎ 画线图标（悬停显示手势快捷键，撤销/清空）；3.18 节与 README/CHANGELOG 同步 |
 | **v7.5.34**<br>（2026-12-05） | **纳斯达克 23/5 交易提前准备**：`ini [predict] us_235=auto/1/0`，auto 到 2026-12-06 21:00 ET 自动生效；美股时段改 ET 精确窗口（周日21:00→周五20:00、20:00-21:00 维护暂停、03:55-04:00 切换暂停）；六阶段标注（夜盘·计下一交易日等）；夜盘不合成日级 live bar（tick/1分K 仍实时）；美股 live bar 日期按 ET 交易日修复跨北京零点错一天；`test_us235.py` 边界单测；2.1b 节与 README/CHANGELOG 同步 |
 | **v7.5.33**<br>（2026-12-05） | **CLI 生成物 import 回归修复 + 港股上行概率直取 sm701**：①`build_cli.py` AI 客户端块结束锚原为 `class App:`，把 GUI 专属 `_load_sm_brand_logo`/`_EmbedWin`（tk 引用）混入生成物致 import 期 NameError；改锚 `def _load_sm_brand_logo` 并加 `tk.`/ImageTk 残留检查；②港股 sm701 接入时 T+1 上行概率取其 h1 概率（带概率日期标签），OHLC 区间仍 analog，A股不受影响；`APP_VERSION=7.5.33`，`stock_predict.py` 重新生成；3.2 节与 README/CHANGELOG 同步 |
 | **v7.5.31**<br>（2026-12-05） | **自动画线优化（上网学习 LuxAlgo/Metrify/EXCAVO/MQL5 R² 方法 + 200只 walk-forward 消融验证）**：①漏转折补点（zigzag 同类枢轴间反向极值，守住率 +1.0pp 两样本稳健，默认开）；②破位幽灵线——近15根内有效破位的优质趋势线虚线保留+角色反转（支撑→压力）+破位日放量/缩量 warning 标注；③周线 HTF 枢轴与贴合度/R²/影线刺穿评分+OLS双拟合实现但消融不稳健/略负→默认关（use_htf/use_missed/use_fit 开关保留）；验证框架 `backtests/backtest_autolines.py`（截断 t=n-20 严格样本外：水平位守住率+趋势线外推尊重率+幽灵线反转尊重率），基线快照 autolines_baseline.py；最终 200只：守住率 0.3812→0.3911、尊重率 0.7050→0.7080；`APP_VERSION=7.5.31`，`stock_predict.py` 重新生成；3.17 节与 CHANGELOG 同步 |

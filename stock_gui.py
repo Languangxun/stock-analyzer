@@ -157,7 +157,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.34"
+APP_VERSION = "7.5.35"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21167,6 +21167,10 @@ class App:
             except Exception:
                 log.exception("插件加载失败")
 
+        # v7.5.35：图表事件按 pane 归属路由（须在事件绑定前包装）
+        self.tabs, self.panes, self.pane_idx = [], [], 0
+        self._cv_owner, self._ctx_pane = {}, None
+        self._wrap_pane_events()
         self._build_toolbar()
         self._init_search()
         # 注册AI找源确认钩子：数据源全灭时弹窗询问（主线程弹窗，后台执行）
@@ -21193,6 +21197,7 @@ class App:
             self._refresh_names()       # 启动即拉取自选池名称（后台）
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
+        self._init_chart_tabs()
         if self.code_var.get():
             self.run()
         self._update_indices()          # 立即刷新指数
@@ -21381,6 +21386,27 @@ class App:
         self.btn_run = ttk.Button(top, text="分析预测", style="Tool.TButton",
                                   command=self.run)
         self.btn_run.pack(side="left", padx=3)
+        # v7.5.35：画线/分屏图标按钮（悬停显示快捷键手势）
+        self._btn_draw = ttk.Button(top, text="✎", width=3,
+                                    style="Tool.TButton",
+                                    command=self._draw_menu)
+        self._btn_draw.pack(side="left", padx=1)
+        self._bind_tip(self._btn_draw,
+                       "画线：右键拖拽=直线 · Ctrl+左键拖拽=方框\n"
+                       "Esc 取消预览 · 点图标=撤销/清空\n"
+                       "双击图表=复位视图 · ←→平移 · ↑↓缩放")
+        self._btn_split = ttk.Button(top, text="⊞", width=3,
+                                     style="Tool.TButton",
+                                     command=self._split_menu)
+        self._btn_split.pack(side="left", padx=1)
+        self._bind_tip(self._btn_split,
+                       "分屏布局：1/2/4 屏（Ctrl+1/2/4）\n"
+                       "每屏独立标的/缩放/画线 · 点击后台屏聚焦\n"
+                       "图表上方标签页切换布局")
+        for _n in (1, 2, 4):
+            self.root.bind_all(
+                f"<Control-Key-{_n}>",
+                lambda e, n=_n: self._set_split(n))
 
         if self.compact:
             # 两行工具条，保证 320px 宽全部可见（label/entry/分析预测已在上）
@@ -21699,9 +21725,19 @@ class App:
         left = tk.Frame(body, bg=DARK_BG)
         left.pack(side="left", fill="both", expand=True)
         self._w_left = left
-        self.cv_main = Chart(left, self.PANEL_H["main"])
-        self.cv_vol = Chart(left, self.PANEL_H["vol"])
-        self.cv_ind = Chart(left, self.PANEL_H["ind"])
+        # v7.5.35 分屏标签页：标签条 + pane 容器（TradingView 式）
+        self._tab_bar = tk.Frame(left, bg=DARK_BG)
+        self._tab_bar.pack(fill="x", pady=(0, 2))
+        self._chart_host = tk.Frame(left, bg=DARK_BG)
+        self._chart_host.pack(fill="both", expand=True)
+        _pf0out = tk.Frame(self._chart_host, bg=DARK_BG)
+        self._pane0_frame = _pf0out
+        _pf0 = tk.Frame(_pf0out, bg=DARK_BG)
+        _pf0.pack(fill="both", expand=True)
+        self._pane0_inner = _pf0
+        self.cv_main = Chart(_pf0, self.PANEL_H["main"])
+        self.cv_vol = Chart(_pf0, self.PANEL_H["vol"])
+        self.cv_ind = Chart(_pf0, self.PANEL_H["ind"])
         # v7.5.29：分隔条拖拽调高 + 双击折叠副图（类 TradingView）
         # 行布局：0主图 / 1分隔条 / 2成交量 / 3分隔条 / 4指标副图
         _ph = (getattr(self, "settings", {}) or {}).get("panel_h") \
@@ -21720,13 +21756,13 @@ class App:
         self.cv_main.configure(height=int(self._panel_w[0]))
         self.cv_vol.configure(height=int(self._panel_w[1]))
         self.cv_ind.configure(height=int(self._panel_w[2]))
-        left.grid_columnconfigure(0, weight=1)
+        _pf0.grid_columnconfigure(0, weight=1)
         self.cv_main.grid(row=0, column=0, sticky="nsew", padx=(2, 2))
         self.cv_vol.grid(row=2, column=0, sticky="nsew", padx=(2, 2))
         self.cv_ind.grid(row=4, column=0, sticky="nsew", padx=(2, 2))
-        self._sash_v1 = self._make_sash(left, "v", 0)
+        self._sash_v1 = self._make_sash(_pf0, "v", 0)
         self._sash_v1.grid(row=1, column=0, sticky="ew")
-        self._sash_v2 = self._make_sash(left, "v", 1)
+        self._sash_v2 = self._make_sash(_pf0, "v", 1)
         self._sash_v2.grid(row=3, column=0, sticky="ew")
         # v7.5.30：五大指数并入左侧「今日行业」面板（不再占图表下方一行；
         # 小屏仍走 工具→五大指数 弹窗）。idx_labels 契约 (价格, 涨跌) 不变。
@@ -24434,6 +24470,8 @@ class App:
         # v7.0.1：搜索片段/变体输入在提交后回填正式代码，旧搜索不残留
         if self.code_var.get() != full:
             self.code_var.set(full)
+        self._pane_active()["symbol"] = full
+        self._update_pane_hdr(self._pane_active())
         self._wiz_active = False
         # v7.0.1：代码属于其他市场 → 自动切换市场模式（下拉/池/自选联动）
         self._auto_switch_market(full)
@@ -24483,7 +24521,14 @@ class App:
 
     def _done_load(self, res, err):
         if err:
+            if self._ctx_pane is not None:
+                self.progress_var.set("后台pane加载失败（其余不受影响）")
+                return
             self._fail(str(err))
+            return
+        if self._ctx_pane is not None \
+                and self._ctx_pane is not self._pane_active():
+            self._loaded_bg(res)
             return
         self._loaded(res)
         if res.get("offline"):
@@ -24511,8 +24556,9 @@ class App:
         algo = (res.get("strategy") or {}).get("algo") or res.get("sel_algo")
         self.progress_var.set(
             f"K线已显示；买卖点（{ALGO_LABEL.get(algo, algo)}）后台计算中…")
-        self._run_bg(lambda: analyze_finish_signals(res, self._progress),
-                     self._signals_done)
+        self._run_bg_pane(self._pane_of_res(res) or self._pane_active(),
+                          lambda: analyze_finish_signals(res, self._progress),
+                          self._signals_done)
 
     def _signals_done(self, res, err):
         if err:
@@ -24523,6 +24569,11 @@ class App:
                 pass
             return
         res["_signals_started"] = False
+        if self._ctx_pane is None:
+            _p = self._pane_of_res(res)
+            if _p is not None and _p is not self._pane_active():
+                with self._pane_ctx(_p):
+                    return self._signals_done(res, err)
         if self.res is not res:
             return                  # 已切换股票，丢弃过期更新
         self._rerender()
@@ -24561,6 +24612,13 @@ class App:
 
     def _apply_progressive(self, res, level_map, t_pred, pred, clamped,
                            tpred_bar, pool_note, multi_pred):
+        if self._ctx_pane is None:
+            _p = self._pane_of_res(res)
+            if _p is not None and _p is not self._pane_active():
+                with self._pane_ctx(_p):
+                    return self._apply_progressive(
+                        res, level_map, t_pred, pred, clamped,
+                        tpred_bar, pool_note, multi_pred)
         if self.res is not res:
             return                  # 已切换股票，丢弃过期更新
         res["t_pred"] = t_pred
@@ -25642,15 +25700,17 @@ class App:
         self._run_bg(work, done)
 
     def _auto_refresh(self):
-        """每15分钟静默重跑当前代码分析，刷新当日实时K线与预测。"""
-        code = self.code_var.get()
-        if code:
+        """每15分钟静默重跑各 pane 代码分析（v7.5.35 分屏）。"""
+        for _p in list(self.panes):
+            code = _p.get("symbol") or ""
+            if not code:
+                continue
             try:
                 full = normalize_code(code)
-                self._run_bg(lambda: analyze(full, defer_signals=True),
-                             self._refresh_done)
             except ValueError:
-                pass
+                continue
+            self._run_bg_pane(_p, lambda f=full: analyze(f, defer_signals=True),
+                              self._refresh_done)
         self._safe_after(self.REFRESH_MS, self._auto_refresh)
 
     # ---------- 后台主动预取未分析个股K线（样本池优先 → 全库滚动） ----------
@@ -25724,6 +25784,14 @@ class App:
     def _refresh_done(self, res, err):
         if err or not res:
             return                      # 静默失败，下个周期再试
+        if self._ctx_pane is not None \
+                and self._ctx_pane is not self._pane_active():
+            self.res = res
+            self._sync_user_lines()
+            self._update_pane_hdr(self._ctx_pane)
+            self._rerender()
+            self._maybe_finish_signals(res)
+            return
         ai = self.ai_text
         self._loaded(res)
         self.ai_text = ai               # 自动刷新不清空AI分析结果
@@ -25752,9 +25820,10 @@ class App:
         if new_snap != old_snap and old_snap:
             # 跨快照日（如开盘后出现今日bar/新交易日）→ 触发完整重分析
             try:
-                full = normalize_code(self.code_var.get())
-                self._run_bg(lambda: analyze(full, defer_signals=True),
-                             self._refresh_done)
+                full = normalize_code(self._pane_code())
+                self._run_bg_pane(self._ctx_pane or self._pane_active(),
+                                  lambda: analyze(full, defer_signals=True),
+                                  self._refresh_done)
             except ValueError:
                 pass
             return
@@ -25786,10 +25855,12 @@ class App:
                 res.get("full_code") or ""))
         phase_changed = res.get("phase") != phase
         res["phase"] = phase
-        self._set_info(q)
+        if self._ctx_pane is None or self._ctx_pane is self._pane_active():
+            self._set_info(q)
         if changed or phase_changed:
             self._rerender()
-        self._notify_plugins("on_tick", q)
+        if self._ctx_pane is None or self._ctx_pane is self._pane_active():
+            self._notify_plugins("on_tick", q)
 
     # ---------- 多市场切换（v6.6.5：A股/港股/美股/期货/加密） ----------
     # ---------- 策略工坊窗（v6.6.5：按市场应用外部策略） ----------
@@ -26190,11 +26261,19 @@ class App:
             self._rerender()
 
     def _tick(self):
-        """秒级实时：只拉一次行情快照，更新现价/实时bar/预测区间/状态角标。"""
+        """秒级实时：逐 pane 拉快照更新（v7.5.35 分屏）。"""
         self._safe_after(self.TICK_MS, self._tick)
+        for _p in list(self.panes):
+            if not _p.get("res") or not _p.get("symbol"):
+                continue
+            with self._pane_ctx(_p):
+                self._tick_one()
+
+    def _tick_one(self):
+        """单 pane 秒级实时：只拉一次行情快照，更新现价/实时bar/预测区间。"""
         if not self.res or getattr(self, "_tick_busy", False):
             return
-        code = self.code_var.get()
+        code = self._pane_code()
         if not code:
             return
         try:
@@ -26203,9 +26282,16 @@ class App:
             return
         self._tick_busy = True
         ttl = _tick_quote_ttl(full)
+        _p = self._ctx_pane or self._pane_active()
+
+        def _tick_cb(q, e, p=_p):
+            if p in self.panes:
+                with self._pane_ctx(p):
+                    self._tick_done(q, e)
+
         self._run_rt(
             lambda: fetch_quote_cached(full, ttl=ttl, persist=ttl >= 30),
-            self._tick_done)
+            _tick_cb)
         # 分时模式：盘中每 60s 重拉一次（收盘/休市走定型缓存，不联网）
         if self.minute_mode.get() and not self._minute_busy \
                 and time.time() - self._minute_ts > self._minute_refresh_sec():
@@ -26222,6 +26308,7 @@ class App:
         if self.res is not None and res["full_code"] != self.res["full_code"]:
             self._ai_msgs = []
         self.res = res
+        self._pane_active()["res"] = res   # v7.5.35：活动pane字典同步（tick/等待检测）
         self._last_full = res["full_code"]   # 只持久化有效代码（v7.5.20）
         self._sync_user_lines()
         self.ai_text = ""
@@ -26244,6 +26331,8 @@ class App:
             self._ai_on_res_loaded(res)
         except Exception:
             log.exception("AI 侧栏绑定失败(忽略)")
+        self._pane_active()["symbol"] = res["full_code"]
+        self._update_pane_hdr(self._pane_active())
 
     def _maybe_refresh_tools_bt(self):
         """工具窗「信号胜率」自动补算（v7.5.20）。
@@ -27001,7 +27090,566 @@ class App:
             bits.append(f"DIF:{dif:.3f} DEA:{dea:.3f} MACD:{mh:.3f}")
         self.hover_var.set("  ".join(bits))
 
+    # ---- v7.5.35 分屏标签页（TradingView 式）----
+    # 每个 pane 独立持有图表状态（res/view/画线/分时/canvas），事件与
+    # 渲染经 _pane_ctx 进入对应 pane 上下文；活动 pane 的状态即 self 活
+    # 属性，切入后台 pane 时先同步活动 pane 再交换，退出时还原。
+    PANE_ATTRS = (
+        "res", "view", "view_pan", "scales", "cv_main", "cv_vol", "cv_ind",
+        "chart_keys", "minute_mode", "minute_view", "_minute_pan",
+        "_minute_n", "_minute_code", "_minute_data", "_minute_busy",
+        "_minute_ts", "_minute_gen", "_udraw", "_drag_x", "_drag_pan",
+        "_drag_moved", "_drag_job", "_wheel_job", "_resize_job",
+        "_axis_lpad", "_auto_busy", "_auto_draw_done", "_tick_busy",
+        "_pane_frame", "_pane_inner", "_pane_hdr",
+    )
+
+    def _pane_active(self):
+        return self.panes[self.pane_idx]
+
+    def _pane_of_res(self, res):
+        if res is None:
+            return None
+        for p in self.panes:
+            if p.get("res") is res:
+                return p
+        return None
+
+    def _pane_of_event(self, event):
+        return self._cv_owner.get(event.widget) or self._pane_active()
+
+    def _pane_code(self):
+        p = self._ctx_pane or self._pane_active()
+        return p.get("symbol") or self.code_var.get()
+
+    from contextlib import contextmanager as _ctxmgr
+
+    @_ctxmgr
+    def _pane_ctx(self, pane):
+        cur = self._pane_active()
+        if pane is cur or pane is None:
+            yield
+            return
+        stash = {a: getattr(self, a, None) for a in self.PANE_ATTRS}
+        cur.update(stash)
+        for a in self.PANE_ATTRS:
+            setattr(self, a, pane.get(a))
+        self._ctx_pane = pane
+        try:
+            yield
+        finally:
+            for a in self.PANE_ATTRS:
+                pane[a] = getattr(self, a, None)
+            for a in self.PANE_ATTRS:
+                setattr(self, a, cur.get(a))
+            self._ctx_pane = None
+
+    def _wrap_pane_events(self):
+        """图表事件按 widget 归属进入对应 pane 上下文（绑定前调用）。"""
+        import functools
+
+        def wrap1(fn):
+            @functools.wraps(fn)
+            def w(event, *a, **kw):
+                p = self._pane_of_event(event)
+                if fn.__name__ == "_drag_start" and p is not self._pane_active():
+                    # 点击后台 pane → 手势结束后聚焦（ctx 外执行避免状态互串）
+                    self._safe_after(0, lambda p=p: self._focus_pane(p))
+                with self._pane_ctx(p):
+                    return fn(event, *a, **kw)
+            return w
+
+        def wrap2(fn):
+            @functools.wraps(fn)
+            def w(event, key=None, *a, **kw):
+                with self._pane_ctx(self._pane_of_event(event)):
+                    return fn(event, key, *a, **kw)
+            return w
+
+        for name in ("_on_wheel", "_drag_start", "_drag_move", "_drag_end",
+                     "_on_resize", "_ind_context_menu", "_main_context_menu",
+                     "_user_draw_begin", "_user_draw_move", "_user_draw_end",
+                     "_minute_wheel"):
+            setattr(self, name, wrap1(getattr(self, name)))
+        for name in ("_on_motion", "_on_leave", "_minute_motion"):
+            setattr(self, name, wrap2(getattr(self, name)))
+
+    def _run_bg_pane(self, pane, fn, cb):
+        """后台任务回调路由到指定 pane 上下文（非活动 tab 的 pane 丢弃）。"""
+        def done(r, e, p=pane):
+            if p not in self.panes:
+                return
+            with self._pane_ctx(p):
+                cb(r, e)
+        self._run_bg(fn, done)
+
+    def _bind_pane_events(self, pane):
+        for key, cv in pane["chart_keys"]:
+            cv.bind("<Motion>", lambda e, k=key: self._on_motion(e, k))
+            cv.bind("<Leave>", lambda e, k=key: self._on_leave(e, k))
+            cv.bind("<Configure>", self._on_resize)
+            cv.bind("<MouseWheel>", self._on_wheel)
+            cv.bind("<Button-4>", self._on_wheel)
+            cv.bind("<Button-5>", self._on_wheel)
+            cv.bind("<ButtonPress-1>", self._drag_start)
+            cv.bind("<B1-Motion>", self._drag_move)
+            cv.bind("<ButtonRelease-1>", self._drag_end)
+            cv.bind("<Double-Button-1>", self._drag_reset)
+            cv.configure(takefocus=1)
+            cv.bind("<Left>", lambda e: self._key_pan(-5))
+            cv.bind("<Right>", lambda e: self._key_pan(5))
+            cv.bind("<Up>", lambda e: self._key_zoom(-10))
+            cv.bind("<Down>", lambda e: self._key_zoom(10))
+            cv.bind("<Key-plus>", lambda e: self._key_zoom(-10))
+            cv.bind("<Key-minus>", lambda e: self._key_zoom(10))
+            cv.bind("<Home>", lambda e: self._drag_reset())
+            self._cv_owner[cv] = pane
+        pane["cv_ind"].bind("<Button-3>", self._ind_context_menu)
+        pane["cv_vol"].bind("<Button-3>", self._ind_context_menu)
+        mc = pane["cv_main"]
+        mc.bind("<ButtonPress-3>",
+                lambda e: self._user_draw_begin(e, "line"))
+        mc.bind("<B3-Motion>", self._user_draw_move)
+        mc.bind("<ButtonRelease-3>", self._user_draw_end)
+        mc.bind("<Escape>", lambda e: self._user_draw_cancel())
+
+    def _make_pane(self, symbol=""):
+        pf = tk.Frame(self._chart_host, bg=DARK_BG)
+        hdr = tk.Frame(pf, bg=PANEL_BG)
+        hdr.pack(fill="x")
+        inner = tk.Frame(pf, bg=DARK_BG)
+        inner.pack(fill="both", expand=True)
+        ent = tk.Entry(hdr, width=10, bg=BTN_BG, fg=FG_MAIN,
+                       insertbackground=FG_MAIN, relief="flat",
+                       font=("Consolas", 9))
+        ent.pack(side="left", padx=(4, 2), pady=2)
+        ent.insert(0, symbol)
+        nm = tk.Label(hdr, text="", bg=PANEL_BG, fg=AXIS_TXT,
+                      font=("Microsoft YaHei", 8), anchor="w")
+        nm.pack(side="left", fill="x", expand=True, padx=2)
+        ent.bind("<Return>", lambda e, p=None: self._run_pane(
+            self._pane_of_entry(e.widget), e.widget.get()))
+        nm.bind("<Button-1>", lambda e, w=nm: self._focus_pane(
+            self._pane_of_entry(w)))
+        pane = {"symbol": symbol, "_pane_frame": pf,
+                "_pane_inner": inner, "_pane_hdr": (hdr, ent, nm),
+                "res": None, "view": None, "view_pan": 0, "scales": {},
+                "minute_mode": tk.BooleanVar(value=False),
+                "minute_view": tk.StringVar(value="日K"),
+                "_minute_pan": 0, "_minute_n": None, "_minute_code": "",
+                "_minute_data": None, "_minute_busy": False,
+                "_minute_ts": 0.0, "_minute_gen": 0,
+                "_udraw": None,
+                "_drag_x": None, "_drag_pan": 0, "_drag_moved": False,
+                "_drag_job": None, "_wheel_job": None, "_resize_job": None,
+                "_axis_lpad": 0, "_auto_busy": False,
+                "_auto_draw_done": False, "_tick_busy": False,
+                "run_gen": 0}
+        pane["cv_main"] = Chart(inner, self.PANEL_H["main"])
+        pane["cv_vol"] = Chart(inner, self.PANEL_H["vol"])
+        pane["cv_ind"] = Chart(inner, self.PANEL_H["ind"])
+        pane["chart_keys"] = [("main", pane["cv_main"]),
+                              ("vol", pane["cv_vol"]),
+                              ("ind", pane["cv_ind"])]
+        inner.grid_columnconfigure(0, weight=1)
+        pane["cv_main"].grid(row=0, column=0, sticky="nsew", padx=(2, 2))
+        pane["cv_vol"].grid(row=2, column=0, sticky="nsew", padx=(2, 2))
+        pane["cv_ind"].grid(row=4, column=0, sticky="nsew", padx=(2, 2))
+        pf.bind("<Configure>", lambda e, p=pane: self._pane_size(p))
+        self._bind_pane_events(pane)
+        return pane
+
+    def _pane_of_entry(self, w):
+        for p in self.panes:
+            hdr = p.get("_pane_hdr")
+            if hdr and w in (hdr[1], hdr[2]):
+                return p
+        return self._pane_active()
+
+    def _pane_size(self, pane):
+        """分屏>1 时按 pane 高度比例分配主/量/副（单屏走 sash）。"""
+        tab = self.tabs[self.tab_idx]
+        if tab["split"] == 1 and pane is self.panes[0]:
+            return
+        pf = pane["_pane_frame"]
+        h = pf.winfo_height()
+        if h < 80:
+            return
+        hdr_h = pane["_pane_hdr"][0].winfo_height() or 22
+        avail = max(60, h - hdr_h)
+        mh, vh = int(avail * 0.62), int(avail * 0.18)
+        ih = max(30, avail - mh - vh - 8)
+        inner = pane["_pane_inner"]
+        for row, hh in ((0, mh), (2, vh), (4, ih)):
+            inner.grid_rowconfigure(row, minsize=hh, weight=hh)
+        pane["cv_main"].configure(height=mh)
+        pane["cv_vol"].configure(height=vh)
+        pane["cv_ind"].configure(height=ih)
+
+    def _layout_panes(self):
+        for tab in self.tabs:
+            for p in tab["panes"]:
+                p["_pane_frame"].grid_remove()
+        tab = self.tabs[self.tab_idx]
+        host = self._chart_host
+        ncols = 2 if tab["split"] in (2, 4) else 1
+        nrows = 2 if tab["split"] == 4 else 1
+        for c in range(2):
+            host.grid_columnconfigure(c, weight=1 if c < ncols else 0)
+        for r in range(2):
+            host.grid_rowconfigure(r, weight=1 if r < nrows else 0)
+        pos = {1: [(0, 0)], 2: [(0, 0), (0, 1)],
+               4: [(0, 0), (0, 1), (1, 0), (1, 1)]}[tab["split"]]
+        for p, (r, c) in zip(tab["panes"], pos):
+            p["_pane_frame"].grid(row=r, column=c, sticky="nsew",
+                                  padx=1, pady=1)
+        # 单屏：pane0 恢复 sash 与用户高度；分屏：隐藏 sash 走比例高度
+        s1, s2 = getattr(self, "_sash_v1", None), getattr(self, "_sash_v2", None)
+        if tab["split"] == 1:
+            if s1:
+                s1.grid()
+            if s2:
+                s2.grid()
+            for row, hh in ((0, self._panel_w[0]), (2, self._panel_w[1]),
+                            (4, self._panel_w[2])):
+                self._row_hw(row, hh)
+        else:
+            if s1:
+                s1.grid_remove()
+            if s2:
+                s2.grid_remove()
+            for p in tab["panes"]:
+                self._pane_size(p)
+        self._rebuild_tab_bar()
+
+    def _rebuild_tab_bar(self):
+        bar = self._tab_bar
+        for ch in bar.winfo_children():
+            ch.destroy()
+        for i, tab in enumerate(self.tabs):
+            b = tk.Button(bar, text=f" {tab['name']} ",
+                          bg=SEL_BG if i == self.tab_idx else BTN_BG,
+                          fg=FG_MAIN, relief="flat", padx=6, pady=1,
+                          font=("Microsoft YaHei", 8),
+                          command=lambda i=i: self._switch_tab(i))
+            b.pack(side="left", padx=(0, 2))
+            b.bind("<Button-3>", lambda e, i=i: self._tab_menu(e, i))
+        tk.Button(bar, text=" + ", bg=BTN_BG, fg=FG_MAIN, relief="flat",
+                  padx=4, pady=1, font=("Consolas", 9),
+                  command=self._new_tab).pack(side="left", padx=(2, 8))
+
+    def _bind_tip(self, w, text):
+        """悬停提示（v7.5.35）：图标按钮的快捷键/手势说明。"""
+        def show(_e):
+            self._hide_tip()
+            tip = tk.Toplevel(self.root)
+            tip.wm_overrideredirect(True)
+            tip.configure(bg=PANEL_BG)
+            tk.Label(tip, text=text, bg=PANEL_BG, fg=FG_MAIN,
+                     font=("Microsoft YaHei", 8), justify="left",
+                     padx=6, pady=4).pack()
+            tip.wm_geometry(f"+{w.winfo_rootx()}+"
+                            f"{w.winfo_rooty() + w.winfo_height() + 4}")
+            self._tip_win = tip
+
+        w.bind("<Enter>", show)
+        w.bind("<Leave>", lambda _e: self._hide_tip())
+
+    def _hide_tip(self):
+        t = getattr(self, "_tip_win", None)
+        if t is not None:
+            try:
+                t.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
+
+    def _draw_menu(self):
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
+                    font=("Microsoft YaHei", 9))
+        m.add_command(label="撤销最后一条线", command=self.undo_user_line)
+        m.add_command(label="清空本股画线", command=self._clear_user_lines)
+        m.add_separator()
+        m.add_command(label="右键拖拽 = 直线", state="disabled")
+        m.add_command(label="Ctrl+左键拖拽 = 方框", state="disabled")
+        m.add_command(label="Esc = 取消预览", state="disabled")
+        try:
+            m.tk_popup(self._btn_draw.winfo_rootx(),
+                       self._btn_draw.winfo_rooty()
+                       + self._btn_draw.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _clear_user_lines(self):
+        code = self._user_lines_code()
+        if not code:
+            return
+        self._user_lines[code] = []
+        _user_drawings_save(self._user_lines)
+        self._sync_user_lines()
+        self._rerender()
+
+    def _split_menu(self):
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
+                    font=("Microsoft YaHei", 9))
+        for n, lab in ((1, "1 屏"), (2, "2 屏（左右）"), (4, "4 屏（2×2）")):
+            m.add_command(label=lab + ("  ✓" if self.tabs[self.tab_idx]["split"] == n else ""),
+                          command=lambda n=n: self._set_split(n))
+        try:
+            m.tk_popup(self._btn_split.winfo_rootx(),
+                       self._btn_split.winfo_rooty()
+                       + self._btn_split.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _tab_menu(self, event, i):
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN)
+        m.add_command(label="重命名", command=lambda: self._rename_tab(i))
+        if len(self.tabs) > 1:
+            m.add_command(label="关闭标签", command=lambda: self._close_tab(i))
+        m.tk_popup(event.x_root, event.y_root)
+
+    def _rename_tab(self, i):
+        from tkinter import simpledialog
+        name = simpledialog.askstring("重命名标签", "标签名：",
+                                      initialvalue=self.tabs[i]["name"],
+                                      parent=self.root)
+        if name:
+            self.tabs[i]["name"] = name.strip()[:12]
+            self._rebuild_tab_bar()
+            self._save_ini()
+
+    def _new_tab(self):
+        syms = [p.get("symbol") or "" for p in self.panes]
+        self.tabs.append({"name": f"布局{len(self.tabs) + 1}", "split": 1,
+                          "panes": [self._make_pane(syms[0] if syms else "")]})
+        self._switch_tab(len(self.tabs) - 1)
+        p0 = self.panes[0]
+        if p0.get("symbol") and not p0.get("res"):
+            self._run_pane(p0, p0["symbol"])
+        self._save_ini()
+
+    def _close_tab(self, i):
+        if len(self.tabs) <= 1:
+            return
+        for p in self.tabs[i]["panes"]:
+            for cv in p["chart_keys"]:
+                self._cv_owner.pop(cv[1], None)
+            p["_pane_frame"].destroy()
+        del self.tabs[i]
+        self.tab_idx = min(self.tab_idx, len(self.tabs) - 1)
+        self.panes = self.tabs[self.tab_idx]["panes"]
+        self.pane_idx = 0
+        self._layout_panes()
+        self._apply_focus(self.panes[0])
+        self._save_ini()
+
+    def _switch_tab(self, i):
+        if i == self.tab_idx:
+            return
+        self._pane_active().update(
+            {a: getattr(self, a, None) for a in self.PANE_ATTRS})
+        self.tab_idx = i
+        self.panes = self.tabs[i]["panes"]
+        self.pane_idx = 0
+        self._layout_panes()
+        self._apply_focus(self.panes[0])
+        self._save_ini()
+
+    def _set_split(self, n):
+        tab = self.tabs[self.tab_idx]
+        if tab["split"] == n:
+            return
+        tab["split"] = n
+        while len(tab["panes"]) < n:
+            base = self._pane_active().get("symbol") or ""
+            tab["panes"].append(self._make_pane(base))
+        while len(tab["panes"]) > n:
+            p = tab["panes"].pop()
+            for cv in p["chart_keys"]:
+                self._cv_owner.pop(cv[1], None)
+            p["_pane_frame"].destroy()
+        self.pane_idx = min(self.pane_idx, n - 1)
+        self._layout_panes()
+        self._apply_focus(self.panes[self.pane_idx])
+        for p in tab["panes"][1:]:
+            if p.get("symbol") and not p.get("res"):
+                self._run_pane(p, p["symbol"])
+        self._save_ini()
+
+    def _focus_pane(self, pane):
+        if pane is self._pane_active():
+            return
+        self._apply_focus(pane)
+
+    def _apply_focus(self, pane):
+        old = self._pane_active()
+        if pane is not old:
+            old.update({a: getattr(self, a, None) for a in self.PANE_ATTRS})
+            self.pane_idx = self.panes.index(pane)
+        if pane is not old or getattr(self, "_pane_frame", None) \
+                is not pane.get("_pane_frame"):
+            for a in self.PANE_ATTRS:
+                setattr(self, a, pane.get(a))
+        mv = getattr(self, "cmb_minute_tf", None)
+        if mv is not None:
+            mv.configure(textvariable=pane["minute_view"])
+        self.code_var.set(pane.get("symbol") or "")
+        for p in self.panes:
+            self._update_pane_hdr(p)
+        if pane.get("res"):
+            self._set_info()
+            self._write_side()
+            try:
+                self._refresh_data_table()
+            except Exception:
+                pass
+            try:
+                self._ai_on_res_loaded(pane["res"])
+            except Exception:
+                pass
+            self._rerender()
+
+    def _update_pane_hdr(self, pane):
+        hdr = pane.get("_pane_hdr")
+        if not hdr:
+            return
+        ent, nm = hdr[1], hdr[2]
+        if ent.get() != (pane.get("symbol") or ""):
+            ent.delete(0, "end")
+            ent.insert(0, pane.get("symbol") or "")
+        res = pane.get("res")
+        if res:
+            q = res.get("quote") or {}
+            nm.configure(text=f"{q.get('name') or ''} "
+                              f"{res.get('phase') or ''} "
+                              f"{'◀' if pane is self._pane_active() else ''}")
+        else:
+            nm.configure(text="待加载"
+                         + (" ◀" if pane is self._pane_active() else ""))
+
+    def _run_pane(self, pane, code):
+        try:
+            full = normalize_code((code or "").strip())
+        except ValueError as e:
+            messagebox.showwarning("代码有误", str(e))
+            return
+        pane["symbol"] = full
+        pane["run_gen"] = pane.get("run_gen", 0) + 1
+        gen = pane["run_gen"]
+        if pane is self._pane_active():
+            self.code_var.set(full)
+        self._update_pane_hdr(pane)
+
+        def done(res, err, p=pane, g=gen):
+            if p.get("run_gen") != g:
+                return          # 过期结果（该 pane 已再次换股）
+            self._done_load(res, err)
+
+        self._run_bg_pane(pane, lambda: analyze(full, self._progress,
+                                               quick=True,
+                                               defer_signals=True),
+                          done)
+        self._save_ini()
+
+    def _loaded_bg(self, res):
+        """后台 pane 分析完成：只更新该 pane 图表/标题，不动侧栏/AI。"""
+        self.res = res
+        _p = self._ctx_pane or self._pane_active()
+        _p["res"] = res
+        self._sync_user_lines()
+        self._update_pane_hdr(_p)
+        self._rerender()
+        self._maybe_finish_signals(res)
+        if res.get("quick"):
+            self._start_progressive(res)
+
+    def _init_chart_tabs(self):
+        import json
+        raw = getattr(self, "_chart_tabs_raw", "") or ""
+        tabs = []
+        try:
+            for t in json.loads(raw):
+                split = int(t.get("split", 1))
+                if split not in (1, 2, 4):
+                    split = 1
+                syms = (t.get("symbols") or [""])[:split]
+                while len(syms) < split:
+                    syms.append(syms[0] if syms else "")
+                tabs.append({"name": str(t.get("name") or "布局")[:12],
+                             "split": split,
+                             "panes": [self._make_pane(s) for s in syms]})
+        except Exception:
+            tabs = []
+        if not tabs:
+            tabs = [{"name": "布局1", "split": 1,
+                     "panes": [self._make_pane(
+                         getattr(self, "_last_full", "") or "")]}]
+        self.tabs = tabs
+        self.tab_idx = min(getattr(self, "_chart_tab_idx", 0), len(tabs) - 1)
+        self.panes = tabs[self.tab_idx]["panes"]
+        self.pane_idx = 0
+        # pane0 复用构建期 canvas：把已建 trio 注入 pane0 状态
+        p0 = self.panes[0]
+        for cv in p0["chart_keys"]:
+            cv[1].destroy()
+        p0["cv_main"], p0["cv_vol"], p0["cv_ind"] = \
+            self.cv_main, self.cv_vol, self.cv_ind
+        p0["chart_keys"] = [("main", self.cv_main), ("vol", self.cv_vol),
+                            ("ind", self.cv_ind)]
+        p0["_pane_frame"] = self._pane0_frame
+        p0["_pane_inner"] = self._pane0_inner
+        self._bind_pane_events(p0)
+        hdr = tk.Frame(p0["_pane_frame"], bg=PANEL_BG)
+        hdr.pack(fill="x", before=self._pane0_inner)
+        ent = tk.Entry(hdr, width=10, bg=BTN_BG, fg=FG_MAIN,
+                       insertbackground=FG_MAIN, relief="flat",
+                       font=("Consolas", 9))
+        ent.pack(side="left", padx=(4, 2), pady=2)
+        nm = tk.Label(hdr, text="", bg=PANEL_BG, fg=AXIS_TXT,
+                      font=("Microsoft YaHei", 8), anchor="w")
+        nm.pack(side="left", fill="x", expand=True, padx=2)
+        ent.bind("<Return>", lambda e: self._run_pane(p0, ent.get()))
+        nm.bind("<Button-1>", lambda e: self._focus_pane(p0))
+        p0["_pane_hdr"] = (hdr, ent, nm)
+        self._layout_panes()
+        self._apply_focus(p0)
+        # 其余 pane 启动后台加载（错峰）
+        for i, p in enumerate(self.panes[1:], 1):
+            if p.get("symbol"):
+                self._safe_after(1200 * i,
+                                 lambda p=p: self._run_pane(p, p["symbol"]))
+        for ti, tab in enumerate(self.tabs):
+            if ti == self.tab_idx:
+                continue
+            for i, p in enumerate(tab["panes"]):
+                if p.get("symbol"):
+                    self._safe_after(
+                        2500 + 1200 * i,
+                        lambda p=p, ti=ti: self._run_pane_bg_tab(p, ti))
+
+    def _run_pane_bg_tab(self, pane, ti):
+        """非活动 tab 的 pane 启动加载：完成后只存 res 不渲染。"""
+        if pane.get("res"):
+            return
+        try:
+            full = normalize_code(pane["symbol"])
+        except ValueError:
+            return
+
+        def done(res, err, p=pane):
+            if err or not res:
+                return
+            p["res"] = res
+        self._run_bg(lambda: analyze(full, quick=True, defer_signals=True),
+                     done)
+
     def _rerender(self):
+        if self._ctx_pane is None:
+            _p = self._pane_of_res(getattr(self, "res", None))
+            if _p is not None and _p is not self._pane_active():
+                with self._pane_ctx(_p):
+                    return self._rerender()
         self._drag_job = None
         if getattr(self, "_udraw", None):
             self._user_draw_cancel()    # 窗口缩放/行情刷新会清空画布，先取消预览
@@ -27222,7 +27870,7 @@ class App:
         拖拽 1:1 跟手（纯 weight 只分配剩余空间，拖不动），窗口缩放时
         按 weight 比例伸缩。h=0 即折叠（minsize/weight 全零）。"""
         h = max(0, int(round(h)))
-        self._w_left.grid_rowconfigure(row, minsize=h, weight=h)
+        self.cv_main.master.grid_rowconfigure(row, minsize=h, weight=h)
 
     def _make_sash(self, parent, orient, idx):
         """拖拽分隔条：orient=v 调图表高度（idx 0=主/量 1=量/指标），
@@ -29705,6 +30353,12 @@ class App:
                     self._watchlists["cn"] = legacy
                     self._normalize_watch_order("cn")
                 self._last_code = cp.get("ui", "last", fallback="")
+                self._chart_tabs_raw = cp.get("ui", "chart_tabs", fallback="")
+                try:
+                    self._chart_tab_idx = int(cp.get("ui", "chart_tab",
+                                                     fallback="0"))
+                except ValueError:
+                    self._chart_tab_idx = 0
                 self.settings["theme"] = cp.get("ui", "theme",
                                                 fallback="dark")
                 self.settings["updown"] = cp.get("ui", "updown",
@@ -29776,6 +30430,16 @@ class App:
             except ValueError:
                 _last_txt = ""
         cp.set("ui", "last", _last_txt)
+        # v7.5.35：分屏标签页布局持久化（名称/分屏/各pane代码）
+        try:
+            import json
+            cp.set("ui", "chart_tabs", json.dumps(
+                [{"name": t["name"], "split": t["split"],
+                  "symbols": [p.get("symbol") or "" for p in t["panes"]]}
+                 for t in getattr(self, "tabs", [])], ensure_ascii=False))
+            cp.set("ui", "chart_tab", str(getattr(self, "tab_idx", 0)))
+        except Exception:
+            pass
         cp.set("ui", "theme", self.settings["theme"])
         cp.set("ui", "updown", self.settings["updown"])
         # 指标线：颜色 / 粗细
