@@ -3,13 +3,14 @@
 """build_client_zip.py - 生成客户端压缩包（dist/stock-analyzer-client-<日期>.zip）
 
 客户端包 = 运行所需最小集合：GUI/CLI（含 v6.1 三档引擎与 AI 客户端）+ 插件 +
-配置模板 + 说明/许可 + 本地日K缓存 stock_cache.db。
+配置模板 + 说明/许可。**默认不含 stock_cache.db**（行情库体积大，
+客户端首启联网回填）；需要离线库时加 --with-db。
 sm70x 只打包 external/ 适配层与关于页品牌图；私有特征工程/模型/预测数据
 永不进包，打包后自动做文件名与特征名双重自检（v7.3.5；v7.5.2 扩到
 sm701/sm702 全系列）。
 
-默认先 VACUUM 压缩数据库（1GB+ 库可显著减小包体，需约 2 倍空闲磁盘），
-用 --no-vacuum 跳过。
+--with-db 时默认先 VACUUM 压缩数据库（需约 2 倍空闲磁盘），
+可用 --no-vacuum 跳过。
 
 用法：
   python build_client_zip.py
@@ -109,6 +110,8 @@ def vacuum(db):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-vacuum", action="store_true")
+    ap.add_argument("--with-db", action="store_true",
+                    help="把本地日K库 stock_cache.db 打进客户端包（默认不含）")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     if not os.path.exists(DB):
