@@ -5,6 +5,21 @@
 
 ## 版本历史
 
+> **v7.5.60：quant 消融改为优先爬取，失败 3 次才本地（2026-12-11）**：
+> ①根因一：ini 被 v7.5.25 设为 `local_ablation=1`+`ablation_sync=0`，
+> `load_research_ablation` 会忽略 quant 批次 → 永远本地消融；已改默认
+> `ablation_sync=1`、`local_ablation=1`（允许回退）；
+> ②根因二：quant 下载站当前 **404**——根页/IC 文件可访问
+> （`/platform/downloads/ic/cn_ic.csv` 200），但
+> `downloads/public/ablation/latest.csv` 及新旧候选路径全部 404，
+> 说明 quant 侧 ablation 发布中断/路径变更（需 quant 机检查导出任务）；
+> ③代码：`ablation_quant._download_first` 依次尝试旧
+> `/downloads/...` 与新 `/platform/downloads/ablation/...` 四条路径；
+> 客户端**quant 优先**，同步失败计数（ini `ablation_retries=3`）达上限后
+> 本次回退本地消融，成功即清零；启动/切股时自动同步。
+> `APP_VERSION=7.5.60`。
+
+
 > **v7.5.59：选股验证 debug（A股股票池污染）+ 接入 sm701 回测臂（2026-12-11）**：
 > ①**debug 重大发现**：股票池按成交额取前 N 时把 **加密/ETF 代码**选进
 > A 股横截面（crypto 成交量巨大），导致此前 mf/dps/walkforward 报告全部

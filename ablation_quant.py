@@ -109,15 +109,37 @@ def _fetch_url(base, rel, timeout=120):
             urllib.parse.quote(rel, safe="/"))
 
 
+def _candidate_urls(base, rel, timeout=120):
+    """v7.5.60：quant 下载路径候选（旧 /downloads 与新 /platform/downloads）。"""
+    b = (base or DEFAULT_BASE).rstrip("/")
+    name = rel.split("/")[-1]
+    return [
+        f"{b}/downloads/{rel}",                    # 旧路径
+        f"{b}/platform/downloads/ablation/{name}",  # 新平台路径
+        f"{b}/platform/downloads/public/ablation/{name}",
+        f"{b}/downloads/ablation/{name}",
+    ]
+
+
+def _download_first(base, rel, dest, timeout=120):
+    last = None
+    for url in _candidate_urls(base, rel):
+        try:
+            log(f"下载: {url}")
+            _download(url, dest, timeout=timeout)
+            return url
+        except Exception as exc:        # 404/网络错误 → 试下一个候选
+            last = exc
+    raise RuntimeError(f"全部下载路径失败（{rel}）: {last}")
+
+
 def fetch(base=DEFAULT_BASE, outdir=RAW_DIR, timeout=120):
     """下载 latest.csv/latest.json 到 outdir，返回 (csv_path, json_path)。"""
     csv_path = os.path.join(outdir, "latest.csv")
     json_path = os.path.join(outdir, "latest.json")
-    log(f"下载消融明细: {_fetch_url(base, LATEST_CSV)}")
-    _download(_fetch_url(base, LATEST_CSV), csv_path, timeout=timeout)
+    _download_first(base, LATEST_CSV, csv_path, timeout=timeout)
     try:
-        log(f"下载批次汇总: {_fetch_url(base, LATEST_JSON)}")
-        _download(_fetch_url(base, LATEST_JSON), json_path, timeout=timeout)
+        _download_first(base, LATEST_JSON, json_path, timeout=timeout)
     except Exception as exc:            # 汇总失败不影响明细导入
         log(f"批次汇总下载失败（仅用 CSV）: {exc}")
         json_path = ""

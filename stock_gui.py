@@ -501,12 +501,15 @@ class CFG:
     #     （research/ablation_gui_cache.json / strategy_ablation_per_stock.json）。
     # 适合在 quant 侧跑完消融、再拉取结果回填的场景；默认 1 保持原行为。
     LOCAL_ABLATION = True
-    # ---- quant 每日消融数据接入（v7.4.2，ini [predict] ablation_sync/url）----
+    # ---- quant 每日消融数据接入（v7.4.2，ini [predict] ablation_sync/url）
+    # v7.5.60：默认 quant 优先（ablation_sync=1），本地消融仅作回退：
+    # 连续失败 ablation_retries 次（默认 3）后才本地跑；成功即清零。
     # 启动后后台同步 https://quant.tail6a6cc8.ts.net/downloads 的
     # public/ablation/latest.csv → research/ablation_gui_cache.json；
     # 本地文件 12h 内新鲜则跳过，失败静默（工具菜单可手动同步）。
     ABLATION_SYNC = True
     ABLATION_URL = "https://quant.tail6a6cc8.ts.net"
+    ABLATION_RETRIES = 3       # quant 连续失败次数上限，超过回退本地消融
     # ---- auto 风险偏好（v7.3.1，ini [predict] risk_mode=auto）----
     # 大盘（上证）BOLL(AUTO_RISK_WINDOW, AUTO_RISK_NBDEV) 带内位置三等分
     # 动态解析风险档：下 1/3→保守、中 1/3→稳健、上 1/3→激进；恒只用最新
@@ -733,6 +736,8 @@ def _load_predict_cfg():
         CFG.LOCAL_ABLATION = bool(gi("local_ablation",
                                      1 if CFG.LOCAL_ABLATION else 0, 0, 1))
         # v7.4.2：quant 消融数据自动同步（启动后台拉 latest.csv）
+        CFG.ABLATION_RETRIES = gi("ablation_retries",
+                                  getattr(CFG, "ABLATION_RETRIES", 3), 1, 10)
         CFG.ABLATION_SYNC = bool(gi("ablation_sync",
                                     1 if CFG.ABLATION_SYNC else 0, 0, 1))
         _au = (cp.get("predict", "ablation_url",
@@ -25224,9 +25229,10 @@ class App:
                 if abl and (prefer_quant or newer) \
                         and self._apply_imported_strategy(res, abl):
                     return
-                if not getattr(CFG, "LOCAL_ABLATION", True):
+                if getattr(CFG, "ABLATION_SYNC", True) and not abl:
                     if self._ensure_quant_cache_for(res, full0):
                         return
+                if not getattr(CFG, "LOCAL_ABLATION", True):
                     self.progress_var.set(
                         f"策略缓存已过期，继续沿用旧策略 {st.get('label', '?')}"
                         "（本地消融已关闭，等待 quant 消融结果）")
@@ -25249,11 +25255,11 @@ class App:
             self.progress_var.set("已载入研究消融结果（批量缓存，免本地重算）")
             self._show_strategy_result(res, abl)
             return
-        if not getattr(CFG, "LOCAL_ABLATION", True):
-            # quant-only 模式：缓存缺失/过期先自动从 quant 拉取，拉完仍无
-            # 该标的（ETF/指数等）再提示。
+        if getattr(CFG, "ABLATION_SYNC", True):
+            # v7.5.60：quant 优先；连续失败 N 次才允许本地（下面分支）。
             if self._ensure_quant_cache_for(res, full0):
                 return
+        if not getattr(CFG, "LOCAL_ABLATION", True):
             self.progress_var.set(
                 "quant 消融缓存未覆盖该标的（ETF/指数等），本地消融已关闭")
             return
@@ -25305,6 +25311,14 @@ class App:
     def _ensure_quant_cache_for(self, res, full0):
         """local_ablation=0 时：缓存缺失/超过 30 天 → 自动从 quant 拉取。
         返回 True 表示已触发同步或已安排重试，调用方先返回即可。"""
+        fails = int(getattr(self, "_quant_sync_fails", 0))
+        retries = int(getattr(CFG, "ABLATION_RETRIES", 3))
+        if fails >= retries:
+            if not getattr(self, "_quant_gave_up", False):
+                self._quant_gave_up = True
+                self.progress_var.set(
+                    f"quant 消融连续失败 {fails} 次，本次回退本地消融")
+            return False
         if self._quant_ablation_fresh(30 * 86400):
             return False
         if getattr(self, "_ablation_sync_busy", False):
@@ -25325,12 +25339,26 @@ class App:
 
             def _synced(ok):
                 self._quant_auto_sync_for = ""
+                _retries = int(getattr(CFG, "ABLATION_RETRIES", 3))
+                if ok:
+                    self._quant_sync_fails = 0
+                    self._quant_gave_up = False
+                else:
+                    self._quant_sync_fails = int(
+                        getattr(self, "_quant_sync_fails", 0)) + 1
                 if self.res is not res:
                     return
                 if not ok:
+                    _f = self._quant_sync_fails
+                    if _f < _retries:
+                        self.progress_var.set(
+                            f"quant 消融同步失败（{_f}/{_retries}），稍后重试…")
+                        self._safe_after(
+                            3000 * _f, lambda: self._ensure_strategy(res))
+                        return
                     self.progress_var.set(
-                        "quant 消融同步失败，本地消融已关闭；"
-                        "请检查网络或工具→数据工具手动同步")
+                        f"quant 消融连续失败 {_f} 次，回退本地消融")
+                    self._ensure_strategy(res)
                     return
                 self._safe_after(0, lambda: self._ensure_strategy(res))
 
