@@ -191,7 +191,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.52"
+APP_VERSION = "7.5.53"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20530,6 +20530,10 @@ def _rag_sources():
         p = os.path.join(root, name)
         if os.path.isfile(p):
             paths.append(p)
+    kn = os.path.join(root, "knowledge")
+    if os.path.isdir(kn):
+        paths += sorted(glob.glob(os.path.join(kn, "*.md")))
+        paths += sorted(glob.glob(os.path.join(kn, "*", "*.md")))
     rep = os.path.join(root, "reports")
     if os.path.isdir(rep):
         paths += sorted(glob.glob(os.path.join(rep, "*.md")))
@@ -20551,26 +20555,34 @@ def _rag_sources():
 
 
 def _rag_chunk(text, source):
+    """按标题切分知识块（v7.5.53）：每个 H1/H2/H3 开新块，块内超长再按
+    700 字切分但保留当前标题；检索结果带「来源 · 标题」上下文。"""
     chunks = []
     head = ""
-    buf = []
-    size = 0
-    for line in str(text).splitlines():
-        s = line.strip()
-        if s.startswith("#"):
-            head = s.lstrip("#").strip()[:60]
-        buf.append(line)
-        size += len(line) + 1
-        if size >= _RAG_CHUNK:
-            t = "\n".join(buf).strip()
-            if len(t) >= 40:
-                chunks.append({"src": source, "head": head, "text": t})
-            buf = []
-            size = 0
-    if buf:
+    buf, size = [], 0
+
+    def flush():
+        nonlocal buf, size
         t = "\n".join(buf).strip()
         if len(t) >= 40:
             chunks.append({"src": source, "head": head, "text": t})
+        buf, size = [], 0
+
+    for line in str(text).splitlines():
+        st = line.strip()
+        if st.startswith("#"):
+            if buf:
+                flush()
+            head = st.lstrip("#").strip()[:60]
+            buf.append(line)
+            size += len(line) + 1
+            continue
+        buf.append(line)
+        size += len(line) + 1
+        if size >= _RAG_CHUNK:
+            flush()
+    if buf:
+        flush()
     return chunks
 
 
@@ -20629,10 +20641,17 @@ def rag_search(query, top_k=5):
     if not chunks:
         return []
     top_k = max(1, min(int(top_k or 5), 10))
+    # v7.5.53：中文同义扩展（TF-IDF 字符 n-gram 对近义词不敏感）
+    _SYN = {"仓位": "仓位 头寸 资金管理 风险", "止损": "止损 ATR 风险",
+            "支撑": "支撑 支撑位 水平位 压力", "压力": "压力 支撑 水平位",
+            "突破": "突破 放量 确认 假突破", "量能": "量能 成交量 量比 换手",
+            "板块": "板块 轮动 行业 主线", "回撤": "回撤 资金管理 风险",
+            "涨停": "涨停 跌停 涨跌家数 情绪", "回测": "回测 验证 未来函数 过拟合"}
+    qx = q + " " + " ".join(v for k, v in _SYN.items() if k in q)
     scores = []
     if idx["mode"] == "tfidf" and idx["matrix"] is not None:
         try:
-            qv = idx["vec"].transform([q])
+            qv = idx["vec"].transform([qx])
             sims = (idx["matrix"] @ qv.T).toarray().ravel()
             scores = [(float(s), i) for i, s in enumerate(sims)]
         except Exception:
@@ -20640,7 +20659,16 @@ def rag_search(query, top_k=5):
     if not scores:
         scores = [(_ai_srch_score(q, c["text"]), i)
                   for i, c in enumerate(chunks)]
-    scores = [si for si in scores if si[0] > 0]
+    def _w(src):
+        src = (src or "").replace("\\", "/").lower()
+        if src.startswith("knowledge/") or "/knowledge/" in src:
+            return 1.30                     # 交易知识库优先
+        if src.endswith("changelog.md"):
+            return 0.55                     # 变更流水降权
+        if src.startswith("reports/") or "/reports/" in src:
+            return 0.95
+        return 1.0
+    scores = [(s * _w(chunks[i]["src"]), i) for s, i in scores if s > 0]
     scores.sort(key=lambda x: -x[0])
     return [{"source": chunks[i]["src"], "head": chunks[i]["head"],
              "text": chunks[i]["text"], "score": round(s, 4)}
@@ -20648,7 +20676,9 @@ def rag_search(query, top_k=5):
 
 
 def _ai_tool_knowledge(ctx, args):
-    """本地知识库 RAG 工具：检索项目文档/研究报告/交易笔记，辅助分析决策。"""
+    """本地知识库 RAG 工具：检索交易知识库（道氏/价格行为/K线/趋势/量价/
+    威科夫/风险仓位/宽度板块/心理/回测验证，源自经典书籍与公开文章的
+    要点综述）+ 项目文档/研究报告/交易笔记。"""
     q = str((args or {}).get("query") or "").strip()
     k = _ai_tool_int((args or {}).get("top_k"), 5, 1, 10)
     if not q:
