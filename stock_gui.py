@@ -65,6 +65,20 @@ INI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "stock_gui.ini")
 
 
+def _write_ini_atomic(cp, path=None):
+    """原子写 ini（P0-5）：tmp + os.replace，断电/被杀不再截断配置。"""
+    path = path or INI_PATH
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        cp.write(f)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def desktop_dir():
     """Windows 桌面真实目录（报告导出/品牌图/画线 PDF 查找共用）。
 
@@ -157,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.50"
+APP_VERSION = "7.5.51"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -1219,7 +1233,8 @@ AI_EFFORTS = ("max", "high", "low")
 
 
 def _save_ai_conf(model=None, base=None, thinking=None, effort=None,
-                  tools=None, web_search=None) -> None:
+                  tools=None, web_search=None, vision=None,
+                  ai_account=None) -> None:
     """持久化 AI 模型/接口/思考/工具开关到 ini（None 表示不改）。"""
     global AI_MODEL, AI_BASE_URL
     try:
@@ -1243,8 +1258,11 @@ def _save_ai_conf(model=None, base=None, thinking=None, effort=None,
             cp.set("deepseek", "tools", "1" if tools else "0")
         if web_search is not None:
             cp.set("deepseek", "web_search", "1" if web_search else "0")
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        if vision is not None:
+            cp.set("deepseek", "vision", "1" if vision else "0")
+        if ai_account is not None:
+            cp.set("deepseek", "ai_account", "1" if ai_account else "0")
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("保存AI设置失败")
 
@@ -1305,6 +1323,11 @@ def set_ai_thinking(on: bool, effort=None) -> None:
     _save_ai_conf(thinking=on, effort=effort)
 
 
+def _ai_account_allowed() -> bool:
+    """P0-3：是否允许 AI 读取实盘持仓/交易记录（默认关，需显式开启）。"""
+    return _ai_ini_get("deepseek", "ai_account", "0") == "1"
+
+
 def _ai_tools_enabled() -> bool:
     """ini [deepseek] tools：AI 分析按需调用工具取数（默认开）。"""
     return _ai_ini_get("deepseek", "tools", "1") != "0"
@@ -1361,8 +1384,7 @@ def _save_ai_providers():
         cp.set("ai_providers", "list",
                json.dumps(AI_PROVIDERS, ensure_ascii=False))
         cp.set("ai_providers", "active", AI_PROVIDER_ACTIVE)
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("保存AI接口列表失败")
 
@@ -3286,8 +3308,7 @@ def _load_kline_src_cfg():
             try:
                 cp.set("data", "kline_srcs", ",".join(order))
                 cp.set("data", "kline_srcs_migrated", _KLINE_MIGRATE_TS)
-                with open(INI_PATH, "w", encoding="utf-8") as f:
-                    cp.write(f)
+                _write_ini_atomic(cp)
             except Exception:
                 log.exception("K线源链迁移写回失败(忽略)")
         _KLINE_ORDER = order            # 空列表=全默认
@@ -3507,8 +3528,7 @@ def _persist_kline_url(u):
             cp.add_section("data")
         cp.set("data", "kline_url", u)
         cp.set("data", "kline_url_updated", time.strftime("%Y-%m-%d %H:%M"))
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("kline_url 持久化失败(忽略)")
 
@@ -12230,8 +12250,7 @@ def studio_bind_market(market, slug):
         if not cp.has_section("studio"):
             cp.add_section("studio")
         cp.set("studio", _STUDIO_BIND_KEYS[market], (slug or "").strip())
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("工坊策略绑定保存失败 %s", market)
 
@@ -14517,11 +14536,11 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         r6_i = r6[i]
         if r6_i is not None:
             if r6_i < 30:
-                items.append(("RSI", 1, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 超卖"))
+                items.append(("RSI", 1, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 超卖"))
             elif r6_i > 70:
-                items.append(("RSI", -1, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 超买"))
+                items.append(("RSI", -1, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 超买"))
             else:
-                items.append(("RSI", 0, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 中性"))
+                items.append(("RSI", 0, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 中性"))
         v_i = vols_d[i] if disp_rows[i].get("vol") else 0.0
         v5 = (sum(vols_d[max(0, i - 5):i]) / 5) if i >= 5 else 0.0
         if v_i and v5 and v_i > v5 * 1.2:
@@ -19909,6 +19928,11 @@ def _ai_tool_positions(ctx, args):
 
     插件 ``account_context()`` 经 ctx["account"] 回调取得；联动关闭/
     未设本金时 available=False，按提示返回（不编造）。"""
+    if not _ai_account_allowed():
+        return _ai_tool_json({
+            "available": False,
+            "note": "未授权 AI 读取实盘持仓：设置→AI 接口→「实盘数据」勾选后才可用；"
+                    "关闭时不会向任何第三方接口发送本金/持仓/成本价。"})
     get_acc = (ctx or {}).get("account")
     acc = None
     if callable(get_acc):
@@ -21031,7 +21055,7 @@ def ai_tool_call(ctx, name, args):
 def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          timeout=120, session="", system=None,
                          max_rounds=8, on_event=None, usage_sink=None,
-                         thinking=None, effort=None):
+                         thinking=None, effort=None, image_png=None):
     """带工具调用的多轮 chat（OpenAI 兼容，DeepSeek/Claude/GLM 等均可用）。
     返回 (content, reasoning_content)。DeepSeek 工具轮内必须回传
     reasoning_content；其它网关无该字段时省略。
@@ -21041,7 +21065,21 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     _base = _rb if _routed else ""
     msgs = [{"role": "system", "content": system or ai_system_prompt()}]
     msgs += [dict(m) for m in messages]
-    tools = ai_tool_specs()
+    tools = [t for t in ai_tool_specs()
+             if t.get("function", {}).get("name") != "get_positions"
+             or _ai_account_allowed()]
+    if image_png:
+        try:
+            import base64 as _b64
+            _uri = "data:image/png;base64," + _b64.b64encode(
+                image_png).decode("ascii")
+            msgs.insert(1, {"role": "user", "content": [
+                {"type": "text",
+                 "text": "这是当前标的最近K线图（含 MA5/20/60 与成交量），"
+                         "请结合图形判断形态、支撑压力与量价关系。"},
+                {"type": "image_url", "image_url": {"url": _uri}}]})
+        except Exception:
+            log.exception("K线图片附加失败(忽略)")
     last = ""
     for rnd in range(max_rounds):
         if on_event:
@@ -23341,6 +23379,8 @@ class App:
         self._ai_effort_var = tk.StringVar(value=_ai_reasoning_effort())
         self._ai_tools_var = tk.BooleanVar(value=_ai_tools_enabled())
         self._ai_search_var = tk.BooleanVar(value=_ai_web_search_enabled())
+        self._ai_vision_var = tk.BooleanVar(value=_ai_vision_enabled())
+        self._ai_account_var = tk.BooleanVar(value=_ai_account_allowed())
 
         def _cb(text, var):
             return tk.Checkbutton(
@@ -23359,6 +23399,8 @@ class App:
                      lambda e: self._ai_opts_changed())
         _cb("工具", self._ai_tools_var).pack(side="left")
         _cb("联网", self._ai_search_var).pack(side="left")
+        _cb("带图", self._ai_vision_var).pack(side="left")
+        _cb("实盘", self._ai_account_var).pack(side="left")
         tk.Label(opt, text="仅本次", bg=bg, fg=AXIS_TXT,
                  font=("Microsoft YaHei", 7)).pack(side="right")
 
@@ -23975,8 +24017,7 @@ class App:
                         cp.add_section("deepseek")
                     cp.set("deepseek", "api_key", p["api_key"])
                     cp.set("deepseek", "api_key_source", "ini")
-                    with open(INI_PATH, "w", encoding="utf-8") as f:
-                        cp.write(f)
+                    _write_ini_atomic(cp)
                 except Exception:
                     log.exception("写当前接口Key失败")
             _save_ai_providers()
@@ -24060,6 +24101,11 @@ class App:
             self._ai_chat_welcome(self.res)
 
     def _ai_opts_changed(self):
+        try:
+            _save_ai_conf(vision=self._ai_vision_var.get(),
+                          ai_account=self._ai_account_var.get())
+        except Exception:
+            pass
         if self._ai_agent is None:
             return
         self._ai_agent.set_opts(
@@ -26649,8 +26695,7 @@ class App:
             if not cp.has_section("market"):
                 cp.add_section("market")
             cp.set("market", "mode", key)
-            with open(INI_PATH, "w", encoding="utf-8") as f:
-                cp.write(f)
+            _write_ini_atomic(cp)
         except Exception:
             log.exception("市场模式持久化失败(忽略)")
         set_market_pool(key)
@@ -31040,8 +31085,7 @@ class App:
             cp.add_section("proxy")
         cp.set("proxy", "url", getattr(self, "proxy_url", ""))
         try:
-            with open(INI_PATH, "w", encoding="utf-8") as f:
-                cp.write(f)
+            _write_ini_atomic(cp)
         except OSError as e:
             print(f"[ini] 保存失败: {e}")
 
@@ -31476,7 +31520,7 @@ class App:
             f"DIF={f3(last(ind['dif']))} DEA={f3(last(ind['dea']))} "
             f"MACD柱={f3(last(ind['mhist']))}\n"
             f"K={f1(last(ind['k']))} D={f1(last(ind['d']))} J={f1(last(ind['j']))}\n"
-            f"RSI{INDP("RSI_SHORT")}={f1(last(ind['rsi6']))} "
+            f"RSI{INDP('RSI_SHORT')}={f1(last(ind['rsi6']))} "
             f"RSI{INDP("RSI_LONG")}={f1(last(ind['rsi12']))}\n"
             f"布林带({INDP("BOLL_N")},{INDP("BOLL_K"):g}): 上轨={f3(last(ind['boll_up']))} "
             f"中轨={f3(last(ind['boll_mid']))} 下轨={f3(last(ind['boll_low']))}"
@@ -31536,10 +31580,11 @@ class App:
                 and strat_mode in ("保守", "稳健", "激进")):
             strat_note = (f"（该股买卖点策略缓存档位={strat_mode}；"
                           f"AI 行为按设置的风险偏好={ai_mode}）\n")
+        _tt_off = ((params.get('trail_trigger') or 1) - 1) * 100
+        _tr_off = (1 - (params.get('trail_ratio') or 1)) * 100
         risk_txt = (f"ATR止损×{params.get('atr_mult', '-')}，"
-                    f"移动止盈触发+{((params.get('trail_trigger') or 1)
-                                   - 1) * 100:.1f}%/回落"
-                    f"{((1 - (params.get('trail_ratio') or 1)) * 100):.0f}%，"
+                    f"移动止盈触发+{_tt_off:.1f}%/回落"
+                    f"{_tr_off:.0f}%，"
                     f"买入阈值{params.get('buy_th', '-')}，"
                     f"冷却{params.get('cooldown', '-')}日")
         txt = (
@@ -35012,8 +35057,7 @@ class App:
                 # 同步模块级别名（W_WINDOW/TOPK 被算法直接引用）
                 globals()["W_WINDOW"] = CFG.W_WINDOW
                 globals()["TOPK"] = CFG.TOPK
-                with open(INI_PATH, "w", encoding="utf-8") as f:
-                    cp.write(f)
+                _write_ini_atomic(cp)
                 _load_trade_cfg()    # 从 ini 重载杠杆/融资/置信参数
             except Exception:
                 log.exception("保存预测参数失败(忽略)")
@@ -35311,6 +35355,132 @@ def _ai_strip_lines_block(text):
     return out.strip()
 
 
+def _ai_vision_enabled() -> bool:
+    """P0 后续：AI 识图（随消息附最近K线 PNG）。auto=按模型名判断。"""
+    v = (_ai_ini_get("deepseek", "vision", "auto") or "auto").lower()
+    if v in ("0", "off", "false"):
+        return False
+    if v in ("1", "on", "true"):
+        return True
+    m = (AI_MODEL or "").lower()
+    hints = ("vl", "vision", "gpt-4o", "gpt-4.1", "gpt-5", "gemini",
+             "claude", "glm-4v", "qwen-vl", "pixtral", "llava", "internvl",
+             "step-1v", "doubao-vision")
+    return any(h in m for h in hints)
+
+
+def _pil_font(size):
+    """PIL 中文字体：Linux Noto / Windows msyh，失败回退默认位图字体。"""
+    try:
+        from PIL import ImageFont
+        for fp in ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                   "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                   "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                   "C:/Windows/Fonts/msyh.ttc",
+                   "C:/Windows/Fonts/simhei.ttf"):
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _render_kline_png(res, bars=120):
+    """把最近 bars 根K线（含 MA5/20/60/成交量）渲染成 PNG bytes（纯 PIL）。"""
+    try:
+        from PIL import Image, ImageDraw
+        rows = (res or {}).get("disp_rows") or []
+        rows = [r for r in rows if r.get("close")]
+        if len(rows) < 10:
+            return None
+        rows = rows[-bars:]
+        q = res.get("quote") or {}
+        W, H = 880, 460
+        ml, mr, mt, mb = 56, 64, 34, 24
+        vol_h = 84
+        pw = W - ml - mr
+        ph = H - mt - mb - vol_h
+        hi = max(r["high"] for r in rows)
+        lo = min(r["low"] for r in rows)
+        span = max(1e-9, hi - lo)
+        hi += span * 0.06
+        lo -= span * 0.06
+        span = hi - lo
+        n = len(rows)
+        bw = pw / max(1, n)
+        cw = max(1.0, bw * 0.62)
+
+        def x(i):
+            return ml + (i + 0.5) * bw
+
+        def y(p):
+            return mt + (hi - p) / span * ph
+
+        def ma(k):
+            out = [None] * n
+            acc = 0.0
+            for i, r in enumerate(rows):
+                acc += r["close"]
+                if i >= k:
+                    acc -= rows[i - k]["close"]
+                if i >= k - 1:
+                    out[i] = acc / k
+            return out
+
+        im = Image.new("RGB", (W, H), (9, 14, 20))
+        d = ImageDraw.Draw(im)
+        _f10, _f13 = _pil_font(10), _pil_font(13)
+        # 网格
+        for g in range(5):
+            yy = mt + ph * g / 4
+            d.line([(ml, yy), (W - mr, yy)], fill=(28, 38, 50))
+            d.text((6, yy - 6), f"{hi - span * g / 4:.2f}",
+                   fill=(120, 135, 150), font=_f10)
+        # 蜡烛
+        for i, r in enumerate(rows):
+            up = r["close"] >= r.get("open", r["close"])
+            col = (232, 80, 80) if up else (60, 190, 130)
+            x0 = x(i)
+            d.line([(x0, y(r["high"])), (x0, y(r["low"]))], fill=col)
+            d.rectangle([x0 - cw / 2, y(max(r["open"], r["close"])),
+                         x0 + cw / 2, y(min(r["open"], r["close"]))],
+                        fill=col, outline=col)
+        # MA
+        for k, col in ((5, (255, 210, 90)), (20, (250, 120, 220)),
+                       (60, (90, 180, 255))):
+            pts = [(x(i), y(v)) for i, v in enumerate(ma(k)) if v is not None]
+            if len(pts) > 1:
+                d.line(pts, fill=col, width=2)
+        # 成交量
+        vmax = max(1e-9, max(r.get("vol") or 0 for r in rows))
+        vy0 = mt + ph + 14
+        for i, r in enumerate(rows):
+            up = r["close"] >= r.get("open", r["close"])
+            col = (170, 70, 70) if up else (50, 140, 100)
+            h = (r.get("vol") or 0) / vmax * (vol_h - 10)
+            x0 = x(i)
+            d.rectangle([x0 - cw / 2, vy0 + (vol_h - 10) - h,
+                         x0 + cw / 2, vy0 + (vol_h - 10)], fill=col)
+        # 标题/最新价
+        name = q.get("name") or ""
+        code = (res or {}).get("full_code") or ""
+        last = rows[-1]
+        title = f"{name} {code}  {rows[0]['date']} ~ {last['date']}  " \
+                f"last={last['close']:.2f}  MA5/20/60"
+        d.text((ml, 10), title, fill=(225, 232, 240), font=_f13)
+        d.text((W - mr + 4, y(last["close"]) - 6),
+               f"{last['close']:.2f}", fill=(255, 220, 120), font=_f10)
+        import io
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        log.exception("K线渲染为图片失败(忽略)")
+        return None
+
+
 def _ai_tool_fallback_error(e):
     es = str(e).lower()
     return any(k in es for k in ("tool", "function", "400", "thinking",
@@ -35557,13 +35727,19 @@ class AIAgent:
                 elif kind == "reasoning" and name:
                     reasons.append(str(name))
 
+            _img = None
+            try:
+                if _ai_vision_enabled():
+                    _img = _render_kline_png(self.res)
+            except Exception:
+                _img = None
             text, reasoning = _deepseek_chat_tools(
                 key, msgs, ctx, model=self.model or AI_MODEL,
                 system=system,
                 session=_ai_session_id(self.code, self.model or AI_MODEL),
                 on_event=ev, usage_sink=self.usage,
                 thinking=self.opts["thinking"],
-                effort=self.opts["effort"])
+                effort=self.opts["effort"], image_png=_img)
         else:
             m = _deepseek_chat(
                 key, msgs, model=self.model or AI_MODEL,

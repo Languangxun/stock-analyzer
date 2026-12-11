@@ -85,6 +85,20 @@ INI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "stock_gui.ini")
 
 
+def _write_ini_atomic(cp, path=None):
+    """原子写 ini（P0-5）：tmp + os.replace，断电/被杀不再截断配置。"""
+    path = path or INI_PATH
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        cp.write(f)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def desktop_dir():
     """Windows 桌面真实目录（报告导出/品牌图/画线 PDF 查找共用）。
 
@@ -177,7 +191,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.50"
+APP_VERSION = "7.5.51"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -1239,7 +1253,8 @@ AI_EFFORTS = ("max", "high", "low")
 
 
 def _save_ai_conf(model=None, base=None, thinking=None, effort=None,
-                  tools=None, web_search=None) -> None:
+                  tools=None, web_search=None, vision=None,
+                  ai_account=None) -> None:
     """持久化 AI 模型/接口/思考/工具开关到 ini（None 表示不改）。"""
     global AI_MODEL, AI_BASE_URL
     try:
@@ -1263,8 +1278,11 @@ def _save_ai_conf(model=None, base=None, thinking=None, effort=None,
             cp.set("deepseek", "tools", "1" if tools else "0")
         if web_search is not None:
             cp.set("deepseek", "web_search", "1" if web_search else "0")
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        if vision is not None:
+            cp.set("deepseek", "vision", "1" if vision else "0")
+        if ai_account is not None:
+            cp.set("deepseek", "ai_account", "1" if ai_account else "0")
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("保存AI设置失败")
 
@@ -1325,6 +1343,11 @@ def set_ai_thinking(on: bool, effort=None) -> None:
     _save_ai_conf(thinking=on, effort=effort)
 
 
+def _ai_account_allowed() -> bool:
+    """P0-3：是否允许 AI 读取实盘持仓/交易记录（默认关，需显式开启）。"""
+    return _ai_ini_get("deepseek", "ai_account", "0") == "1"
+
+
 def _ai_tools_enabled() -> bool:
     """ini [deepseek] tools：AI 分析按需调用工具取数（默认开）。"""
     return _ai_ini_get("deepseek", "tools", "1") != "0"
@@ -1381,8 +1404,7 @@ def _save_ai_providers():
         cp.set("ai_providers", "list",
                json.dumps(AI_PROVIDERS, ensure_ascii=False))
         cp.set("ai_providers", "active", AI_PROVIDER_ACTIVE)
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("保存AI接口列表失败")
 
@@ -3306,8 +3328,7 @@ def _load_kline_src_cfg():
             try:
                 cp.set("data", "kline_srcs", ",".join(order))
                 cp.set("data", "kline_srcs_migrated", _KLINE_MIGRATE_TS)
-                with open(INI_PATH, "w", encoding="utf-8") as f:
-                    cp.write(f)
+                _write_ini_atomic(cp)
             except Exception:
                 log.exception("K线源链迁移写回失败(忽略)")
         _KLINE_ORDER = order            # 空列表=全默认
@@ -3527,8 +3548,7 @@ def _persist_kline_url(u):
             cp.add_section("data")
         cp.set("data", "kline_url", u)
         cp.set("data", "kline_url_updated", time.strftime("%Y-%m-%d %H:%M"))
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("kline_url 持久化失败(忽略)")
 
@@ -12252,8 +12272,7 @@ def studio_bind_market(market, slug):
         if not cp.has_section("studio"):
             cp.add_section("studio")
         cp.set("studio", _STUDIO_BIND_KEYS[market], (slug or "").strip())
-        with open(INI_PATH, "w", encoding="utf-8") as f:
-            cp.write(f)
+        _write_ini_atomic(cp)
     except Exception:
         log.exception("工坊策略绑定保存失败 %s", market)
 
@@ -14539,11 +14558,11 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
         r6_i = r6[i]
         if r6_i is not None:
             if r6_i < 30:
-                items.append(("RSI", 1, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 超卖"))
+                items.append(("RSI", 1, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 超卖"))
             elif r6_i > 70:
-                items.append(("RSI", -1, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 超买"))
+                items.append(("RSI", -1, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 超买"))
             else:
-                items.append(("RSI", 0, f"RSI{INDP("RSI_SHORT")}={r6_i:.0f} 中性"))
+                items.append(("RSI", 0, f"RSI{INDP('RSI_SHORT')}={r6_i:.0f} 中性"))
         v_i = vols_d[i] if disp_rows[i].get("vol") else 0.0
         v5 = (sum(vols_d[max(0, i - 5):i]) / 5) if i >= 5 else 0.0
         if v_i and v5 and v_i > v5 * 1.2:
@@ -19781,6 +19800,11 @@ def _ai_tool_positions(ctx, args):
 
     插件 ``account_context()`` 经 ctx["account"] 回调取得；联动关闭/
     未设本金时 available=False，按提示返回（不编造）。"""
+    if not _ai_account_allowed():
+        return _ai_tool_json({
+            "available": False,
+            "note": "未授权 AI 读取实盘持仓：设置→AI 接口→「实盘数据」勾选后才可用；"
+                    "关闭时不会向任何第三方接口发送本金/持仓/成本价。"})
     get_acc = (ctx or {}).get("account")
     acc = None
     if callable(get_acc):
@@ -20903,7 +20927,7 @@ def ai_tool_call(ctx, name, args):
 def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          timeout=120, session="", system=None,
                          max_rounds=8, on_event=None, usage_sink=None,
-                         thinking=None, effort=None):
+                         thinking=None, effort=None, image_png=None):
     """带工具调用的多轮 chat（OpenAI 兼容，DeepSeek/Claude/GLM 等均可用）。
     返回 (content, reasoning_content)。DeepSeek 工具轮内必须回传
     reasoning_content；其它网关无该字段时省略。
@@ -20913,7 +20937,21 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     _base = _rb if _routed else ""
     msgs = [{"role": "system", "content": system or ai_system_prompt()}]
     msgs += [dict(m) for m in messages]
-    tools = ai_tool_specs()
+    tools = [t for t in ai_tool_specs()
+             if t.get("function", {}).get("name") != "get_positions"
+             or _ai_account_allowed()]
+    if image_png:
+        try:
+            import base64 as _b64
+            _uri = "data:image/png;base64," + _b64.b64encode(
+                image_png).decode("ascii")
+            msgs.insert(1, {"role": "user", "content": [
+                {"type": "text",
+                 "text": "这是当前标的最近K线图（含 MA5/20/60 与成交量），"
+                         "请结合图形判断形态、支撑压力与量价关系。"},
+                {"type": "image_url", "image_url": {"url": _uri}}]})
+        except Exception:
+            log.exception("K线图片附加失败(忽略)")
     last = ""
     for rnd in range(max_rounds):
         if on_event:

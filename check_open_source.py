@@ -38,7 +38,43 @@ TEXT_EXT = {".py", ".md", ".json", ".txt", ".ini", ".cfg", ".toml", ".yml",
             ".yaml", ".csv", ".tsv", ".js", ".html", ".css", ".sh", ".bat",
             ".ps1", ".xml", ".log"}
 MODEL_MARKERS = (b"num_tree_per_iteration=", b"feature_names=")
-KEY_RE = re.compile(r"(?:oc_)?sk[-_][A-Za-z0-9_\-]{16,}")
+# P0-2（2026-12-11）：多模式密钥 + 上下文/高熵，不再只认 sk- 前缀
+KEY_PATTERNS = (
+    re.compile(r"(?<![A-Za-z0-9])(?:oc_)?sk[-_][A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bgho_[A-Za-z0-9]{30,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bASIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+)
+SECRET_WORD_RE = re.compile(
+    r"(?i)(api[_-]?key|secret|token|passwd|password|auth[_-]?code|"
+    r"access[_-]?key|smtp[_-]?code|email[_-]?auth)")
+SECRET_VAL_RE = re.compile(r"""["']([A-Za-z0-9+/=_\-]{10,})["']""")
+PLACEHOLDER_HINTS = ("example", "xxxx", "your_", "changeme", "placeholder",
+                     "<", "*", "sk-***", "env")
+
+
+def _secret_line(line):
+    """单行疑似密钥：多前缀模式，或「敏感词 + ≥10 位随机串」上下文。"""
+    if not line:
+        return False
+    for pat in KEY_PATTERNS:
+        if pat.search(line):
+            return True
+    low = line.lower()
+    if any(h in low for h in PLACEHOLDER_HINTS):
+        return False
+    if SECRET_WORD_RE.search(line):
+        for m in SECRET_VAL_RE.finditer(line):
+            v = m.group(1)
+            if len(v) >= 10 and (any(c.isdigit() for c in v)
+                                 and any(c.isalpha() for c in v)):
+                return True
+    return False
 
 
 def _git_candidates():
@@ -115,9 +151,33 @@ def _content_reasons(path):
     out = []
     if all(m in raw for m in MODEL_MARKERS):
         out.append("内容疑似 LightGBM 文本模型")
-    if KEY_RE.search(raw.decode("utf-8", "ignore")):
-        out.append("疑似 API Key")
+    for ln in raw.decode("utf-8", "ignore").splitlines():
+        if _secret_line(ln):
+            out.append("疑似密钥/凭据")
+            break
     return out
+
+
+def history_leaks(max_commits=0):
+    """P0-2：扫描 git 历史新增行中的疑似密钥（--history 时启用）。"""
+    try:
+        cmd = ["git", "log", "-p", "--all", "--no-color", "--unified=0"]
+        if max_commits:
+            cmd.insert(3, f"-{max_commits}")
+        out = subprocess.run(cmd, cwd=HERE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=300)
+        if out.returncode != 0:
+            return None
+        hits = []
+        for ln in out.stdout.decode("utf-8", "ignore").splitlines():
+            if ln.startswith("+") and not ln.startswith("+++") \
+                    and _secret_line(ln[1:]):
+                hits.append(ln[1:].strip()[:160])
+                if len(hits) >= 40:
+                    break
+        return hits
+    except Exception:
+        return None
 
 
 def check():
@@ -143,6 +203,7 @@ def check():
 
 def main():
     files, bad, mode = check()
+    want_hist = "--history" in sys.argv[1:]
     print(f"扫描 {len(files)} 个文件（{mode}）...")
     if bad:
         print("\n❌ 开源检查失败：发现私有资产 / 疑似密钥（请移出仓库）")
@@ -151,6 +212,15 @@ def main():
         print("\n提示：模型/数据目录应放在仓库外（~/桌面/sm701、sm702），"
               "并在 .gitignore 中保持 sm70* 忽略规则。")
         return 1
+    if want_hist:
+        hits = history_leaks()
+        if hits:
+            print("\n❌ Git 历史中发现疑似密钥（已泄露，需吊销并重写历史）：")
+            for h in hits[:20]:
+                print("  +", h)
+            return 1
+        if hits is not None:
+            print("✅ Git 历史扫描通过（无新增行密钥）")
     print("✅ 开源检查通过：无 sm70x 模型/行情库/私有特征，"
           "无 API Key 痕迹")
     return 0

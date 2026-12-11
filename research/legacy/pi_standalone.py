@@ -999,8 +999,8 @@ def pool_codes(full, l2_n=L2_DEFAULT_N, l3_n=L3_DEFAULT_N):
 # 注意：KLINE_URL / INI_PATH 等常量统一定义在文件头部内嵌缓存层，此处不再重复
 QT_URL = "https://qt.gtimg.cn/q="
 AUTHOR = "獨白"
-AUTHOR_EMAIL = "kingrux106@gmail.com"
-AUTHOR_QQ = "2180287399"
+AUTHOR_EMAIL = os.environ.get("AUTHOR_EMAIL", "")
+AUTHOR_QQ = os.environ.get("AUTHOR_QQ", "")
 DISCLAIMER = ("免责声明：本程序所有输出仅为历史数据的技术统计与研究用途，"
               "不构成任何投资建议或收益承诺。股市有风险，据此操作盈亏自负。")
 INDEX_CODES = [
@@ -2637,9 +2637,9 @@ def slice_view(res, show_n, pan=0):
 
 EMAIL_SMTP_HOST = "smtp.163.com"
 EMAIL_SMTP_PORT = 465
-EMAIL_SENDER = "languangxunlh@163.com"
-EMAIL_AUTH_CODE = "KYVmx5RTa7s4zUcA"
-EMAIL_RECIPIENTS = ("19526719996@163.com", "2180287399@qq.com")
+EMAIL_SENDER = os.environ.get("EMAIL_SENDER", "")
+EMAIL_AUTH_CODE = os.environ.get("EMAIL_AUTH_CODE", "")  # 禁止硬编码：走环境变量/ini
+EMAIL_RECIPIENTS = tuple(x for x in os.environ.get("EMAIL_RECIPIENTS", "").split(",") if x)
 
 
 def _load_email_cfg():
