@@ -2840,6 +2840,11 @@ def _tdx_bars_raw(full, count=600, max_pages=10):
         seen.add(r["date"])
         uniq.append(r)
     uniq.sort(key=lambda r: r["date"])
+    if _is_index_code(full):
+        # v7.5.63：通达信指数成交量以「手」上报，而通用解析按个股「股」/100；
+        # 这里补回 ×100，与腾讯/新浪指数口径一致（此前上证成交量被缩小 100 倍）
+        for r in uniq:
+            r["vol"] = float(r.get("vol") or 0.0) * 100.0
     return (uniq[-need:] if need < len(uniq) else uniq), exhausted
 
 
@@ -25560,6 +25565,21 @@ class App:
             return
         self._last_ablation = abl
         self._last_ablation_for = res["full_code"]
+        if _is_index_code(res.get("full_code") or ""):
+            # v7.5.63：指数不在 quant 个股消融批次内，本地消融完成后直接
+            # 应用推荐档（避免停在三档弹窗/“未消融”标签）。
+            rec = abl.get("recommend") or "稳健"
+            picked = (abl.get("mode_candidates") or {}).get(rec)
+            if picked:
+                save_strategy(res["full_code"], picked)
+                self.progress_var.set(
+                    f"指数策略：已自动应用消融推荐档 {rec}·"
+                    f"{picked.get('label', '?')}，重新分析中…")
+                self._run_bg(
+                    lambda: analyze(res["full_code"], self._progress,
+                                    quick=True, defer_signals=True),
+                    self._done_load)
+                return
         self._show_strategy_result(res, abl)
 
     def _show_strategy_result(self, res, abl):
@@ -29931,7 +29951,7 @@ class App:
 
         def xs(i):
             return g["L"] + g["bw"] * (i + 0.5)
-        self._axes(cv, g, lo, hi, lambda x: f"{x/10000:.0f}万", 2)
+        self._axes(cv, g, lo, hi, fmt_vol_cn, 2)
         bw2 = max(g["bw"] * 0.62, 1)
         for i, vol in enumerate(vols):
             c = UP if v["bars"][i]["close"] >= v["bars"][i]["open"] else DOWN
@@ -29943,7 +29963,7 @@ class App:
             cv.create_line(g["L"], ymap(mv), g["w"] - g["R"], ymap(mv),
                            fill=C_ORANGE, dash=(5, 3), width=ind_w())
             cv.create_text(g["w"] - g["R"] - 4, ymap(mv) - 7,
-                           text=f"5日均量 {mv/10000:.0f}万手",
+                           text=f"5日均量 {fmt_vol_cn(mv)}手",
                            anchor="e", font=("Consolas", 8), fill=C_ORANGE)
         cv.create_text(g["L"] + 2, g["T"] - 3, text="VOLUME(手)", anchor="w",
                        font=("Microsoft YaHei", 8), fill=TITLE_TXT)

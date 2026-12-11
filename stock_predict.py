@@ -2860,6 +2860,11 @@ def _tdx_bars_raw(full, count=600, max_pages=10):
         seen.add(r["date"])
         uniq.append(r)
     uniq.sort(key=lambda r: r["date"])
+    if _is_index_code(full):
+        # v7.5.63：通达信指数成交量以「手」上报，而通用解析按个股「股」/100；
+        # 这里补回 ×100，与腾讯/新浪指数口径一致（此前上证成交量被缩小 100 倍）
+        for r in uniq:
+            r["vol"] = float(r.get("vol") or 0.0) * 100.0
     return (uniq[-need:] if need < len(uniq) else uniq), exhausted
 
 
