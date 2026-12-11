@@ -191,7 +191,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.51"
+APP_VERSION = "7.5.52"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20525,7 +20525,8 @@ def _rag_sources():
     import glob
     root = _RAG_ROOT
     paths = []
-    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md"):
+    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md",
+                 "CHANGELOG.md"):
         p = os.path.join(root, name)
         if os.path.isfile(p):
             paths.append(p)

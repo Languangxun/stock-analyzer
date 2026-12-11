@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.51"
+APP_VERSION = "7.5.52"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20653,7 +20653,8 @@ def _rag_sources():
     import glob
     root = _RAG_ROOT
     paths = []
-    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md"):
+    for name in ("ARCHITECTURE.md", "README.md", "PLUGIN_API.md", "AGENTS.md",
+                 "CHANGELOG.md"):
         p = os.path.join(root, name)
         if os.path.isfile(p):
             paths.append(p)
@@ -21372,6 +21373,8 @@ class App:
 
     def __init__(self, root):
         self._splash = None
+        self._after_q = []
+        self._after_lock = threading.Lock()
         self._splash_sched = False
         self._splash_t0 = 0.0
         self._ind_click_pending = False
@@ -21554,6 +21557,7 @@ class App:
         if CACHE_OK:
             threading.Thread(target=self._warm_cache, daemon=True).start()
         self._init_chart_tabs()
+        self.root.after(50, self._drain_after)
         self.root.after(20000, self._splash_done)   # 兜底：最多显示 20s
         if self.code_var.get():
             self.run()
@@ -24318,11 +24322,42 @@ class App:
         self._safe_after(0, lambda: self.progress_var.set(msg))
 
     def _safe_after(self, ms, fn):
-        """主线程调度：窗口已销毁或 root 失效时静默跳过（线程安全退出）。"""
-        try:
-            if not self.root.winfo_exists():
+        """主线程调度（v7.5.52 线程安全）：主线程直接 after；后台线程只入队，
+        由 `_drain_after` 统一执行。旧实现直接 root.after 在非主线程会被 Tcl
+        拒绝并静默吞掉（审计 P1-3：自动画线/买卖点补算等永久“进行中”）。"""
+        if threading.current_thread() is threading.main_thread():
+            try:
+                if not self.root.winfo_exists():
+                    return
+                return self.root.after(ms, fn)
+            except (RuntimeError, tk.TclError):
                 return
-            self.root.after(ms, fn)
+        try:
+            due = time.time() + max(0, int(ms or 0)) / 1000.0
+            with self._after_lock:
+                self._after_q.append((due, fn))
+        except Exception:
+            log.exception("后台回调入队失败(忽略)")
+
+    def _drain_after(self):
+        """主线程轮询执行后台线程投递的回调（50ms）。"""
+        now = time.time()
+        due = []
+        try:
+            with self._after_lock:
+                keep = []
+                for t, fn in self._after_q:
+                    (due if t <= now else keep).append((t, fn))
+                self._after_q[:] = keep
+        except Exception:
+            due = []
+        for _t, fn in due:
+            try:
+                fn()
+            except Exception:
+                log.exception("延迟回调失败(忽略)")
+        try:
+            self.root.after(50, self._drain_after)
         except (RuntimeError, tk.TclError):
             pass
 
@@ -27620,7 +27655,7 @@ class App:
         "_minute_n", "_minute_code", "_minute_data", "_minute_busy",
         "_minute_ts", "_minute_gen", "_udraw", "_drag_x", "_drag_pan",
         "_drag_moved", "_drag_job", "_wheel_job", "_resize_job",
-        "_axis_lpad", "_auto_busy", "_auto_draw_done", "_tick_busy",
+        "_axis_lpad", "_auto_busy", "_tick_busy",
         "_pane_frame", "_pane_inner", "_pane_hdr",
     )
 
@@ -27773,7 +27808,7 @@ class App:
                 "_drag_x": None, "_drag_pan": 0, "_drag_moved": False,
                 "_drag_job": None, "_wheel_job": None, "_resize_job": None,
                 "_axis_lpad": 0, "_auto_busy": False,
-                "_auto_draw_done": False, "_tick_busy": False,
+                "_tick_busy": False,
                 "run_gen": 0}
         pane["cv_main"] = Chart(inner, self.PANEL_H["main"])
         pane["cv_vol"] = Chart(inner, self.PANEL_H["vol"])
