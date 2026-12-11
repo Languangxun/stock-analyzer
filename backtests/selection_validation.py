@@ -325,6 +325,130 @@ def write_report(summary, rows, picks):
     return jp, mp
 
 
+
+
+def _eval_weights(wset, data, hold):
+    ics, tops, unis, wins, stops, targs = [], [], [], [], [], []
+    for _d, fz, ret, ok, stop, targ, tr in data:
+        s = np.zeros_like(ret)
+        for k, w in wset.items():
+            s = s + w * fz[k]
+        m = ok & tr & np.isfinite(s)
+        if m.sum() < 40:
+            continue
+        ic = spearman(s[m], ret[m])
+        if ic is not None:
+            ics.append(ic)
+        idx = np.where(m)[0]
+        sel = idx[np.argsort(-s[idx])[:20]]
+        sel = [j for j in sel if np.isfinite(ret[j])]
+        if not sel:
+            continue
+        r = ret[sel]
+        tops.append(float(np.nanmean(r)))
+        unis.append(float(np.nanmean(ret[m])))
+        wins.append(float((r > 0).mean()))
+        stops.append(float(stop[sel].mean()))
+        targs.append(float(targ[sel].mean()))
+    def m(x):
+        return float(np.mean(x)) if x else None
+    return {"ic": m(ics), "top": m(tops), "uni": m(unis),
+            "win": m(wins), "stop": m(stops), "targ": m(targs),
+            "n": len(ics)}
+
+
+def run_walkforward(start, end, top, hold, rebalance, max_codes,
+                    trials=300, seed=42):
+    cal, codes, A = load_panel(start, end, max_codes)
+    n = len(cal)
+    warm = 130
+    data = []
+    for i in range(warm, n - hold - 2, rebalance):
+        f = factors_at(A, i)
+        fz = {k: zscore(f[k]) for k in W}
+        ret, stop, targ, _mfe, _mae, tr = forward(A, i, hold, codes)
+        ok = np.isfinite(ret) & np.isfinite(fz["mom20"])
+        if ok.sum() < 80:
+            continue
+        data.append((cal[i], fz, ret, ok, stop, targ, tr))
+    if len(data) < 40:
+        raise SystemExit("walk-forward 样本不足")
+    split = int(len(data) * 0.6)
+    train, val = data[:split], data[split:]
+    hand = dict(W)
+    base_tr = _eval_weights(hand, train, hold)
+    base_va = _eval_weights(hand, val, hold)
+
+    rng = np.random.default_rng(seed)
+    signs = {"mom20": 1, "mom60": 1, "vol20": -1, "ma20": 1,
+             "hi250": 1, "vtrend": 1}
+    best, best_ic = None, -9
+    cands = []
+    for _ in range(trials):
+        v = rng.dirichlet(np.ones(6))
+        wset = {k: signs[k] * float(v[i]) for i, k in enumerate(W)}
+        tr = _eval_weights(wset, train, hold)
+        if tr["ic"] is None:
+            continue
+        cands.append((tr["ic"], wset, tr))
+        if tr["ic"] > best_ic:
+            best_ic, best = tr["ic"], wset
+    if best is None:
+        raise SystemExit("权重搜索失败")
+    tr_best = _eval_weights(best, train, hold)
+    va_best = _eval_weights(best, val, hold)
+    cands.sort(key=lambda x: -x[0])
+    top5 = [{"train_ic": c[0], "weights": {k: round(v, 3)
+                                           for k, v in c[1].items()},
+             "train": c[2]} for c in cands[:5]]
+    summary = {
+        "arm": "wf", "start": start, "end": end, "hold": hold, "top": top,
+        "rebalance": rebalance, "max_codes": max_codes,
+        "train_window": f"{data[0][0]} ~ {data[split - 1][0]}",
+        "val_window": f"{data[split][0]} ~ {data[-1][0]}",
+        "n_train": split, "n_val": len(val), "trials": trials,
+        "hand": {"weights": {k: round(v, 3) for k, v in hand.items()},
+                 "train": base_tr, "val": base_va},
+        "best": {"weights": {k: round(v, 3) for k, v in best.items()},
+                 "train": tr_best, "val": va_best},
+        "top5": top5,
+    }
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    out_dir = os.path.join(ROOT, "reports")
+    os.makedirs(out_dir, exist_ok=True)
+    jp = os.path.join(out_dir, f"selection_walkforward_{ts}.json")
+    mp = os.path.join(out_dir, f"selection_walkforward_{ts}.md")
+    with open(jp, "w", encoding="utf-8") as f:
+        json.dump({"summary": summary}, f, ensure_ascii=False, indent=1)
+    L = ["# 选股权重 walk-forward 验证（训练选权重 → 验证一次性确认）", "",
+         f"- 训练段：{summary['train_window']}（{split} 次调仓）",
+         f"- 验证段：{summary['val_window']}（{len(val)} 次调仓）",
+         f"- 股票池 {len(codes)} 只｜Top{top}｜持有 {hold} 日｜搜索 {trials} 组",
+         "", "## 手工权重（基线）", "",
+         "| 段 | IC | Top 净收益 | 全市场 | 胜率 | 止盈 | 止损 |",
+         "|---|---|---|---|---|---|---|"]
+    for name, d in (("train", base_tr), ("val", base_va)):
+        L.append(f"| {name} | {d['ic']:+.4f} | {d['top']*100:+.2f}% | "
+                 f"{d['uni']*100:+.2f}% | {d['win']*100:.1f}% | "
+                 f"{d['targ']*100:.1f}% | {d['stop']*100:.1f}% |")
+    L += ["", "## 训练段最优权重（验证段确认）", "",
+          "| 段 | IC | Top 净收益 | 全市场 | 胜率 | 止盈 | 止损 |",
+          "|---|---|---|---|---|---|---|"]
+    for name, d in (("train", tr_best), ("val", va_best)):
+        L.append(f"| {name} | {d['ic']:+.4f} | {d['top']*100:+.2f}% | "
+                 f"{d['uni']*100:+.2f}% | {d['win']*100:.1f}% | "
+                 f"{d['targ']*100:.1f}% | {d['stop']*100:.1f}% |")
+    L += ["", f"- 过拟合差（训练 IC − 验证 IC）："
+          f"{tr_best['ic'] - va_best['ic']:+.4f}", "",
+          "## 规则",
+          "- 权重只在训练段搜索；验证段只跑一次，不参与任何选择；",
+          "- 对比手工权重与搜索权重的验证段表现，判断搜索是否真实增益；",
+          "- 结果不含 ST 历史状态；仅作研究对照。"]
+    with open(mp, "w", encoding="utf-8") as f:
+        f.write("\n".join(L) + "\n")
+    return summary, jp, mp
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", choices=("mf", "dps"), default="mf")
@@ -335,8 +459,18 @@ def main():
     ap.add_argument("--rebalance", type=int, default=5)
     ap.add_argument("--max-codes", type=int, default=700)
     ap.add_argument("--dps-codes", type=int, default=80)
+    ap.add_argument("--wf", action="store_true",
+                    help="walk-forward：训练段搜权重，验证段确认")
+    ap.add_argument("--trials", type=int, default=300)
     a = ap.parse_args()
     t0 = time.time()
+    if a.wf:
+        summary, jp, mp = run_walkforward(
+            a.start, a.end, a.top, a.hold, a.rebalance, a.max_codes,
+            trials=a.trials)
+        print(json.dumps(summary, ensure_ascii=False, indent=1)[:1200])
+        print(f"\n报告：{mp}\n      {jp}\n耗时 {time.time()-t0:.1f}s")
+        return
     cal, codes, rows, picks, summary = run(
         a.start, a.end, a.top, a.hold, a.rebalance, a.max_codes,
         a.arm, a.dps_codes)
