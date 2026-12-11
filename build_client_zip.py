@@ -114,9 +114,9 @@ def main():
                     help="把本地日K库 stock_cache.db 打进客户端包（默认不含）")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
-    if not os.path.exists(DB):
-        raise SystemExit("缺少 stock_cache.db")
-    if not args.no_vacuum:
+    if args.with_db and not os.path.exists(DB):
+        raise SystemExit("缺少 stock_cache.db（--with-db 需要）")
+    if args.with_db and not args.no_vacuum:
         vacuum(DB)
     ver = app_version()
     out = args.out or os.path.join(
@@ -148,8 +148,9 @@ def main():
         # 只写空 Key 模板（安全：本地 ini 含 API Key，绝不入包）
         z.writestr("stock_gui.ini", INI_TEMPLATE)
         print("  + stock_gui.ini（空 Key 模板，非本地配置）")
-        z.write(DB, "stock_cache.db")
-        print("  + stock_cache.db")
+        if args.with_db:
+            z.write(DB, "stock_cache.db")
+            print("  + stock_cache.db")
     # 打包后自检：全包扫描，确认没有任何 API Key 痕迹
     # （兼容 sk- / sk_ / oc_sk_ 前缀；v7.5.2 修正模板误留 Key）
     import re as _re
