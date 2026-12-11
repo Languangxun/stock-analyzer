@@ -29601,9 +29601,14 @@ class App:
                                     stipple="gray25", outline=col,
                                     width=ind_w())
                 if z.get("label"):
-                    cv.create_text(x1 + 4, y1 + 9,
-                                   text=f"AI·{z['label']}", anchor="w",
-                                   fill=col, font=_font)
+                    _t = f"AI·{z['label']}"
+                    _tw = self._text_px(cv, _t, 8, "Microsoft YaHei")
+                    _ty = min(max(y1 + 9, g["T"] + 9),
+                              g["T"] + g["ph"] - 9)
+                    cv.create_rectangle(x1 + 3, _ty - 9, x1 + 7 + _tw,
+                                        _ty + 9, fill=PANEL_BG, outline=col)
+                    cv.create_text(x1 + 5, _ty, text=_t, anchor="w",
+                                   fill=FG_MAIN, font=_font)
 
             # 水平价位
             for lv in (ai_ln.get("levels") or []):
@@ -29828,8 +29833,13 @@ class App:
                                 stipple="gray12", outline=col,
                                 width=max(1, ind_w()), tags="auto_lines")
             lab = f"自动·{z.get('label') or '区间'}"
-            cv.create_text(x1 + 3, y1 + 8, text=lab, anchor="w",
-                           fill=col, font=font, tags="auto_lines")
+            _tw = self._text_px(cv, lab, 8, "Microsoft YaHei")
+            _ty = min(max(y1 + 8, ymin + 9), ymax - 9)
+            cv.create_rectangle(x1 + 2, _ty - 9, x1 + 6 + _tw, _ty + 9,
+                                fill=PANEL_BG, outline=col,
+                                tags="auto_lines")
+            cv.create_text(x1 + 4, _ty, text=lab, anchor="w",
+                           fill=FG_MAIN, font=font, tags="auto_lines")
         # 水平位
         for lv in (data.get("lines") or [])[:8]:
             try:
