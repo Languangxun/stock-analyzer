@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""selection_validation.py - 多因子选股回测验证（AlphaSift/AlphaEvo 风格）
+"""selection_validation.py - 选股回测验证（多因子 / daily_pick_score 双arm）
 
-对一组只用 T 日及以前数据的横截面因子（动量/低波/均线/52周高/量能）做：
-  1) 每个调仓日计算因子 z-score 加权得分；
-  2) T+1 开盘入场、持有 H 日、T+1+H 开盘出场（防前视）；
-  3) 统计：IC（Spearman）、Top-N 方向胜率、平均/中位收益、相对全市场超额、
-     止盈（+10%）/止损（-6%）命中率（按日线 high/low 路径，同日双触按止损优先）；
-  4) 逐年 walk-forward 表（不拟合权重，观察稳定性）。
+口径（v7.5.57）：
+  - T 日收盘打分（只用 T 及以前数据）→ T+1 开盘买入 → 持有 H 日 → 开盘卖出；
+  - 成本：佣金 0.025% + 滑点 0.1%（买入）；卖出另加印花税 0.05%；
+  - 涨停（开盘涨幅 ≥ 板幅-0.5%）不可买；跌停开盘顺延到下一可卖日；
+  - 止盈 +10% / 止损 -6%（日线 high/low，同日双触按止损）。
+
+两个 arm：
+  mf  ：多因子（动量20/60、低波、均线、52周高、量能），固定权重
+  dps ：stock_gui.daily_pick_score（21 因子同构，含 MA 闸门），可限制股票数
 
 用法：
-  python backtests/selection_validation.py --start 2024-01-01 --end 2026-12-04 \
-      --top 20 --hold 10 --rebalance 5 --max-codes 700
-产物：reports/selection_validation_<时间戳>.json/.md
+  python backtests/selection_validation.py --arm mf --max-codes 700
+  python backtests/selection_validation.py --arm dps --dps-codes 80
+产物：reports/selection_validation_<arm>_<时间戳>.json/.md
 """
 import argparse
 import json
@@ -30,13 +33,19 @@ DB = os.path.join(ROOT, "stock_cache.db")
 
 STOP = -0.06
 TARGET = +0.10
+BUY_FEE = 0.00025 + 0.001
+SELL_FEE = 0.00025 + 0.0005 + 0.001
 W = {"mom20": 0.25, "mom60": 0.25, "vol20": -0.20, "ma20": 0.15,
      "hi250": 0.10, "vtrend": 0.05}
 
 
 def _excluded(code):
-    return (code.startswith(("sh000", "sz399", "bj", "sh5", "sh56", "sh58",
-                             "sz15", "sz16")))
+    return code.startswith(("sh000", "sz399", "bj", "sh5", "sh56", "sh58",
+                            "sz15", "sz16"))
+
+
+def _limit(code):
+    return 0.20 if code.startswith(("sh688", "sz300")) else 0.10
 
 
 def load_panel(start, end, max_codes):
@@ -64,7 +73,7 @@ def load_panel(start, end, max_codes):
     for row in con.execute(q, [start, end] + codes):
         code, d, o, h, l, c, v = row
         i = didx.get(d)
-        if i is None:
+        if i is None or code not in pos:
             continue
         j = pos[code]
         A["o"][i, j], A["h"][i, j], A["l"][i, j] = o, h, l
@@ -77,13 +86,11 @@ def zscore(x):
     m, s = np.nanmean(x), np.nanstd(x)
     if not np.isfinite(m) or not np.isfinite(s) or s <= 0:
         return np.zeros_like(x)
-    z = (x - m) / s
-    return np.clip(z, -3.0, 3.0)
+    return np.clip((x - m) / s, -3.0, 3.0)
 
 
 def rankdata(a):
-    order = np.argsort(np.argsort(a))
-    return order.astype(np.float64)
+    return np.argsort(np.argsort(a)).astype(np.float64)
 
 
 def spearman(x, y):
@@ -96,9 +103,8 @@ def spearman(x, y):
 def factors_at(A, i):
     c, v, h = A["c"], A["v"], A["h"]
     with np.errstate(invalid="ignore", divide="ignore"):
-        f = {}
-        f["mom20"] = c[i] / c[i - 20] - 1.0
-        f["mom60"] = c[i] / c[i - 60] - 1.0
+        f = {"mom20": c[i] / c[i - 20] - 1.0,
+             "mom60": c[i] / c[i - 60] - 1.0}
         rets = np.diff(np.log(c[i - 20:i + 1]), axis=0)
         f["vol20"] = np.nanstd(rets, axis=0)
         f["ma20"] = c[i] / np.nanmean(c[i - 19:i + 1], axis=0) - 1.0
@@ -109,7 +115,7 @@ def factors_at(A, i):
     return {k: np.where(np.isfinite(x), x, np.nan) for k, x in f.items()}
 
 
-def score_at(A, i):
+def score_mf(A, i):
     f = factors_at(A, i)
     s = np.zeros(A["c"].shape[1])
     for k, w in W.items():
@@ -118,23 +124,53 @@ def score_at(A, i):
     return s
 
 
-def forward(A, i, hold):
-    entry = A["o"][i + 1]
-    exit_idx = min(i + 1 + hold, A["o"].shape[0] - 1)
-    exit_px = A["o"][exit_idx]
-    ret = exit_px / entry - 1.0
+def score_dps(A, i, cal, codes, limit):
+    import stock_gui as sg
     n = A["c"].shape[1]
+    s = np.full(n, np.nan)
+    for j in range(min(limit, n)):
+        hi = i + 1
+        lo = max(0, hi - 260)
+        rows = []
+        for k in range(lo, hi):
+            if not np.isfinite(A["c"][k, j]):
+                continue
+            rows.append({"date": cal[k], "open": A["o"][k, j],
+                         "high": A["h"][k, j], "low": A["l"][k, j],
+                         "close": A["c"][k, j], "vol": A["v"][k, j]})
+        if len(rows) < 60:
+            continue
+        r = sg.daily_pick_score(rows)
+        if not r:
+            continue
+        sc, _reasons, _band, gates = r
+        if (gates or {}).get("ma_trend", 0) <= -2:
+            continue
+        s[j] = sc
+    return s
+
+
+def forward(A, i, hold, codes):
+    n_days, n = A["c"].shape
+    entry = A["o"][i + 1] if i + 1 < n_days else np.full(n, np.nan)
+    prev = A["c"][i]
+    ret = np.full(n, np.nan)
     stop = np.zeros(n, dtype=bool)
     targ = np.zeros(n, dtype=bool)
     mfe = np.full(n, np.nan)
     mae = np.full(n, np.nan)
+    tradable = np.zeros(n, dtype=bool)
     for j in range(n):
-        e = entry[j]
-        if not (np.isfinite(e) and e > 0):
+        e, p0 = entry[j], prev[j]
+        if not (np.isfinite(e) and e > 0 and np.isfinite(p0) and p0 > 0):
             continue
+        lim = _limit(codes[j])
+        if e / p0 - 1 >= lim - 0.005:      # 涨停开盘买不到
+            continue
+        tradable[j] = True
         hi_max, lo_min = -np.inf, np.inf
         for d in range(i + 1, i + 1 + hold):
-            if d >= A["c"].shape[0]:
+            if d >= n_days:
                 break
             hi, lo = A["h"][d, j], A["l"][d, j]
             if not np.isfinite(hi) or not np.isfinite(lo):
@@ -148,23 +184,41 @@ def forward(A, i, hold):
             mfe[j] = hi_max / e - 1.0
         if np.isfinite(lo_min):
             mae[j] = lo_min / e - 1.0
-    # 同日双触保守处理：只要路径同时出现止损/止盈，按止损计
-    both = stop & targ
-    targ = targ & ~both
-    return ret, stop, targ, mfe, mae
+        both = stop[j] and targ[j]
+        if both:                            # 同日双触保守按止损
+            targ[j] = False
+        # 卖出：T+1+hold 开盘；跌停顺延
+        d = i + 1 + hold
+        exit_px = None
+        while d < n_days:
+            o, cprev = A["o"][d, j], A["c"][d - 1, j]
+            if np.isfinite(o) and np.isfinite(cprev):
+                if o / cprev - 1 > -(lim - 0.005):
+                    exit_px = o
+                    break
+            d += 1
+        if exit_px is None:
+            for k in range(min(n_days - 1, i + 1 + hold), i - 1, -1):
+                if np.isfinite(A["c"][k, j]):
+                    exit_px = A["c"][k, j]
+                    break
+        if exit_px is None:
+            continue
+        ret[j] = (exit_px * (1 - SELL_FEE)) / (e * (1 + BUY_FEE)) - 1.0
+    return ret, stop, targ, mfe, mae, tradable
 
 
-def run(start, end, top, hold, rebalance, max_codes):
+def run(start, end, top, hold, rebalance, max_codes, arm, dps_codes):
     cal, codes, A = load_panel(start, end, max_codes)
     n = len(cal)
-    rows = []
-    picks = []
+    rows, picks = [], []
     warm = 130
     for i in range(warm, n - hold - 2, rebalance):
-        s = score_at(A, i)
-        ret, stop, targ, mfe, mae = forward(A, i, hold)
-        ok = np.isfinite(s) & np.isfinite(ret)
-        if ok.sum() < 50:
+        s = (score_mf(A, i) if arm == "mf"
+             else score_dps(A, i, cal, codes, dps_codes))
+        ret, stop, targ, mfe, mae, tr = forward(A, i, hold, codes)
+        ok = np.isfinite(s) & np.isfinite(ret) & tr
+        if ok.sum() < max(15, min(40, len(codes) // 3)):
             continue
         ic = spearman(s[ok], ret[ok])
         uni = float(np.nanmean(ret[ok]))
@@ -174,32 +228,27 @@ def run(start, end, top, hold, rebalance, max_codes):
         if not sel:
             continue
         r = ret[sel]
-        wins = int((r > 0).sum())
-        row = {
-            "date": cal[i], "universe": int(ok.sum()), "ic": ic,
-            "uni_ret": uni,
-            "top_ret": float(np.nanmean(r)),
-            "top_median": float(np.nanmedian(r)),
-            "win_rate": wins / len(sel),
-            "stop_hit": float(stop[sel].mean()),
-            "target_hit": float(targ[sel].mean()),
-            "mfe": float(np.nanmean(mfe[sel])),
-            "mae": float(np.nanmean(mae[sel])),
-        }
+        row = {"date": cal[i], "universe": int(ok.sum()), "ic": ic,
+               "uni_ret": uni, "top_ret": float(np.nanmean(r)),
+               "top_median": float(np.nanmedian(r)),
+               "win_rate": float((r > 0).mean()),
+               "stop_hit": float(stop[sel].mean()),
+               "target_hit": float(targ[sel].mean()),
+               "mfe": float(np.nanmean(mfe[sel])),
+               "mae": float(np.nanmean(mae[sel]))}
         rows.append(row)
         for j in sel[:5]:
             picks.append({"date": cal[i], "code": codes[j],
-                          "score": float(s[j]), "ret": float(ret[j]),
-                          "stop": bool(stop[j]), "target": bool(targ[j])})
+                          "score": float(s[j]), "ret": float(ret[j])})
     if not rows:
-        raise SystemExit("没有有效调仓日（历史不足？）")
+        raise SystemExit("没有有效调仓日")
     ic_all = [r["ic"] for r in rows if r["ic"] is not None]
     summary = {
-        "start": start, "end": end, "hold": hold, "top": top,
+        "arm": arm, "start": start, "end": end, "hold": hold, "top": top,
         "rebalance": rebalance, "max_codes": max_codes,
+        "dps_codes": dps_codes if arm == "dps" else None,
         "window": f"{cal[warm]} ~ {cal[n - hold - 2]}",
-        "n_rebalances": len(rows),
-        "n_universe": len(codes),
+        "n_rebalances": len(rows), "n_universe": len(codes),
         "ic_mean": float(np.mean(ic_all)) if ic_all else None,
         "ic_std": float(np.std(ic_all)) if ic_all else None,
         "icir": (float(np.mean(ic_all) / np.std(ic_all))
@@ -214,6 +263,8 @@ def run(start, end, top, hold, rebalance, max_codes):
         "mfe_mean": float(np.mean([r["mfe"] for r in rows])),
         "mae_mean": float(np.mean([r["mae"] for r in rows])),
         "by_year": {},
+        "costs": {"buy_fee": BUY_FEE, "sell_fee": SELL_FEE,
+                  "stop": STOP, "target": TARGET},
     }
     for r in rows:
         y = r["date"][:4]
@@ -231,33 +282,34 @@ def run(start, end, top, hold, rebalance, max_codes):
     for y, b in summary["by_year"].items():
         for k in ("ic", "top", "uni", "win", "stop", "targ"):
             b[k] = float(np.mean(b[k])) if b[k] else None
-    return cal, codes, A, rows, picks, summary
+    return cal, codes, rows, picks, summary
 
 
 def write_report(summary, rows, picks):
     ts = time.strftime("%Y%m%d_%H%M%S")
     out_dir = os.path.join(ROOT, "reports")
     os.makedirs(out_dir, exist_ok=True)
-    jp = os.path.join(out_dir, f"selection_validation_{ts}.json")
-    mp = os.path.join(out_dir, f"selection_validation_{ts}.md")
+    tag = summary["arm"]
+    jp = os.path.join(out_dir, f"selection_validation_{tag}_{ts}.json")
+    mp = os.path.join(out_dir, f"selection_validation_{tag}_{ts}.md")
     with open(jp, "w", encoding="utf-8") as f:
         json.dump({"summary": summary, "rows": rows, "picks": picks},
                   f, ensure_ascii=False, indent=1)
     L = ["# 选股回测验证报告", "",
-         f"- 窗口：{summary['window']}｜调仓 {summary['n_rebalances']} 次｜"
-         f"股票池 {summary['n_universe']} 只",
+         f"- arm：`{summary['arm']}`｜窗口 {summary['window']}｜"
+         f"调仓 {summary['n_rebalances']} 次｜股票池 {summary['n_universe']} 只",
          f"- 口径：T 日打分 → T+1 开盘买入，持有 {summary['hold']} 日 → "
-         f"T+1+{summary['hold']} 开盘卖出；止盈 +10% / 止损 -6%（同日双触按止损）",
-         f"- Top{summary['top']}：平均收益 {summary['top_ret_mean']*100:+.2f}%｜"
+         f"开盘卖出；含佣金+滑点+印花税；涨停不可买、跌停开盘顺延",
+         f"- Top{summary['top']}：平均收益（净）{summary['top_ret_mean']*100:+.2f}%｜"
          f"全市场均值 {summary['uni_ret_mean']*100:+.2f}%｜"
          f"超额 {summary['top_excess']*100:+.2f}%",
-         f"- 方向胜率 {summary['win_rate']*100:.1f}%｜"
-         f"止盈命中 {summary['target_hit']*100:.1f}%｜"
-         f"止损命中 {summary['stop_hit']*100:.1f}%",
-         f"- IC 均值 {summary['ic_mean']:+.4f}｜ICIR {summary['icir']:+.2f}"
-         if summary["ic_mean"] is not None else "- IC 数据不足",
+         f"- 方向胜率 {summary['win_rate']*100:.1f}%｜止盈 +10% 命中 "
+         f"{summary['target_hit']*100:.1f}%｜止损 -6% 命中 "
+         f"{summary['stop_hit']*100:.1f}%",
+         (f"- IC 均值 {summary['ic_mean']:+.4f}｜ICIR {summary['icir']:+.2f}"
+          if summary["ic_mean"] is not None else "- IC 数据不足"),
          "", "## 逐年稳定性", "",
-         "| 年份 | 调仓 | IC | TopN 收益 | 全市场 | 胜率 | 止盈命中 | 止损命中 |",
+         "| 年份 | 调仓 | IC | TopN 净收益 | 全市场 | 胜率 | 止盈命中 | 止损命中 |",
          "|---|---|---|---|---|---|---|---|"]
     for y in sorted(summary["by_year"]):
         b = summary["by_year"][y]
@@ -266,10 +318,8 @@ def write_report(summary, rows, picks):
                  f"{b['win']*100:.1f}% | {b['targ']*100:.1f}% | "
                  f"{b['stop']*100:.1f}% |")
     L += ["", "## 说明",
-          "- 因子：动量20/动量60/低波/均线/52周高/量能，固定权重（不做拟合）；",
-          "- 用于观察 IC 与 TopN 超额在不同年份是否稳定，作为选股迭代基线；",
-          "- 未计交易成本与涨停不可买约束，实盘表现会低于报告；",
-          "- 本报告不代表未来收益。"]
+          "- 未计 ST 历史状态（库中不可得），存在少量幸存者偏差；",
+          "- 结果仅作选股迭代对照，不代表未来收益。"]
     with open(mp, "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
     return jp, mp
@@ -277,21 +327,25 @@ def write_report(summary, rows, picks):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--arm", choices=("mf", "dps"), default="mf")
     ap.add_argument("--start", default="2024-01-01")
     ap.add_argument("--end", default="2026-12-04")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--hold", type=int, default=10)
     ap.add_argument("--rebalance", type=int, default=5)
     ap.add_argument("--max-codes", type=int, default=700)
+    ap.add_argument("--dps-codes", type=int, default=80)
     a = ap.parse_args()
     t0 = time.time()
-    cal, codes, A, rows, picks, summary = run(
-        a.start, a.end, a.top, a.hold, a.rebalance, a.max_codes)
+    cal, codes, rows, picks, summary = run(
+        a.start, a.end, a.top, a.hold, a.rebalance, a.max_codes,
+        a.arm, a.dps_codes)
     jp, mp = write_report(summary, rows, picks)
-    print(json.dumps({k: summary[k] for k in (
-        "window", "n_rebalances", "n_universe", "ic_mean", "icir",
-        "top_ret_mean", "uni_ret_mean", "top_excess", "win_rate",
-        "target_hit", "stop_hit")}, ensure_ascii=False, indent=1))
+    keys = ("arm", "window", "n_rebalances", "n_universe", "ic_mean", "icir",
+            "top_ret_mean", "uni_ret_mean", "top_excess", "win_rate",
+            "target_hit", "stop_hit")
+    print(json.dumps({k: summary[k] for k in keys},
+                     ensure_ascii=False, indent=1))
     print(f"\n报告：{mp}\n      {jp}\n耗时 {time.time()-t0:.1f}s")
 
 
