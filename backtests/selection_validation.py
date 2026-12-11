@@ -40,8 +40,9 @@ W = {"mom20": 0.25, "mom60": 0.25, "vol20": -0.20, "ma20": 0.15,
 
 
 def _excluded(code):
-    return code.startswith(("sh000", "sz399", "bj", "sh5", "sh56", "sh58",
-                            "sz15", "sz16"))
+    # v7.5.59 debug：只保留 A 股个股（此前按成交额取前 N 会把加密代码
+    # crypto*/ETF 选进股票池，污染横截面与 sm701 覆盖率）
+    return not code.startswith(("sh60", "sh68", "sz00", "sz30"))
 
 
 def _limit(code):
@@ -59,8 +60,10 @@ def load_panel(start, end, max_codes):
     n = len(cal)
     codes = [r[0] for r in con.execute(
         "SELECT code, COUNT(*) c, AVG(vol) v FROM daily_bars "
-        "WHERE date BETWEEN ? AND ? GROUP BY code HAVING c>=260 "
-        "ORDER BY v DESC LIMIT ?", (start, end, max_codes * 2))]
+        "WHERE date BETWEEN ? AND ? AND (code LIKE 'sh60%' "
+        "OR code LIKE 'sh68%' OR code LIKE 'sz00%' OR code LIKE 'sz30%') "
+        "GROUP BY code HAVING c>=260 ORDER BY v DESC LIMIT ?",
+        (start, end, max_codes * 2))]
     codes = [c for c in codes if not _excluded(c)][:max_codes]
     if not codes:
         raise SystemExit("股票池为空")
@@ -80,6 +83,32 @@ def load_panel(start, end, max_codes):
         A["c"][i, j], A["v"][i, j] = c, v
     con.close()
     return cal, codes, A
+
+
+def load_sm701(start, end, codes):
+    """一次扫描 sm701 valid_predictions.csv.gz → {date: {code: prob_h1}}。"""
+    import csv
+    import gzip
+    import stock_gui as sg
+    path = (sg.sm701_paths(market="cn") or {}).get("pred")
+    if not path or not os.path.exists(path):
+        raise SystemExit("未找到 sm701 预测文件（valid_predictions.csv.gz）")
+    cset = set(codes)
+    out = {}
+    with gzip.open(path, "rt", encoding="utf-8", newline="") as f:
+        rd = csv.reader(f)
+        head = next(rd)
+        di, ci = head.index("date"), head.index("code")
+        pi = head.index("prob_h1") if "prob_h1" in head else head.index("prob")
+        for row in rd:
+            d, c = row[di], row[ci]
+            if d < start or d > end or c not in cset:
+                continue
+            try:
+                out.setdefault(d, {})[c] = float(row[pi])
+            except ValueError:
+                continue
+    return out
 
 
 def zscore(x):
@@ -208,17 +237,29 @@ def forward(A, i, hold, codes):
     return ret, stop, targ, mfe, mae, tradable
 
 
-def run(start, end, top, hold, rebalance, max_codes, arm, dps_codes):
+def run(start, end, top, hold, rebalance, max_codes, arm, dps_codes,
+        sm701_th=0.55):
     cal, codes, A = load_panel(start, end, max_codes)
     n = len(cal)
     rows, picks = [], []
     warm = 130
+    s701 = load_sm701(cal[0], cal[-1], codes) if arm == "sm701" else {}
+    pos = {c: j for j, c in enumerate(codes)}
     for i in range(warm, n - hold - 2, rebalance):
-        s = (score_mf(A, i) if arm == "mf"
-             else score_dps(A, i, cal, codes, dps_codes))
+        if arm == "mf":
+            s = score_mf(A, i)
+        elif arm == "dps":
+            s = score_dps(A, i, cal, codes, dps_codes)
+        else:
+            s = np.full(len(codes), np.nan)
+            for c, pv in (s701.get(cal[i]) or {}).items():
+                j = pos.get(c)
+                if j is not None and pv >= sm701_th:
+                    s[j] = pv
         ret, stop, targ, mfe, mae, tr = forward(A, i, hold, codes)
         ok = np.isfinite(s) & np.isfinite(ret) & tr
-        if ok.sum() < max(15, min(40, len(codes) // 3)):
+        _min_ok = 12 if arm == "sm701" else max(15, min(40, len(codes) // 3))
+        if ok.sum() < _min_ok:
             continue
         ic = spearman(s[ok], ret[ok])
         uni = float(np.nanmean(ret[ok]))
@@ -247,6 +288,8 @@ def run(start, end, top, hold, rebalance, max_codes, arm, dps_codes):
         "arm": arm, "start": start, "end": end, "hold": hold, "top": top,
         "rebalance": rebalance, "max_codes": max_codes,
         "dps_codes": dps_codes if arm == "dps" else None,
+        "sm701_th": sm701_th if arm == "sm701" else None,
+        "sm701_days": len(s701) if arm == "sm701" else None,
         "window": f"{cal[warm]} ~ {cal[n - hold - 2]}",
         "n_rebalances": len(rows), "n_universe": len(codes),
         "ic_mean": float(np.mean(ic_all)) if ic_all else None,
@@ -327,7 +370,7 @@ def write_report(summary, rows, picks):
 
 
 
-def _eval_weights(wset, data, hold):
+def _eval_weights(wset, data, hold, top=20):
     ics, tops, unis, wins, stops, targs = [], [], [], [], [], []
     for _d, fz, ret, ok, stop, targ, tr in data:
         s = np.zeros_like(ret)
@@ -340,7 +383,7 @@ def _eval_weights(wset, data, hold):
         if ic is not None:
             ics.append(ic)
         idx = np.where(m)[0]
-        sel = idx[np.argsort(-s[idx])[:20]]
+        sel = idx[np.argsort(-s[idx])[:top]]
         sel = [j for j in sel if np.isfinite(ret[j])]
         if not sel:
             continue
@@ -376,8 +419,8 @@ def run_walkforward(start, end, top, hold, rebalance, max_codes,
     split = int(len(data) * 0.6)
     train, val = data[:split], data[split:]
     hand = dict(W)
-    base_tr = _eval_weights(hand, train, hold)
-    base_va = _eval_weights(hand, val, hold)
+    base_tr = _eval_weights(hand, train, hold, top)
+    base_va = _eval_weights(hand, val, hold, top)
 
     rng = np.random.default_rng(seed)
     signs = {"mom20": 1, "mom60": 1, "vol20": -1, "ma20": 1,
@@ -387,7 +430,7 @@ def run_walkforward(start, end, top, hold, rebalance, max_codes,
     for _ in range(trials):
         v = rng.dirichlet(np.ones(6))
         wset = {k: signs[k] * float(v[i]) for i, k in enumerate(W)}
-        tr = _eval_weights(wset, train, hold)
+        tr = _eval_weights(wset, train, hold, top)
         if tr["ic"] is None:
             continue
         cands.append((tr["ic"], wset, tr))
@@ -395,8 +438,8 @@ def run_walkforward(start, end, top, hold, rebalance, max_codes,
             best_ic, best = tr["ic"], wset
     if best is None:
         raise SystemExit("权重搜索失败")
-    tr_best = _eval_weights(best, train, hold)
-    va_best = _eval_weights(best, val, hold)
+    tr_best = _eval_weights(best, train, hold, top)
+    va_best = _eval_weights(best, val, hold, top)
     cands.sort(key=lambda x: -x[0])
     top5 = [{"train_ic": c[0], "weights": {k: round(v, 3)
                                            for k, v in c[1].items()},
@@ -451,7 +494,8 @@ def run_walkforward(start, end, top, hold, rebalance, max_codes,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arm", choices=("mf", "dps"), default="mf")
+    ap.add_argument("--arm", choices=("mf", "dps", "sm701"),
+                    default="mf")
     ap.add_argument("--start", default="2024-01-01")
     ap.add_argument("--end", default="2026-12-04")
     ap.add_argument("--top", type=int, default=20)
@@ -459,6 +503,7 @@ def main():
     ap.add_argument("--rebalance", type=int, default=5)
     ap.add_argument("--max-codes", type=int, default=700)
     ap.add_argument("--dps-codes", type=int, default=80)
+    ap.add_argument("--sm701-th", type=float, default=0.55)
     ap.add_argument("--wf", action="store_true",
                     help="walk-forward：训练段搜权重，验证段确认")
     ap.add_argument("--trials", type=int, default=300)
@@ -473,7 +518,7 @@ def main():
         return
     cal, codes, rows, picks, summary = run(
         a.start, a.end, a.top, a.hold, a.rebalance, a.max_codes,
-        a.arm, a.dps_codes)
+        a.arm, a.dps_codes, sm701_th=a.sm701_th)
     jp, mp = write_report(summary, rows, picks)
     keys = ("arm", "window", "n_rebalances", "n_universe", "ic_mean", "icir",
             "top_ret_mean", "uni_ret_mean", "top_excess", "win_rate",
