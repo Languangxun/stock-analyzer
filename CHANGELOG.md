@@ -5,6 +5,16 @@
 
 ## 版本历史
 
+> **v7.5.61：修正 quant 消融下载端点（实测已恢复，5462 只）**：上 Tailscale
+> 查看 quant（100.126.30.51，在线）后确认：真实下载端点是
+> **`/download?file=public/ablation/latest.csv`（200，81KB）**，v7.5.60 里
+> 我加的新路径候选用错了 `/downloads/...` 形式，反而把可用的旧端点挤掉。
+> 已改为优先 `/download?file=`（兼容旧 `/downloads` 与 `/platform/downloads`），
+> 实测同步成功：**5462 只**、source=quant、批次 ts 2026-12-05；`load_research_ablation`
+> 已能读到 quant 批次（source=quant）。配合 v7.5.60 的 quant 优先 + 3 次
+> 失败回退本地策略。`APP_VERSION=7.5.61`。
+
+
 > **v7.5.60：quant 消融改为优先爬取，失败 3 次才本地（2026-12-11）**：
 > ①根因一：ini 被 v7.5.25 设为 `local_ablation=1`+`ablation_sync=0`，
 > `load_research_ablation` 会忽略 quant 批次 → 永远本地消融；已改默认

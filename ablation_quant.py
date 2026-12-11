@@ -110,14 +110,17 @@ def _fetch_url(base, rel, timeout=120):
 
 
 def _candidate_urls(base, rel, timeout=120):
-    """v7.5.60：quant 下载路径候选（旧 /downloads 与新 /platform/downloads）。"""
+    """v7.5.61：优先 quant 实际下载端点 /download?file=（已实测 200），
+    再退回旧 /downloads 与 /platform/downloads 路径（兼容旧部署）。"""
     b = (base or DEFAULT_BASE).rstrip("/")
     name = rel.split("/")[-1]
+    from urllib.parse import quote
     return [
-        f"{b}/downloads/{rel}",                    # 旧路径
-        f"{b}/platform/downloads/ablation/{name}",  # 新平台路径
-        f"{b}/platform/downloads/public/ablation/{name}",
-        f"{b}/downloads/ablation/{name}",
+        f"{b}/download?file={quote(rel, safe='/')}",       # 当前有效
+        f"{b}/download?file=public/ablation/{name}",
+        f"{b}/download?file=ablation/{name}",
+        f"{b}/downloads/{rel}",                            # 旧部署
+        f"{b}/platform/downloads/ablation/{name}",
     ]
 
 
