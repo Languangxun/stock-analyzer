@@ -1,0 +1,17 @@
+# sm703 本地模型 Modelfile（tools/setup_sm703.py 导入时用，勿直接
+# ollama create——FROM 行会被脚本替换为 GGUF 绝对路径）。
+# 注意：DeepSeek-R1-Distill-Qwen 模板是 <｜User｜>/<｜Assistant｜>，
+# 不是 ChatML 的 <|im_start|>；用错模板会导致输出格式跑偏。
+FROM ./sm703-q4_k_m.gguf
+
+TEMPLATE """<｜begin▁of▁sentence｜>{{ .System }}<｜User｜>{{ .Prompt }}<｜Assistant｜>"""
+
+SYSTEM """你是专业量化交易分析师。直接输出严格 JSON，禁止输出思考过程、markdown 或解释。"""
+
+PARAMETER temperature 0
+PARAMETER top_p 0.9
+PARAMETER num_ctx 2048
+PARAMETER stop "<｜end▁of▁sentence｜>"
+
+# MX350 2GB 若 OOM，取消下面一行注释，强制 CPU 推理（会慢一些）：
+# PARAMETER num_gpu 0

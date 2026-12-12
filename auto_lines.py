@@ -43,7 +43,7 @@ _AI_SEG_KINDS = {"trend", "support", "resistance", "channel", "ray"}
 _AI_ZONE_KINDS = {"zone", "channel", "risk", "target"}
 _AI_MAX_LEVELS = 6
 _AI_MAX_SEGS = 5
-_AI_MAX_ZONES = 1
+_AI_MAX_ZONES = 8
 
 
 # ======================== 数据读取 ========================
@@ -1085,6 +1085,61 @@ class AutoLineEngine:
                     "lo": lo, "hi": hi, "score": score,
                     "label": "历史箱体", "kind": "zone",
                 })
+        # 4) 历史全量箱体（v7.5.66，用户要求大箱小箱都画）：对每对
+        # 支撑/压力价位按收盘含纳切段（连续 >3 根收盘在框外断段），
+        # 段长 ≥20 且收盘含纳 ≥85%、双边触及 ≥2 → 候选箱。近端箱
+        # （方法 1/2）与历史大箱（方法 3）同时保留，靠下方去重
+        # （价位+时间双重叠才算重复）输出至多 _AI_MAX_ZONES 个。
+        for s in sups_all:
+            for r in ress_all:
+                lo, hi = s["price"], r["price"]
+                if hi <= lo or hi / lo - 1 > 0.25:
+                    continue
+                flags_c = [lo - tol <= c <= hi + tol for c in self.closes]
+                segs = []
+                start = None
+                out_run = 0
+                last_in = None
+                for i, f in enumerate(flags_c):
+                    if f:
+                        if start is None:
+                            start = i
+                        out_run = 0
+                        last_in = i
+                    elif start is not None:
+                        out_run += 1
+                        if out_run > 3:
+                            segs.append((start, last_in))
+                            start = None
+                            out_run = 0
+                            last_in = None
+                if start is not None and last_in is not None:
+                    segs.append((start, last_in))
+                for a_idx, b_idx in segs:
+                    seg_len = b_idx - a_idx + 1
+                    if seg_len < 20:
+                        continue
+                    ratio = sum(flags_c[a_idx:b_idx + 1]) / seg_len
+                    if ratio < 0.85:
+                        continue
+                    tl = th = 0
+                    for i in range(a_idx, b_idx + 1):
+                        if abs(self.lows[i] - lo) <= tol:
+                            tl += 1
+                        if abs(self.highs[i] - hi) <= tol:
+                            th += 1
+                    if tl < 2 or th < 2:
+                        continue
+                    score = (ratio * 2.0 + min(3, tl) + min(3, th)
+                             + min(2.0, seg_len / 60.0)
+                             + (s["score"] + r["score"]) * 0.08)
+                    zones.append({
+                        "a_idx": a_idx, "b_idx": b_idx,
+                        "lo": lo, "hi": hi, "score": score,
+                        "label": ("历史箱体" if seg_len >= 60
+                                  else "震荡箱体"),
+                        "kind": "zone",
+                    })
         zones.sort(key=lambda x: x["score"], reverse=True)
         out = []
         for z in zones:
@@ -1094,11 +1149,22 @@ class AutoLineEngine:
                 ihi = min(z["hi"], y["hi"])
                 if ihi <= ilo:
                     continue
-                # 交集占较小箱体 >70% 视为同一区域（避免大小箱体套娃）
+                # 交集占较小箱体 >35% 视为同一区域（避免大小箱体套娃）
                 contain = (ihi - ilo) / max(1e-9,
                                           min(z["hi"] - z["lo"],
                                               y["hi"] - y["lo"]))
-                if contain > 0.35:
+                if contain <= 0.35:
+                    continue
+                # v7.5.66：价位重叠还须时间重叠才算重复——同价位在
+                # 不同时段的两个箱体（历史大箱 vs 近端小箱）都要画
+                t_ilo = max(z["a_idx"], y["a_idx"])
+                t_ihi = min(z["b_idx"], y["b_idx"])
+                if t_ihi <= t_ilo:
+                    continue
+                t_contain = (t_ihi - t_ilo) / max(
+                    1, min(z["b_idx"] - z["a_idx"],
+                           y["b_idx"] - y["a_idx"]))
+                if t_contain > 0.35:
                     dup = True
                     break
             if not dup:

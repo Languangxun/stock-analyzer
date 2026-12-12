@@ -190,8 +190,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 顶栏画线工具 + 自动线可读性）
-APP_VERSION = "7.5.64"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 sm703 自带/修复 + 全量历史箱体）
+APP_VERSION = "7.5.66"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -1434,6 +1434,15 @@ def _ai_route_for_model(model):
             return (_normalize_ai_base(p["base_url"]),
                     (p.get("api_key") or "").strip(), mid, True)
     if m:
+        # 冷缓存兜底（v7.5.66）：模型列表还没后台拉完就用裸名聊天时，
+        # 缓存为空会误判未命中、把 sm703:latest 发往活动接口（DeepSeek）
+        # 报“模型不存在”——即用户感知的“sm703 拉不起来”。缓存为空时
+        # 同步补拉一次（并行、8s 上限；10 分钟缓存使此路只走第一次）。
+        if not _AI_PROV_CACHE.get("map"):
+            try:
+                fetch_all_provider_models(timeout=8)
+            except Exception:
+                pass
         hits = [p for p in AI_PROVIDERS
                 if m in (_AI_PROV_CACHE["map"].get(p.get("id")) or [])]
         if len(hits) == 1 and hits[0].get("id") != AI_PROVIDER_ACTIVE:
@@ -18699,10 +18708,12 @@ def _ai_search_url(base_url="") -> str:
                                     "/v1/tools/search", "", ""))
 
 
-def _ai_thinking_params(thinking=None, effort=None) -> dict:
+def _ai_thinking_params(thinking=None, effort=None, base_url="") -> dict:
     """DeepSeek 官方思考参数：默认取全局设置；窗口可传一次性覆盖。
-    非官方接口不发送（部分网关会拒绝未知字段）。"""
-    if not _ai_is_deepseek():
+    非官方接口不发送（部分网关会拒绝未知字段）。base_url 给路由后的
+    目标接口（v7.5.66）：显式选中的 Ollama 等本地接口不再误带
+    DeepSeek 专属 thinking/reasoning_effort（此前只看活动接口）。"""
+    if not _ai_is_deepseek(base_url):
         return {}
     think = _ai_thinking_enabled() if thinking is None else bool(thinking)
     if not think:
@@ -19273,7 +19284,7 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
                     + list(messages),
         "temperature": 0.3,
     }
-    payload.update(_ai_thinking_params(thinking, effort))
+    payload.update(_ai_thinking_params(thinking, effort, base_url=_rb))
     d = _ai_chat_json(payload, (_rk or api_key) if _routed else api_key,
                       timeout, session=session,
                       base_url=_rb if _routed else "")
@@ -21196,7 +21207,7 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             "tool_choice": "auto",
             "temperature": 0.3,
         }
-        payload.update(_ai_thinking_params(thinking, effort))
+        payload.update(_ai_thinking_params(thinking, effort, base_url=_rb))
         d = _ai_chat_json(payload, _key, timeout, session=session,
                           base_url=_base)
         if _AI_LAST_FALLBACK and on_event:
@@ -21211,7 +21222,10 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         except (KeyError, IndexError, TypeError):
             raise RuntimeError(f"接口返回格式异常: {str(d)[:200]}")
         content = msg.get("content") or ""
-        reasoning = msg.get("reasoning_content") or ""
+        # reasoning 字段：DeepSeek 用 reasoning_content，Ollama（如
+        # sm703）用 reasoning——双读，界面思考区与工具轮上下文才完整
+        reasoning = (msg.get("reasoning_content")
+                     or msg.get("reasoning") or "")
         calls = msg.get("tool_calls") or []
         last = content or last
         if on_event and reasoning:
@@ -21220,9 +21234,11 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             return content, reasoning
         asst = {"role": "assistant", "content": content,
                 "tool_calls": calls}
-        if reasoning or _ai_is_deepseek():
+        if msg.get("reasoning_content") is not None \
+                or _ai_is_deepseek(_base):
             # DeepSeek 工具轮要求回传该字段（即使为空）；其他网关无此字段
-            # 时省略，避免严格校验的 OpenAI 兼容服务报 400。
+            # 时省略，避免严格校验的 OpenAI 兼容服务报 400。（Ollama 的
+            # reasoning 只读不回传，避免把本地字段塞回请求。）
             asst["reasoning_content"] = reasoning
         msgs.append(asst)
         for tc in calls:

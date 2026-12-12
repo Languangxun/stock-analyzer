@@ -63,6 +63,10 @@ reports/每只股回测_*
 **/sm70*.db
 **/sm70*.db-*
 **/sm70*.txt
+# sm703 GGUF 本机自带（v7.5.66）：models/sm703/ 随项目在本机，
+# 1.1GB 超 GitHub 单文件 100MB 上限不入 git，tools/setup_sm703.py 导入
+*.gguf
+/models/
 **/features_tech.json
 **/prod_*_tech.txt
 **/valid_predictions*.csv*
