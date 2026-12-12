@@ -97,6 +97,21 @@ def _pool_where(alias="code"):
     return "(" + " or ".join(f"{alias} like '{p}%'" for p in PREFIXES) + ")"
 
 
+def _liquid_codes(con, keep, asof, min_amt=5e5, days=40):
+    """生产内存优化：只对近 40 天日均额达标的股票复算概率。
+
+    与选股层的 amount20>=5000万 同口径；流动性不足的微盘模型再高也无法
+    在 2 万模拟盘里整手成交，先剔除可把 quant 的实时特征矩阵缩小一半。
+    """
+    start = (pd.Timestamp(asof) - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    q = (f"select code, avg(close*vol) amt, count(*) n from daily_bars "
+         f"where date>=? and {_pool_where()} group by code")
+    rows = con.execute(q, (start,)).fetchall()
+    out = {str(c) for c, amt, n in rows
+           if (amt or 0) >= min_amt and (n or 0) >= 15}
+    return out & set(keep)
+
+
 def _load_info(con):
     rows = con.execute(
         "select code,name,industry,pe,mktcap from stocks").fetchall()
@@ -536,6 +551,11 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
     asof = asof or db_max or hist_max
     if asof < hist_max:
         asof = hist_max
+    if not validate:
+        liquid = _liquid_codes(con, codes_all, asof)
+        if liquid:
+            codes_all = sorted(liquid)
+            log(f"生产流动性池 {len(codes_all):,} 只（近40日日均额≥5000万）")
     log(f"数据截止 {asof}（历史预测至 {hist_max or '不加载'}）")
 
     # 面板：验证从 2024-01 起，需要 250 根上市根数门槛 → 2022-09 起；

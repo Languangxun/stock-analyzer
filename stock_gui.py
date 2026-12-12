@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-11-06 升 7.0.2 盘口/备选AI）
-APP_VERSION = "7.5.55"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 补齐 7.5.63，v7.5.56~63 提交未同步）
+APP_VERSION = "7.5.63"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -35235,7 +35235,7 @@ class App:
                         bg=PANEL_BG, fg=FG_MAIN, font=("Microsoft YaHei", 9),
                         wrap="word", highlightthickness=0)
         about.grid(row=30, column=0, columnspan=3, sticky="we")
-        about.insert("end", f"版本：v{APP_VERSION}（2026-11）\n")
+        about.insert("end", f"版本：v{APP_VERSION}（2026-12）\n")
         about.insert("end", "\n【免责声明】\n")
         about.insert(
             "end",
