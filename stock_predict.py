@@ -190,8 +190,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 全量历史箱体扫描补齐）
-APP_VERSION = "7.5.68"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 图片RAG经典形态参考图）
+APP_VERSION = "7.5.69"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -18433,6 +18433,16 @@ AI_HEDGE_HINT = (
     "核对比例、勿超量对冲。需要细节时调用 search_knowledge 检索"
     "「对冲 套期保值 基差」引用知识库口径。")
 
+# 形态参考图提示（v7.5.69 图片 RAG）：带图时问题涉及经典形态，可
+# 调用 search_pattern_images 检索要点；参考图已随本轮图片附上时
+# 直接对照判读（颈线/突破/量能确认），禁止仅凭名称臆断形态成立。
+AI_PATTERN_HINT = (
+    "\n【形态参考图】用户问题涉及经典形态（头肩/双重或三重顶底/三角形/"
+    "旗形三角旗/楔形/矩形/圆弧/V形/扩散等）时，先调用 "
+    "search_pattern_images 获取判读要点；本轮已附经典形态参考图时，"
+    "直接对照当前K线图逐项核对（颈线位置、突破确认、量能配合、"
+    "目标位量度），形态不成立要直说，不要仅凭名称臆断。")
+
 # 风险偏好 → AI 行为约束（v6.1.7 热修②）。
 # 档次排序：保守 < 稳健 < 激进（v6.2.3 起三档）。
 # 目的：AI 结论必须随所选风险偏好变化，不再一律"等趋势企稳再观望"。
@@ -18526,7 +18536,8 @@ def ai_date_context():
 def ai_system_prompt(mode=""):
     """AI 系统提示词 = 通用分析要求 + 风险偏好约束 + 日期锚 + 画线硬性要求。"""
     return (AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + "\n"
-            + ai_date_context() + AI_DRAW_SYSTEM_HINT + AI_HEDGE_HINT)
+            + ai_date_context() + AI_DRAW_SYSTEM_HINT + AI_HEDGE_HINT
+            + AI_PATTERN_HINT)
 
 AI_CACHE_MAX = 24          # 单股缓存对话条数上限（含首条数据上下文）
 
@@ -20906,6 +20917,82 @@ def rag_search(query, top_k=5):
             for s, i in scores[:top_k]]
 
 
+# ============ 图片 RAG（经典形态参考图 → 多模态附件，v7.5.69） ============
+_IMG_RAG_CACHE = {"sig": None, "items": []}
+
+
+def _pattern_index():
+    """形态图索引（knowledge/images/index.json，mtime 缓存）。"""
+    p = os.path.join(_RAG_ROOT, "knowledge", "images", "index.json")
+    try:
+        sig = (p, os.path.getmtime(p))
+    except OSError:
+        return []
+    if _IMG_RAG_CACHE.get("sig") == sig:
+        return _IMG_RAG_CACHE["items"]
+    try:
+        with open(p, encoding="utf-8") as f:
+            items = (json.load(f).get("items") or [])
+    except Exception:
+        items = []
+    _IMG_RAG_CACHE.update(sig=sig, items=items)
+    return items
+
+
+def _pattern_image_search(query, top_k=2):
+    """经典形态参考图检索：问题文本 → 最相关形态图（[{...,path,score}]）。
+
+    评分：标题/关键词直接命中加权 + 词法相关度（_ai_srch_score）；
+    只返回本地文件确实存在的条目（图缺失自动跳过）。"""
+    q = str(query or "")
+    if not q.strip():
+        return []
+    ql = q.lower()
+    hits = []
+    for it in _pattern_index():
+        title = it.get("title") or ""
+        score = 0.0
+        if title and title in q:
+            score += 3.0
+        for kw in it.get("keywords") or []:
+            if kw and kw.lower() in ql:
+                score += 2.0
+        score += _ai_srch_score(
+            q, " ".join([title] + list(it.get("keywords") or [])
+                        + [it.get("desc") or ""]))
+        if score < 1.0:      # 弱词法命中（无标题/关键词命中）不进附件
+            continue
+        fpath = os.path.join(_RAG_ROOT, "knowledge", "images",
+                             it.get("file") or "")
+        if os.path.isfile(fpath):
+            hits.append({**it, "path": fpath, "score": round(score, 3)})
+    hits.sort(key=lambda x: -x["score"])
+    return hits[:max(1, min(int(top_k or 2), 4))]
+
+
+def _ai_tool_pattern_images(ctx, args):
+    """图片 RAG 工具：按问题检索经典形态要点。带图开启时对应参考图
+    已附在对话开头（由 _chat 组装多图消息），本工具只回文本要点。"""
+    q = str((args or {}).get("query") or "").strip()
+    if not q:
+        return "请提供形态问题或关键词 query。"
+    try:
+        hits = _pattern_image_search(
+            q, _ai_tool_int((args or {}).get("top_k"), 2, 1, 4))
+    except Exception as e:
+        return f"图片检索失败：{e}"
+    if not hits:
+        return ("图片RAG未检索到匹配的经典形态（可换关键词，"
+                "如头肩顶/双重底/三角形/旗形）。")
+    out = [f"经典形态参考图检索「{q}」命中 {len(hits)} 个："]
+    for h in hits:
+        out.append(f"· {h.get('title')}：{h.get('desc')}")
+    out.append("注：带图开启时对应参考图已附在对话开头的图片中，请对照"
+               "当前K线图判读形态是否成立（见颈线/突破/量能确认）；"
+               "未附图时仅按上述要点文字判断。")
+    return "\n".join(out)
+
+
 def _ai_tool_knowledge(ctx, args):
     """本地知识库 RAG 工具：检索交易知识库（道氏/价格行为/K线/趋势/量价/
     威科夫/风险仓位/宽度板块/心理/回测验证/对冲与套期保值，源自经典书籍与公开文章的
@@ -20944,6 +21031,7 @@ _AI_TOOL_FUNCS = {
     "get_strategy": _ai_tool_strategy,
     "search_news": _ai_tool_news,
     "search_knowledge": _ai_tool_knowledge,
+    "search_pattern_images": _ai_tool_pattern_images,
     "get_external_env": _ai_tool_external,
     "get_etf_constituents": _ai_tool_etf,
     "get_user_drawings": _ai_tool_user_lines,
@@ -21077,6 +21165,18 @@ def ai_tool_specs():
                 "top_k": {"type": "integer", "description": "返回段数，1-10",
                           "default": 5}}}}},
         {"type": "function", "function": {
+            "name": "search_pattern_images",
+            "description": "检索经典形态参考图（头肩顶/底、双重与三重顶底、"
+                           "三角旗形、楔形、矩形、圆弧、V形、扩散、管道等"
+                           "标准形态示意图）。当用户问当前走势像什么形态、"
+                           "或要求对照经典形态判读时调用；带图开启时参考图"
+                           "已附在对话开头图片中，本工具返回形态判读要点。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string",
+                          "description": "形态问题或关键词，≤128字"},
+                "top_k": {"type": "integer", "description": "返回个数，1-4",
+                          "default": 2}}}}},
+        {"type": "function", "function": {
             "name": "get_external_env",
             "description": "查询外部宏观/地缘环境（黄金/原油/美股/港股/A股/美元/"
                            "美债/特朗普/关税/美联储等），多引擎联网检索（必应/"
@@ -21208,13 +21308,23 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     if image_png:
         try:
             import base64 as _b64
-            _uri = "data:image/png;base64," + _b64.b64encode(
-                image_png).decode("ascii")
-            msgs.insert(1, {"role": "user", "content": [
-                {"type": "text",
-                 "text": "这是当前标的最近K线图（含 MA5/20/60 与成交量），"
-                         "请结合图形判断形态、支撑压力与量价关系。"},
-                {"type": "image_url", "image_url": {"url": _uri}}]})
+            # image_png 可为 bytes（旧调用）或 [(标签, bytes), ...]
+            # （v7.5.69 图片 RAG：当前K线图 + 经典形态参考图）
+            if isinstance(image_png, (bytes, bytearray)):
+                _imgs = [("这是当前标的最近K线图（含 MA5/20/60 与成交量），"
+                          "请结合图形判断形态、支撑压力与量价关系。",
+                          bytes(image_png))]
+            else:
+                _imgs = [(str(_lab), bytes(_b))
+                         for _lab, _b in image_png if _b]
+            _parts = []
+            for _lab, _b in _imgs:
+                _parts.append({"type": "text", "text": _lab})
+                _parts.append({"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,"
+                           + _b64.b64encode(_b).decode("ascii")}})
+            if _parts:
+                msgs.insert(1, {"role": "user", "content": _parts})
         except Exception:
             log.exception("K线图片附加失败(忽略)")
     last = ""

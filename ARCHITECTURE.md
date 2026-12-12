@@ -1329,6 +1329,13 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
     配对；`AI_HEDGE_HINT` 注入系统提示：持仓风险/下跌保护/相关
     其他股问题时顺带提醒对冲工具（股指按 β 定手数、保护性认沽、
     板块配对看 ρ/R²）与基差/展期代价。
+- **图片 RAG（v7.5.69）**：`knowledge/images/` 存自带画线指导 PDF
+  提取的 16 张标准形态示意图 + `index.json`（形态名/关键词/判读
+  要点）；`_pattern_image_search` 按问题检索（标题/关键词加权 +
+  词法，<1.0 弱命中不进附件）；AI 侧栏带图时命中参考图随当前
+  K 线图以多图消息发给多模态模型（`_deepseek_chat_tools` 的
+  `image_png` 扩为多图列表，旧单 bytes 调用兼容），另有
+  `search_pattern_images` 文本工具与系统提示【形态参考图】段。
 - **v7.5.28 TradingView 式交互与全市场盘口**：
   - **手势**：日K滚轮缩放改**光标锚定**（`_on_wheel` 按鼠标下K线绝对索引
     反算 `view_pan`，缩放时该K线保持原位）；键盘 ←/→ 平移 ±5、↑/↓/+/-
@@ -1861,6 +1868,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.69**<br>（2026-12-12） | **图片 RAG（经典形态参考图）**：自带《金融市场技术分析》PDF 提取 16 张标准形态图入 `knowledge/images/`+`index.json`；`_pattern_image_search` 检索（标题/关键词加权+词法，弱命中过滤）；AI 侧栏带图时参考图随 K 线图多图附件发多模态模型对照判读，`search_pattern_images` 工具 + 提示【形态参考图】段；3.9 节同步，`APP_VERSION=7.5.69`，CLI 重新生成 |
 | **v7.5.68**<br>（2026-12-12） | **全量历史箱体扫描补齐**：`_detect_zones` 方法 5 全窗扫描（固定窗口 20~180 根、5%/95% 分位箱边、三等分覆盖≥60%、中线穿越≥3、双边独立触及波次≥2、收盘含纳≥80%、宽≤25%），不再依赖现价水平位，上限 12 个与 GUI 同步（歌尔 6 箱连续覆盖 2025-04→2026-12）；3.17 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.68`，CLI 重新生成 |
 | **v7.5.67**<br>（2026-12-12） | **对冲知识库 + 提示词提醒 + 分钟画线修复 + 嵌套箱体**：①`knowledge/18_hedging.md` 改写自 Hull《期权、期货及其他衍生产品》/Hull & White/Johnson·Ederington/中信套保专题/中金所办法（基差、最小方差对冲比、交叉对冲、四原则、股指与期权实务、MV Delta、MG 流动性教训），RAG 同义扩展加对冲词条；②`AI_HEDGE_HINT` 注入系统提示（持仓风险/相关其他股时提醒对冲工具与代价）；③加密 5 分画线根因修复（tick/分钟刷新在拖拽中不再整图重绘）+ 分钟自适应精度/密 bars 自由 x + 存档 `.bak`；④箱体去重阈值 0.35→0.7 保留嵌套小箱；3.9/3.13/3.17 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.67`，CLI 重新生成 |
 | **v7.5.66**<br>（2026-12-12） | **sm703 自带 + 拉起修复 + 全量历史箱体**：①权重拷入 `models/sm703/` 本机自带（1.1GB 超 GitHub 100MB 不入 git，`*.gguf`/`/models/` gitignore），`tools/setup_sm703.py`+`tools/Modelfile.sm703` 一键导入 Ollama 验证；②修冷缓存竞态（`_ai_route_for_model` 空缓存同步补拉再路由）+ thinking 参数按目标接口门控 + reasoning/reasoning_content 双读，实测冷路由命中本地 Ollama、聊天正常；③`_detect_zones` 方法 4 全量历史箱体（收盘含纳切段，段长≥20/含纳≥85%/双边触及≥2），去重改价位+时间双重叠、`_AI_MAX_ZONES` 1→8 与 GUI 同步，预览即带箱体；3.9/3.17 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.66`，CLI 重新生成 |

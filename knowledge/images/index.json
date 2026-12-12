@@ -1,0 +1,21 @@
+{
+ "source": "自带《金融市场技术分析》画线指导 PDF 内嵌示意图（项目自绘标准形态图，760x330）",
+ "items": [
+  {"file": "trendline_up_Uptrend.png", "title": "上升趋势线", "keywords": ["趋势线", "上升趋势", "支撑线", "trendline", "上行趋势线"], "desc": "连接依次抬高的波段低点的支撑线，价格沿其上方运行；收盘跌破趋势线是趋势转弱的第一信号。"},
+  {"file": "channel_up_UprisingChannel.png", "title": "上升管道", "keywords": ["管道", "通道", "平行通道", "上升通道", "价格通道", "channel"], "desc": "趋势线与平行管道线构成的价格通道；价格在通道内运行，触上轨常回落、触下轨常反弹，出通道按原趋势方向延续。"},
+  {"file": "hs_top.png", "title": "头肩顶", "keywords": ["头肩顶", "头肩", "head and shoulders", "HS top"], "desc": "左肩—头部更高—右肩依次出现，跌破颈线确认反转；量能右肩常递减，量度目标约等于颈线减去头高。"},
+  {"file": "hs_bottom.png", "title": "头肩底", "keywords": ["头肩底", "头肩", "反转底部", "head and shoulders bottom"], "desc": "头肩顶的镜像底部形态，向上突破颈线确认反转，右肩量能放大时更可靠。"},
+  {"file": "triple_top_bottom.png", "title": "三重顶与三重底", "keywords": ["三重顶", "三重底", "三重", "triple top", "triple bottom"], "desc": "三次冲高或探低后突破颈线反转，中间波动形成两段回调/反弹；突破方向决定新趋势。"},
+  {"file": "double_top_bottom.png", "title": "双重顶与双重底", "keywords": ["双重顶", "双重底", "M顶", "W底", "双顶", "双底", "double top", "double bottom"], "desc": "M顶/W底：两次近同高/低点，中间回落或反弹不破极值，颈线被突破时确认反转。"},
+  {"file": "rounding_top_bottom.png", "title": "圆顶与圆底", "keywords": ["圆顶", "圆底", "圆弧顶", "圆弧底", "碗型", "saucer", "rounding"], "desc": "价格以圆弧平滑见顶或见底，无尖锐极值、耗时较长，多为大级别筑顶或筑底。"},
+  {"file": "v_shape.png", "title": "V形底与倒V形顶", "keywords": ["V形", "V型", "尖底", "尖顶", "倒V", "v shape"], "desc": "急速反转无整理过程，常伴放量；右侧须放量站稳才算确认，失败率偏高。"},
+  {"file": "triangle_sym.png", "title": "对称三角形", "keywords": ["对称三角形", "三角形收敛", "收敛三角形", "symmetrical triangle"], "desc": "上下趋势线收敛、波动区间逐步收窄，突破方向决定后续趋势，多为中继形态。"},
+  {"file": "triangle_asc.png", "title": "上升三角形", "keywords": ["上升三角形", "ascending triangle"], "desc": "上轨水平压制、下轨逐级抬升，买方力量渐强；未破上轨前偏多，向上突破概率较大。"},
+  {"file": "triangle_desc.png", "title": "下降三角形", "keywords": ["下降三角形", "descending triangle"], "desc": "下轨水平支撑、上轨逐级下压，卖方力量渐强，向下破位概率较大。"},
+  {"file": "megaphone.png", "title": "扩散形态（喇叭形）", "keywords": ["扩散形态", "喇叭形", "扩散", "megaphone", "expanding"], "desc": "波动逐步放大、上下沿发散，多见于顶部派发区；方向性差、假突破多。"},
+  {"file": "flag_pennant.png", "title": "旗形与三角旗形", "keywords": ["旗形", "三角旗", "三角旗形", "pennant", "flag", "中继形态"], "desc": "急涨或急跌后小幅逆趋势整理（旗形为平行通道、三角旗为收敛），沿原趋势方向突破即中继延续。"},
+  {"file": "wedge.png", "title": "楔形", "keywords": ["楔形", "上升楔形", "下降楔形", "wedge"], "desc": "上升楔形（看跌）与下降楔形（看涨）是逆趋势收敛形态，突破方向与斜率相反，需警惕趋势衰竭。"},
+  {"file": "rectangle.png", "title": "矩形整理", "keywords": ["矩形", "箱体", "横盘整理", "rectangle", "box", "盘整"], "desc": "上下水平边反复受阻/支撑的横盘整理，突破哪条边沿原趋势延续；假突破多，须收盘确认。"},
+  {"file": "hs_continuation.png", "title": "持续头肩形", "keywords": ["持续头肩", "中继头肩", "头肩中继", "continuation"], "desc": "趋势中途出现的类头肩小形态，颈线顺着原趋势倾斜，多为中继整理而非反转。"}
+ ]
+}
