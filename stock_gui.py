@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 对冲知识库+分钟画线修复+嵌套箱体）
-APP_VERSION = "7.5.67"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 全量历史箱体扫描补齐）
+APP_VERSION = "7.5.68"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -30758,7 +30758,7 @@ class App:
                                         "Microsoft YaHei") + 6
 
         # ---- 区间：淡点阵 + 顶部标签（文字用亮色 FG_MAIN） ----
-        for z in zones[:8]:
+        for z in zones[:12]:
             try:
                 ia = didx.get((z.get("a") or {}).get("date"))
                 ib = didx.get((z.get("b") or {}).get("date"))

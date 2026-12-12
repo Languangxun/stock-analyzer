@@ -43,7 +43,7 @@ _AI_SEG_KINDS = {"trend", "support", "resistance", "channel", "ray"}
 _AI_ZONE_KINDS = {"zone", "channel", "risk", "target"}
 _AI_MAX_LEVELS = 6
 _AI_MAX_SEGS = 5
-_AI_MAX_ZONES = 8
+_AI_MAX_ZONES = 12
 
 
 # ======================== 数据读取 ========================
@@ -1140,6 +1140,97 @@ class AutoLineEngine:
                                   else "震荡箱体"),
                         "kind": "zone",
                     })
+        # 5) 全量历史箱体扫描（v7.5.68）：不依赖现价水平位，对全窗
+        # 固定长度窗口逐个检验"箱形"——三等分覆盖 ≥60% 全幅、中线
+        # 收盘穿越 ≥3 次、上下沿各 ≥2 个独立触及波次、宽 ≤25%。
+        # 检出任意时段的大/小箱体（含早已离开现价区间的历史箱）；
+        # 候选内先按时间重叠 <50% 去重，最终与方法 1~4 一并
+        # 按价位+时间双重叠 >70% 去重（见下方）。
+        _m5 = []
+        for wlen in (20, 30, 45, 60, 90, 120, 180):
+            if self.n < wlen + 2:
+                continue
+            for s0 in range(0, self.n - wlen + 1, 5):
+                e0 = s0 + wlen - 1
+                # 边沿用分位数而非单个极值（v7.5.68）：孤峰 spike 会让
+                # 真箱体的上下沿触及永远只有 1 次、且幅宽虚高；
+                # 5% 分位低点 / 95% 分位高点定义箱边，孤峰在框外可容忍。
+                lo = _pct(self.lows[s0:e0 + 1], 0.05)
+                hi = _pct(self.highs[s0:e0 + 1], 0.95)
+                if hi <= lo or hi / lo - 1 > 0.25:
+                    continue
+                # 收盘含纳 ≥80%（分位边沿内侧，极端收盘可少量溢出）
+                cin = sum(1 for i in range(s0, e0 + 1)
+                          if lo - tol <= self.closes[i] <= hi + tol)
+                if cin / wlen < 0.8:
+                    continue
+                width = hi - lo
+                ok = True
+                for t in range(3):
+                    a3 = s0 + (wlen * t) // 3
+                    b3 = s0 + (wlen * (t + 1)) // 3 - 1
+                    if b3 < a3:
+                        b3 = a3
+                    seg_w = (max(self.highs[a3:b3 + 1])
+                             - min(self.lows[a3:b3 + 1]))
+                    if seg_w < 0.6 * width:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                mid = 0.5 * (lo + hi)
+                cross = 0
+                prev = 0
+                for i in range(s0, e0 + 1):
+                    sg = ((self.closes[i] > mid)
+                          - (self.closes[i] < mid))
+                    if sg and prev and sg != prev:
+                        cross += 1
+                    if sg:
+                        prev = sg
+                if cross < 3:
+                    continue
+
+                def _eps(vals, edge, is_lo, s0=s0):
+                    cnt, last = 0, -99
+                    for k, v in enumerate(vals, start=s0):
+                        hit = (v <= edge + tol) if is_lo \
+                            else (v >= edge - tol)
+                        if hit and k - last > 5:
+                            cnt += 1
+                            last = k
+                    return cnt
+
+                tl = _eps(self.lows[s0:e0 + 1], lo, True)
+                th = _eps(self.highs[s0:e0 + 1], hi, False)
+                if tl < 2 or th < 2:
+                    continue
+                score = (min(3, tl) + min(3, th) + min(2.0, cross / 3.0)
+                         + min(2.0, wlen / 60.0)
+                         - (hi / lo - 1.0) * 4.0)
+                _m5.append({
+                    "a_idx": s0, "b_idx": e0, "lo": lo, "hi": hi,
+                    "score": score,
+                    "label": ("历史箱体" if wlen >= 60 else "震荡箱体"),
+                    "kind": "zone",
+                })
+        _m5.sort(key=lambda z: z["score"], reverse=True)
+        _kept5 = []
+        for z in _m5:
+            dup = False
+            for y in _kept5:
+                ilo = max(z["a_idx"], y["a_idx"])
+                ihi = min(z["b_idx"], y["b_idx"])
+                if ihi <= ilo:
+                    continue
+                ov = (ihi - ilo) / max(1, min(z["b_idx"] - z["a_idx"],
+                                              y["b_idx"] - y["a_idx"]))
+                if ov >= 0.5:
+                    dup = True
+                    break
+            if not dup:
+                _kept5.append(z)
+        zones.extend(_kept5)
         zones.sort(key=lambda x: x["score"], reverse=True)
         out = []
         for z in zones:
