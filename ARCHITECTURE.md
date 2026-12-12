@@ -1336,6 +1336,15 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
   K 线图以多图消息发给多模态模型（`_deepseek_chat_tools` 的
   `image_png` 扩为多图列表，旧单 bytes 调用兼容），另有
   `search_pattern_images` 文本工具与系统提示【形态参考图】段。
+- **看图模型回退 + 本地放开（v7.5.70）**：`_model_supports_vision`
+  判定主模型原生视觉（DeepSeek 官方/文本模型为否，gpt-4o/claude/
+  gemini/qwen-vl 等为是）；无视觉时 `_vision_describe_images` 调
+  本地微型视觉模型（ini `[ai] vision_model` 默认 qwen2.5vl:3b，
+  经 Ollama 提供者或 localhost 直连）把 K 线图+形态参考图读成
+  中文结论注入 msgs[1]，图片不直发文本模型，失败回退纯文本并状态
+  提示。路由到 localhost 的请求自动 max_tokens=8192 且温度≤0.2
+  （sm703 长 reasoning 不被默认上限截断）；Modelfile num_ctx
+  2048→8192。带图工具轮未调 draw_lines 时自动补一轮强制画线。
 - **v7.5.28 TradingView 式交互与全市场盘口**：
   - **手势**：日K滚轮缩放改**光标锚定**（`_on_wheel` 按鼠标下K线绝对索引
     反算 `view_pan`，缩放时该K线保持原位）；键盘 ←/→ 平移 ±5、↑/↓/+/-
@@ -1868,6 +1877,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.70**<br>（2026-12-12） | **微型看图模型 + sm703 放开输出与必画线**：主模型无原生视觉时由本地视觉小模型（默认 qwen2.5vl:3b）读图转文字再注入文本主模型（失败回退纯文本+状态提示）；本地路由自动 max_tokens=8192/温度≤0.2，Modelfile num_ctx 2048→8192；带图工具轮漏调 draw_lines 自动补一轮强制重试；3.9 节同步，`APP_VERSION=7.5.70`，CLI 重新生成 |
 | **v7.5.69**<br>（2026-12-12） | **图片 RAG（经典形态参考图）**：自带《金融市场技术分析》PDF 提取 16 张标准形态图入 `knowledge/images/`+`index.json`；`_pattern_image_search` 检索（标题/关键词加权+词法，弱命中过滤）；AI 侧栏带图时参考图随 K 线图多图附件发多模态模型对照判读，`search_pattern_images` 工具 + 提示【形态参考图】段；3.9 节同步，`APP_VERSION=7.5.69`，CLI 重新生成 |
 | **v7.5.68**<br>（2026-12-12） | **全量历史箱体扫描补齐**：`_detect_zones` 方法 5 全窗扫描（固定窗口 20~180 根、5%/95% 分位箱边、三等分覆盖≥60%、中线穿越≥3、双边独立触及波次≥2、收盘含纳≥80%、宽≤25%），不再依赖现价水平位，上限 12 个与 GUI 同步（歌尔 6 箱连续覆盖 2025-04→2026-12）；3.17 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.68`，CLI 重新生成 |
 | **v7.5.67**<br>（2026-12-12） | **对冲知识库 + 提示词提醒 + 分钟画线修复 + 嵌套箱体**：①`knowledge/18_hedging.md` 改写自 Hull《期权、期货及其他衍生产品》/Hull & White/Johnson·Ederington/中信套保专题/中金所办法（基差、最小方差对冲比、交叉对冲、四原则、股指与期权实务、MV Delta、MG 流动性教训），RAG 同义扩展加对冲词条；②`AI_HEDGE_HINT` 注入系统提示（持仓风险/相关其他股时提醒对冲工具与代价）；③加密 5 分画线根因修复（tick/分钟刷新在拖拽中不再整图重绘）+ 分钟自适应精度/密 bars 自由 x + 存档 `.bak`；④箱体去重阈值 0.35→0.7 保留嵌套小箱；3.9/3.13/3.17 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.67`，CLI 重新生成 |

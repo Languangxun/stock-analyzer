@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 图片RAG经典形态参考图）
-APP_VERSION = "7.5.69"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 微型看图模型+sm703放开输出与画线重试）
+APP_VERSION = "7.5.70"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -19453,6 +19453,11 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
         "temperature": 0.3,
     }
     payload.update(_ai_thinking_params(thinking, effort, base_url=_rb))
+    if "localhost" in _rb or "127.0.0.1" in _rb:
+        # 本地模型放开输出（v7.5.70）：本地不限 token，小模型推理链长，
+        # 默认截断会只剩 reasoning、正文被饿死（sm703 实测）。
+        payload["max_tokens"] = 4096
+        payload["temperature"] = min(payload.get("temperature", 0.3), 0.2)
     d = _ai_chat_json(payload, (_rk or api_key) if _routed else api_key,
                       timeout, session=session,
                       base_url=_rb if _routed else "")
@@ -19787,7 +19792,8 @@ def parse_ai_lines_obj(d, lo, hi):
                                                        e.get("y")))))
         if px is None or not (lo <= px <= hi):
             continue
-        kind = _ai_norm_kind(e.get("kind") or e.get("label") or e.get("name"),
+        kind = _ai_norm_kind(e.get("kind") or e.get("type")
+                             or e.get("label") or e.get("name"),
                              _AI_LINE_KINDS, "support")
         lab = str(e.get("label") or e.get("text") or e.get("name")
                   or _AI_KIND_LABEL.get(kind, "线"))[:10]
@@ -19809,7 +19815,8 @@ def parse_ai_lines_obj(d, lo, hi):
             continue
         if not (lo <= pa <= hi and lo <= pb <= hi):
             continue
-        kind = _ai_norm_kind(s.get("kind") or s.get("label") or s.get("name"),
+        kind = _ai_norm_kind(s.get("kind") or s.get("type")
+                             or s.get("label") or s.get("name"),
                              _AI_SEG_KINDS, "trend")
         lab = str(s.get("label") or s.get("text") or s.get("name")
                   or _AI_KIND_LABEL.get(kind, "趋势线"))[:10]
@@ -21432,6 +21439,81 @@ def ai_tool_call(ctx, name, args):
         return _ai_tool_json({"error": f"{type(e).__name__}: {e}"[:300]})
 
 
+def _ai_vision_model():
+    """本地微型看图模型名（ini [ai] vision_model，默认 qwen2.5vl:3b）。
+
+    供没有多模态的主模型（如 DeepSeek 官方文本模型）看图：官方版
+    默认主模型纯文本，带图时先由本地小视觉模型读图转文字（v7.5.70）。"""
+    return (_ai_ini_get("ai", "vision_model", "qwen2.5vl:3b")
+            or "qwen2.5vl:3b").strip()
+
+
+def _ai_vision_base():
+    """看图模型接口：优先已配置的本地 Ollama 提供者，否则直连本机。"""
+    for p in AI_PROVIDERS:
+        b = (p.get("base_url") or "").lower()
+        if "11434" in b or "localhost" in b or "127.0.0.1" in b:
+            return (_normalize_ai_base(p["base_url"]),
+                    (p.get("api_key") or "").strip())
+    return "http://localhost:11434/v1", ""
+
+
+_VISION_MODEL_HINTS = ("gpt-4o", "gpt-5", "claude", "gemini", "qwen-vl",
+                       "qwen2.5-vl", "qwen3-vl", "glm-4v", "llava",
+                       "moondream", "minicpm-v", "vision")
+
+
+def _model_supports_vision(model, base_url=""):
+    """主模型是否原生支持图片输入（DeepSeek 官方文本模型不支持）。"""
+    b = (base_url or "").lower()
+    m = (model or "").lower()
+    if "api.deepseek.com" in b or m.startswith("deepseek"):
+        return False
+    return any(h in m for h in _VISION_MODEL_HINTS)
+
+
+def _vision_describe_images(images, question="", timeout=180):
+    """微型看图模型读图：[(标签, png_bytes)] → (中文读图结论, 错误)。
+
+    本地 Ollama 视觉模型（默认 qwen2.5vl:3b）读当前K线图 + 经典形态
+    参考图，输出结构化文字结论供纯文本主模型使用；失败返回 ("", 原因)。"""
+    import base64 as _b64
+    vm = _ai_vision_model()
+    base, key = _ai_vision_base()
+    _instr = ("你是看图助手。依次查看图片：第一张是当前K线图（含 "
+              "MA5/20/60 与成交量），其后是经典形态参考图。用中文逐项"
+              "描述第一张图：1)整体趋势与结构 2)出现的经典形态及颈线/"
+              "突破是否成立 3)支撑压力位（大致价位）4)量价配合 "
+              "5)明显异常点。参考形态图只作对照样式，不要把参考图"
+              "本身当成当前走势。只描述图上可见事实，简洁分条，"
+              "不做买卖结论。")
+    if question:
+        _instr += f"\n用户问题：{question}"
+    parts = [{"type": "text", "text": _instr}]
+    for lab, bts in images or []:
+        if not bts:
+            continue
+        parts.append({"type": "text", "text": str(lab)})
+        parts.append({"type": "image_url", "image_url": {
+            "url": "data:image/png;base64,"
+                   + _b64.b64encode(bytes(bts)).decode("ascii")}})
+    if len(parts) < 3:
+        return "", "无可用图片"
+    payload = {"model": vm,
+               "messages": [{"role": "user", "content": parts}],
+               "temperature": 0.2, "max_tokens": 1500}
+    try:
+        d = _ai_http_json(_ai_chat_url(base), payload, key, timeout)
+    except Exception as e:
+        return "", f"{type(e).__name__}: {str(e)[:140]}"
+    try:
+        msg = d["choices"][0]["message"]
+        txt = (msg.get("content") or msg.get("reasoning") or "").strip()
+        return txt, ("" if txt else "看图模型返回空内容")
+    except Exception:
+        return "", "看图模型返回格式异常"
+
+
 def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          timeout=120, session="", system=None,
                          max_rounds=8, on_event=None, usage_sink=None,
@@ -21471,6 +21553,11 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         except Exception:
             log.exception("K线图片附加失败(忽略)")
     last = ""
+    _drew = False
+    _draw_retried = False
+    # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）
+    _vision_ctx = bool(image_png) or any(
+        "看图模型读图结果" in str(m.get("content") or "") for m in msgs)
     for rnd in range(max_rounds):
         if on_event:
             on_event("round", str(rnd + 1))
@@ -21482,6 +21569,11 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             "temperature": 0.3,
         }
         payload.update(_ai_thinking_params(thinking, effort, base_url=_rb))
+        if "localhost" in _rb or "127.0.0.1" in _rb:
+            # 本地模型放开输出（v7.5.70）：同 _deepseek_chat。
+            payload["max_tokens"] = 4096
+            payload["temperature"] = min(
+                payload.get("temperature", 0.3), 0.2)
         d = _ai_chat_json(payload, _key, timeout, session=session,
                           base_url=_base)
         if _AI_LAST_FALLBACK and on_event:
@@ -21505,6 +21597,20 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         if on_event and reasoning:
             on_event("reasoning", reasoning)
         if not calls:
+            if _vision_ctx and not _drew and not _draw_retried:
+                # 带图分析必须画线（v7.5.70）：小模型（sm703）常只写文字
+                # 不调 draw_lines——补一轮强制指令再给一次机会。
+                _draw_retried = True
+                msgs.append({"role": "assistant", "content": content})
+                msgs.append({"role": "user", "content":
+                             "【画线未完成】上一轮没有完成画线。"
+                             "本轮必须完成画线：优先调用 draw_lines "
+                             "工具（至少 1 条水平价位 lines + 1 条斜线 "
+                             "segs，价位与日期取当前K线图可见范围）；"
+                             "不便调用工具时，在正文末尾输出 "
+                             "```ai-lines 代码块（同样含 lines/segs "
+                             "JSON）。画完再用一句话收尾，不要只写文字分析。"})
+                continue
             return content, reasoning
         asst = {"role": "assistant", "content": content,
                 "tool_calls": calls}
@@ -21518,6 +21624,8 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         for tc in calls:
             fn = tc.get("function") or {}
             name = fn.get("name") or ""
+            if name == "draw_lines":
+                _drew = True
             cid = tc.get("id") or name
             try:
                 targs = json.loads(fn.get("arguments") or "{}")
@@ -36958,6 +37066,31 @@ class AIAgent:
                                 except OSError:
                                     pass
                             _img = _imgs
+                        # 主模型无视觉（官方版 DeepSeek 等纯文本模型）→
+                        # 微型看图模型先读图转文字，图片不直发（v7.5.70）
+                        _rb2, _rk2, _rm2, _routed2 = _ai_route_for_model(
+                            self.model or AI_MODEL)
+                        if not _model_supports_vision(_rm2, _rb2):
+                            _imgs2 = _img if isinstance(_img, list) else [
+                                ("这是当前标的最近K线图", _img)]
+                            self._set_status(
+                                "主模型无视觉，微型看图模型解析中…")
+                            _desc, _verr = _vision_describe_images(
+                                _imgs2, _q)
+                            _img = None
+                            if _desc:
+                                msgs.insert(1, {
+                                    "role": "user", "content":
+                                    "【看图模型读图结果】\n" + _desc})
+                                self._set_status("深度思考中…")
+                            elif "not found" in _verr or "404" in _verr:
+                                self._set_status(
+                                    f"看图模型 {_ai_vision_model()} "
+                                    f"未安装（ollama pull "
+                                    f"{_ai_vision_model()}），纯文本分析")
+                            else:
+                                self._set_status(
+                                    "看图模型调用失败，纯文本分析")
             except Exception:
                 _img = None
             text, reasoning = _deepseek_chat_tools(

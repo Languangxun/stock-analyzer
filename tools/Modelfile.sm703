@@ -10,7 +10,7 @@ SYSTEM """你是专业量化交易分析师。直接输出严格 JSON，禁止�
 
 PARAMETER temperature 0
 PARAMETER top_p 0.9
-PARAMETER num_ctx 2048
+PARAMETER num_ctx 8192
 PARAMETER stop "<｜end▁of▁sentence｜>"
 
 # MX350 2GB 若 OOM，取消下面一行注释，强制 CPU 推理（会慢一些）：
