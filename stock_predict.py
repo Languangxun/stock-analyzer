@@ -190,8 +190,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 A/H溢价消融候选）
-APP_VERSION = "7.5.71"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 标签页关闭修复+画线重试补强）
+APP_VERSION = "7.5.72"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21561,9 +21561,19 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     last = ""
     _drew = False
     _draw_retried = False
-    # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）
+    # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）；
+    # v7.5.72：问题文本明确要求画线/形态/支撑压力时也算预期画线
+    # （转写失败回退纯文本时 ask 仍应触发重试，否则必画场景漏网）。
+    _last_q = ""
+    for _m in reversed(msgs):
+        if _m.get("role") == "user" and isinstance(_m.get("content"), str):
+            _last_q = _m["content"]
+            break
     _vision_ctx = bool(image_png) or any(
-        "看图模型读图结果" in str(m.get("content") or "") for m in msgs)
+        "看图模型读图结果" in str(m.get("content") or "") for m in msgs) \
+        or any(k in _last_q for k in
+               ("画出", "画线", "箱体", "支撑位", "压力位", "趋势线",
+                "头肩", "双重顶", "双重底", "三角形", "楔形", "矩形"))
     for rnd in range(max_rounds):
         if on_event:
             on_event("round", str(rnd + 1))
@@ -21606,7 +21616,23 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             if _vision_ctx and not _drew and not _draw_retried:
                 # 带图分析必须画线（v7.5.70）：小模型（sm703）常只写文字
                 # 不调 draw_lines——补一轮强制指令再给一次机会。
+                # v7.5.72：附上真实可见价格区间，防小模型编造价位被
+                # parse_ai_lines_obj 的量程校验过滤掉（一行不剩）。
                 _draw_retried = True
+                _rng = ""
+                try:
+                    _rows = ((tool_ctx or {}).get("res") or {}).get(
+                        "disp_rows") or []
+                    _cls = [float(r["close"]) for r in _rows[-250:]
+                            if r.get("close")]
+                    if _cls:
+                        _rng = (f"当前可见价格区间约 "
+                                f"{min(_cls):.2f}~{max(_cls):.2f}，"
+                                f"现价 {_cls[-1]:.2f}，价位必须在此区间内。")
+                except Exception:
+                    pass
+                log.warning("工具轮未画线，补一轮强制画线重试 (model=%s)",
+                            _rm)
                 msgs.append({"role": "assistant", "content": content})
                 msgs.append({"role": "user", "content":
                              "【画线未完成】上一轮没有完成画线。"
@@ -21615,7 +21641,8 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                              "segs，价位与日期取当前K线图可见范围）；"
                              "不便调用工具时，在正文末尾输出 "
                              "```ai-lines 代码块（同样含 lines/segs "
-                             "JSON）。画完再用一句话收尾，不要只写文字分析。"})
+                             "JSON）。" + _rng +
+                             "画完再用一句话收尾，不要只写文字分析。"})
                 continue
             return content, reasoning
         asst = {"role": "assistant", "content": content,

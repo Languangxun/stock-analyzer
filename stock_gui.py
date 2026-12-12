@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 A/H溢价消融候选）
-APP_VERSION = "7.5.71"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 标签页关闭修复+画线重试补强）
+APP_VERSION = "7.5.72"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -21704,9 +21704,19 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     last = ""
     _drew = False
     _draw_retried = False
-    # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）
+    # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）；
+    # v7.5.72：问题文本明确要求画线/形态/支撑压力时也算预期画线
+    # （转写失败回退纯文本时 ask 仍应触发重试，否则必画场景漏网）。
+    _last_q = ""
+    for _m in reversed(msgs):
+        if _m.get("role") == "user" and isinstance(_m.get("content"), str):
+            _last_q = _m["content"]
+            break
     _vision_ctx = bool(image_png) or any(
-        "看图模型读图结果" in str(m.get("content") or "") for m in msgs)
+        "看图模型读图结果" in str(m.get("content") or "") for m in msgs) \
+        or any(k in _last_q for k in
+               ("画出", "画线", "箱体", "支撑位", "压力位", "趋势线",
+                "头肩", "双重顶", "双重底", "三角形", "楔形", "矩形"))
     for rnd in range(max_rounds):
         if on_event:
             on_event("round", str(rnd + 1))
@@ -21749,7 +21759,23 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
             if _vision_ctx and not _drew and not _draw_retried:
                 # 带图分析必须画线（v7.5.70）：小模型（sm703）常只写文字
                 # 不调 draw_lines——补一轮强制指令再给一次机会。
+                # v7.5.72：附上真实可见价格区间，防小模型编造价位被
+                # parse_ai_lines_obj 的量程校验过滤掉（一行不剩）。
                 _draw_retried = True
+                _rng = ""
+                try:
+                    _rows = ((tool_ctx or {}).get("res") or {}).get(
+                        "disp_rows") or []
+                    _cls = [float(r["close"]) for r in _rows[-250:]
+                            if r.get("close")]
+                    if _cls:
+                        _rng = (f"当前可见价格区间约 "
+                                f"{min(_cls):.2f}~{max(_cls):.2f}，"
+                                f"现价 {_cls[-1]:.2f}，价位必须在此区间内。")
+                except Exception:
+                    pass
+                log.warning("工具轮未画线，补一轮强制画线重试 (model=%s)",
+                            _rm)
                 msgs.append({"role": "assistant", "content": content})
                 msgs.append({"role": "user", "content":
                              "【画线未完成】上一轮没有完成画线。"
@@ -21758,7 +21784,8 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                              "segs，价位与日期取当前K线图可见范围）；"
                              "不便调用工具时，在正文末尾输出 "
                              "```ai-lines 代码块（同样含 lines/segs "
-                             "JSON）。画完再用一句话收尾，不要只写文字分析。"})
+                             "JSON）。" + _rng +
+                             "画完再用一句话收尾，不要只写文字分析。"})
                 continue
             return content, reasoning
         asst = {"role": "assistant", "content": content,
@@ -28798,6 +28825,37 @@ class App:
             except Exception:
                 pass
 
+    def _ensure_sashes(self):
+        """确保图表分隔条存活并返回 (s1, s2)。
+
+        v7.5.72：关掉含原始首 pane 的标签页会连带销毁旧 sash
+        （它们建在首 pane 帧内），后续 _layout_panes 在 s1.grid()
+        抛 TclError 中断、标签条永远不重建——即「标签页关不掉」。
+        检测到销毁则在当前活动标签首 pane 帧内重建（行 1/3）。"""
+        def _alive(w):
+            try:
+                return w is not None and w.winfo_exists()
+            except Exception:
+                return False
+
+        try:
+            _pane0 = self.panes[0] if self.panes else None
+        except Exception:
+            _pane0 = None
+        # _make_pane 的帧是 pack(hdr)+pack(inner)、画布在 inner 里 grid
+        # 管理；旧首 pane 无 inner、画布直接在帧内 grid。选 grid 容器。
+        _pf = ((_pane0 or {}).get("_pane_inner")
+               or (_pane0 or {}).get("_pane_frame"))
+        if _pf is not None:
+            if not _alive(getattr(self, "_sash_v1", None)):
+                self._sash_v1 = self._make_sash(_pf, "v", 0)
+                self._sash_v1.grid(row=1, column=0, sticky="ew")
+            if not _alive(getattr(self, "_sash_v2", None)):
+                self._sash_v2 = self._make_sash(_pf, "v", 1)
+                self._sash_v2.grid(row=3, column=0, sticky="ew")
+        return (getattr(self, "_sash_v1", None),
+                getattr(self, "_sash_v2", None))
+
     def _layout_panes(self):
         for tab in self.tabs:
             for p in tab["panes"]:
@@ -28816,7 +28874,7 @@ class App:
             p["_pane_frame"].grid(row=r, column=c, sticky="nsew",
                                   padx=1, pady=1)
         # 单屏：pane0 恢复 sash 与用户高度；分屏：隐藏 sash 走比例高度
-        s1, s2 = getattr(self, "_sash_v1", None), getattr(self, "_sash_v2", None)
+        s1, s2 = self._ensure_sashes()
         if tab["split"] == 1:
             if s1:
                 s1.grid()
@@ -28832,10 +28890,13 @@ class App:
             self.panes[0]["cv_ind"].configure(
                 height=int(self._panel_w[2]))
         else:
-            if s1:
-                s1.grid_remove()
-            if s2:
-                s2.grid_remove()
+            # sash 已在 _ensure_sashes 里处理存活（可能刚重建在活动 pane）
+            for _s in (s1, s2):
+                try:
+                    if _s is not None and _s.winfo_exists():
+                        _s.grid_remove()
+                except Exception:
+                    pass
             for p in tab["panes"]:
                 self._pane_size(p)
         self._rebuild_tab_bar()
@@ -29081,11 +29142,16 @@ class App:
                 self._cv_owner.pop(cv[1], None)
             p["_pane_frame"].destroy()
         del self.tabs[i]
+        if i < self.tab_idx:
+            self.tab_idx -= 1      # 关活动页之前的页：活动索引跟随左移
         self.tab_idx = min(self.tab_idx, len(self.tabs) - 1)
         self.panes = self.tabs[self.tab_idx]["panes"]
         self.pane_idx = 0
-        self._layout_panes()
+        # 先换活动 pane 属性再布局（v7.5.72）：被关页的 cv_main 已
+        # 销毁，_layout_panes 里的 _row_hw 用 self.cv_main.master
+        # 会抛 bad window path 中断标签条重建（关不掉的另一半根因）。
         self._apply_focus(self.panes[0])
+        self._layout_panes()
         self._save_ini()
 
     def _switch_tab(self, i):
@@ -29511,14 +29577,22 @@ class App:
             self.cv_vol.grid_remove()
             self.cv_ind.grid_remove()
             for _s in ("_sash_v1", "_sash_v2"):
-                getattr(self, _s).grid_remove()
+                _w = getattr(self, _s, None)
+                try:
+                    if _w is not None and _w.winfo_exists():
+                        _w.grid_remove()
+                except Exception:
+                    pass
             for r in (1, 2, 3, 4):
                 self._row_hw(r, 0)
         else:
             self.cv_vol.grid()
             self.cv_ind.grid()
-            self._sash_v1.grid()
-            self._sash_v2.grid()
+            _s1, _s2 = self._ensure_sashes()
+            if _s1:
+                _s1.grid()
+            if _s2:
+                _s2.grid()
             self._row_hw(1, 0)
             self._row_hw(2, self._panel_w[1])
             self._row_hw(3, 0)
@@ -29533,7 +29607,10 @@ class App:
         拖拽 1:1 跟手（纯 weight 只分配剩余空间，拖不动），窗口缩放时
         按 weight 比例伸缩。h=0 即折叠（minsize/weight 全零）。"""
         h = max(0, int(round(h)))
-        self.cv_main.master.grid_rowconfigure(row, minsize=h, weight=h)
+        try:
+            self.cv_main.master.grid_rowconfigure(row, minsize=h, weight=h)
+        except Exception:
+            pass            # cv_main 已销毁（关标签过渡态）时静默跳过
 
     def _make_sash(self, parent, orient, idx):
         """拖拽分隔条：orient=v 调图表高度（idx 0=主/量 1=量/指标），
@@ -37228,16 +37305,20 @@ class AIAgent:
                                 _imgs2, _q)
                             _img = None
                             if _desc:
+                                log.info("看图模型读图完成 (%s, %d字)",
+                                         _ai_vision_model(), len(_desc))
                                 msgs.insert(1, {
                                     "role": "user", "content":
                                     "【看图模型读图结果】\n" + _desc})
                                 self._set_status("深度思考中…")
                             elif "not found" in _verr or "404" in _verr:
+                                log.warning("看图模型未安装: %s", _verr)
                                 self._set_status(
                                     f"看图模型 {_ai_vision_model()} "
                                     f"未安装（ollama pull "
                                     f"{_ai_vision_model()}），纯文本分析")
                             else:
+                                log.warning("看图模型调用失败: %s", _verr)
                                 self._set_status(
                                     "看图模型调用失败，纯文本分析")
             except Exception:

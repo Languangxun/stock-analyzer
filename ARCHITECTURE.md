@@ -1336,6 +1336,13 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
   K 线图以多图消息发给多模态模型（`_deepseek_chat_tools` 的
   `image_png` 扩为多图列表，旧单 bytes 调用兼容），另有
   `search_pattern_images` 文本工具与系统提示【形态参考图】段。
+- **标签页关闭修复（v7.5.72）**：分隔条 sash 建在首 pane 帧内，
+  关该标签页会连带销毁 sash 使 `_layout_panes` 在 grid 处中断、
+  标签条不重建（关不掉）。`_ensure_sashes` 存活自检+在当前 pane 的
+  grid 内层帧重建，`_apply_fold` 同步守卫；`_close_tab` 先换活动
+  pane 属性再布局（已销毁 cv_main 不再被 _row_hw 引用），关活动页
+  之前页时 tab_idx 跟随左移。工具轮画线重试同步放宽触发面（问题
+  含画线/形态关键词）并附真实价格区间防编造价位被量程过滤。
 - **看图模型回退 + 本地放开（v7.5.70）**：`_model_supports_vision`
   判定主模型原生视觉（DeepSeek 官方/文本模型为否，gpt-4o/claude/
   gemini/qwen-vl 等为是）；无视觉时 `_vision_describe_images` 调
@@ -1885,6 +1892,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.72**<br>（2026-12-12） | **标签页关闭修复**：关含首 pane 的标签页会连带销毁其帧内 sash，`_layout_panes` 抛 TclError 中断标签条重建（关不掉）；`_ensure_sashes` 存活自检+grid 内层帧重建、`_close_tab` 先换活动 pane 再布局+索引跟随、 `_apply_fold/_row_hw` 销毁守卫；附带画线重试触发放宽（问题含画线/形态关键词）+真实价格区间注入+describe/重试落日志；`APP_VERSION=7.5.72`，CLI 重新生成 |
 | **v7.5.71**<br>（2026-12-12） | **新增 A/H 溢价消融候选**：`_sig_ah_premium`（溢价=A(CNY)/0.92/H−1 近120观测 z 越±1σ，港股低溢价买入/A股镜像）进 GUI 消融池、信号胜率、主分析与研究 gens；配对由 stocks 名称归一唯一匹配（去括号/尾缀/中国前缀/行业词，优先 hk0xxxx 标准代码破双份），实测 105 对（平安/工行/中移动等），无配对恒空落选；3.8 节同步，`APP_VERSION=7.5.71`，CLI 重新生成 |
 | **v7.5.70**<br>（2026-12-12） | **微型看图模型 + sm703 放开输出与必画线**：主模型无原生视觉时由本地视觉小模型（默认 qwen2.5vl:3b）读图转文字再注入文本主模型（失败回退纯文本+状态提示）；本地路由自动 max_tokens=8192/温度≤0.2，Modelfile num_ctx 2048→8192；带图工具轮漏调 draw_lines 自动补一轮强制重试；3.9 节同步，`APP_VERSION=7.5.70`，CLI 重新生成 |
 | **v7.5.69**<br>（2026-12-12） | **图片 RAG（经典形态参考图）**：自带《金融市场技术分析》PDF 提取 16 张标准形态图入 `knowledge/images/`+`index.json`；`_pattern_image_search` 检索（标题/关键词加权+词法，弱命中过滤）；AI 侧栏带图时参考图随 K 线图多图附件发多模态模型对照判读，`search_pattern_images` 工具 + 提示【形态参考图】段；3.9 节同步，`APP_VERSION=7.5.69`，CLI 重新生成 |
