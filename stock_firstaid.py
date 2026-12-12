@@ -104,7 +104,10 @@ def probe(url_builder, validator, timeout=10):
         url = url_builder()
         if not url:
             return False, "跳过"
-        txt = http_get(url, timeout=timeout)
+        headers = None
+        if isinstance(url, tuple):     # (url, headers)：个别源需专属 Referer
+            url, headers = url
+        txt = http_get(url, timeout=timeout, headers=headers)
         ok = validator(txt)
         return ok, ("数据正常" if ok else "响应无有效数据")
     except Exception as e:
@@ -197,6 +200,38 @@ def v_ths(base):
     return build, check
 
 
+def v_sina_fut_daily():
+    """国内期货日K（v7.5.64）：新浪 getDailyKLine?symbol=RB0（连续合约）。"""
+    def build():
+        return ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php"
+                "/var%20_RB0=/InnerFuturesNewService.getDailyKLine"
+                "?symbol=RB0")
+
+    def check(txt):
+        try:
+            i, j = txt.find("("), txt.rfind(")")
+            bars = json.loads(txt[i + 1:j])
+            return isinstance(bars, list) and len(bars) >= 5 \
+                and RECENT in str(bars[-1].get("d", "")) \
+                and float(bars[-1].get("c") or 0) > 0
+        except Exception:
+            return False
+    return build, check
+
+
+def v_sina_fut_quote():
+    """国内期货报价：新浪 nf_RB0（GBK，日期/价格为 ASCII 数字可直接判活）。"""
+    def build():
+        # hq.sinajs.cn 校验 Referer（与主程序 _order_book_fut 同口径）
+        return ("https://hq.sinajs.cn/list=nf_RB0",
+                {"Referer": "https://finance.sina.com.cn/"})
+
+    def check(txt):
+        return RECENT in txt and len(txt.split('"')) >= 2 \
+            and "," in txt
+    return build, check
+
+
 SUITES = [
     ("腾讯K线", [(u, *v_tencent(u)) for u in TENCENT_CANDS]),
     ("东财K线", [(u, *v_em_kline(u)) for u in EM_KLINE_CANDS]),
@@ -204,6 +239,11 @@ SUITES = [
     ("新浪K线", [(u, *v_sina(u)) for u in SINA_CANDS]),
     ("网易163", [(u, *v_163(u)) for u in N163_CANDS]),
     ("同花顺K线", [(u, *v_ths(u)) for u in THS_CANDS]),
+    ("期货(新浪日K+报价)", [
+        ("https://stock2.finance.sina.com.cn/futures/...getDailyKLine?symbol=RB0",
+         *v_sina_fut_daily()),
+        ("https://hq.sinajs.cn/list=nf_RB0", *v_sina_fut_quote()),
+    ]),
 ]
 
 

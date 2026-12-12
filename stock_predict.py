@@ -190,8 +190,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 补齐 7.5.63，v7.5.56~63 提交未同步）
-APP_VERSION = "7.5.63"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 顶栏画线工具 + 自动线可读性）
+APP_VERSION = "7.5.64"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -7363,6 +7363,146 @@ def _sm701_market_pool(market):
     return out
 
 
+def _fut_is_domestic(full):
+    """国内连续期货（fuRB0/fuA0/fuIF0：1~2 字母 + 0 结尾）。
+
+    国际期货 fuGC/fuES 无尾 0、走 Yahoo "=F"；国内合约 Yahoo 无符号
+    （RB0=F 不存在），日K/报价/分钟必须走新浪/quant 国内源。"""
+    s = (full or "").strip().lower()
+    if _market_of(s) != "futures":
+        return False
+    return bool(re.fullmatch(r"[A-Za-z]{1,2}0", s[2:]))
+
+
+def _fut_trade_date(dt=None):
+    """期货交易日（本地时区）：21:00 起夜盘成交计入下一交易日；
+    周五夜盘计周一，午夜后（<02:30）仍属当晚交易日，Sat/Sun 白天归
+    下周一。节假日不识别（沿用快照新鲜度兜底）。纯日期口径，不涉
+    具体合约月份（连续合约的换月缺口见 README 已知局限）。"""
+    import datetime as _dt
+    now = dt or _dt.datetime.now()
+    d, hm, wd = now.date(), now.hour * 100 + now.minute, now.weekday()
+    if hm >= 2100:
+        add = 3 if wd == 4 else (2 if wd == 5 else 1)
+        d += _dt.timedelta(days=add)
+    elif hm < 230:
+        if wd == 5:
+            d += _dt.timedelta(days=2)
+        elif wd == 6:
+            d += _dt.timedelta(days=1)
+    else:
+        if wd == 5:
+            d += _dt.timedelta(days=2)
+        elif wd == 6:
+            d += _dt.timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def _prev_trade_day_str(ds):
+    """YYYY-MM-DD 往前推到上一工作日（周一~周五）。
+
+    注意与既有 _prev_weekday(date)->date 区分（此函数吃/吐字符串）。"""
+    import datetime as _dt
+    try:
+        d = _dt.datetime.strptime(str(ds)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return time.strftime("%Y-%m-%d")
+    d -= _dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= _dt.timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def _fetch_sina_fut_daily(full, count=600):
+    """国内连续期货日K：新浪 InnerFuturesNewService.getDailyKLine
+    （实测 RB0 全历史 2009-至今，字段 d/o/h/l/c/v/p/s）。
+    与 quant/Yahoo 并行竞速——Yahoo 对 RB0=F 无数据，国内合约此前
+    只能靠 sm701 副本库/quant，现补齐本机直连源。"""
+    body = (full or "").strip().lower()
+    sym = (body[2:] if body.startswith("fu") else body).upper()
+    url = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php"
+           "/var%20_" + sym
+           + "=/InnerFuturesNewService.getDailyKLine?symbol=" + sym)
+    txt = _http_get(url, retries=2, timeout=15,
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    src_name="新浪期货日K")
+    i, j = txt.find("("), txt.rfind(")")
+    if i < 0 or j <= i:
+        raise RuntimeError("新浪期货日K解析失败")
+    arr = json.loads(txt[i + 1:j])
+    if not isinstance(arr, list):
+        raise RuntimeError("新浪期货日K无数据")
+    out = []
+    for b in arr:
+        try:
+            c = float(b["c"])
+            o, h, l = float(b["o"]), float(b["h"]), float(b["l"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if c <= 0 or not all(math.isfinite(x) for x in (o, h, l, c)):
+            continue
+        out.append({"date": str(b.get("d") or "")[:10], "open": o,
+                    "high": h, "low": l, "close": c,
+                    "vol": float(b.get("v") or 0)})
+    if len(out) < 5:
+        raise RuntimeError(f"新浪期货日K不足 {sym}")
+    n = int(count or 0)
+    return out[-n:] if n > 0 else out
+
+
+def _fetch_sina_fut_quote(full):
+    """国内期货快照：新浪 nf_ 报价（字段口径同盘口 _order_book_fut）；
+    返回 fetch_market_quote 同构 dict。"""
+    ob = _order_book_fut(full)
+    t = str(ob.get("time") or "")
+    t = (t.replace("-", "").replace(":", "").replace(" ", ""))
+    return {"name": ob.get("name") or "",
+            "price": float(ob.get("price") or 0),
+            "prev_close": float(ob.get("prev_close") or 0),
+            "open": float(ob.get("open") or 0),
+            "high": float(ob.get("high") or 0),
+            "low": float(ob.get("low") or 0),
+            "time": t, "currency": "CNY", "market": "futures",
+            "vol": float(ob.get("vol") or 0), "src": "新浪期货"}
+
+
+def _fetch_quant_minute(full, interval="1m"):
+    """quant /api/kline 分钟K（period=<interval>，tail=720）。
+
+    服务端支持分钟周期时返回带时分秒的 bars；不支持则期别回落日K
+    （date 仅 10 位），此处直接拒收走上层缓存回落，不拿日K冒充分时。"""
+    base = (QUANT_URL or "").rstrip("/")
+    if not base:
+        raise RuntimeError("quant 源未配置(空数据)")
+    qc = _quant_code(full)
+    if not qc:
+        raise RuntimeError(f"quant 源不覆盖 {full}（空数据）")
+    url = (base + "/api/kline?code=" + urllib.parse.quote(qc, safe=":")
+           + "&period=" + _minute_interval(interval) + "&tail=720")
+    d = json.loads(_http_get(url, retries=1, timeout=12))
+    if d.get("error"):
+        raise RuntimeError(f"quant 分钟空数据 {qc}: {d.get('error')}")
+    out = []
+    for b in (d.get("bars") or []):
+        dt = str(b.get("date") or b.get("datetime") or b.get("ts") or "")
+        dt = dt.replace("T", " ")[:16]
+        if len(dt) < 16:
+            continue
+        try:
+            c = float(b["close"])
+            if c <= 0:
+                continue
+            out.append({"date": dt, "open": float(b["open"]),
+                        "close": c, "high": float(b["high"]),
+                        "low": float(b["low"]),
+                        "vol": float(b.get("vol") or 0)})
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len(out) < 10:
+        raise RuntimeError(f"quant 分钟K不足 {qc}")
+    return out
+
+
 def _market_today(full=""):
     """市场“今天”的日期串：crypto 按 UTC 自然日，其余按本机时区。
 
@@ -7372,6 +7512,8 @@ def _market_today(full=""):
     """
     if full and _market_of(full) == "crypto":
         return time.strftime("%Y-%m-%d", time.gmtime())
+    if full and _market_of(full) == "futures":
+        return _fut_trade_date()
     return time.strftime("%Y-%m-%d")
 
 
@@ -7380,11 +7522,21 @@ def _market_last_expected(full):
 
     - crypto：UTC 昨日。当日 UTC 日K要到次日 00:00 UTC 才收完，盘中
       只用于内存实时 bar，不写入日K缓存（避免把半根K当成已收盘）；
-    - 其余市场：周六日回退到周五（本机自然日口径）。
+    - 其余市场：周六日回退到周五（本机自然日口径）；
+    - futures：按交易日口径——夜盘（21:00~次日 02:30）属下一交易日，
+      该交易日日K未走完故回退上一交易日；白盘收市后（15:00~21:00）
+      为定型点，取当日交易日（周末按周五）。
     """
     import datetime
     if _market_of(full) == "crypto":
         return time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    if _market_of(full) == "futures":
+        now = datetime.datetime.now()
+        hm, wd = now.hour * 100 + now.minute, now.weekday()
+        td = _fut_trade_date(now)
+        if 1500 <= hm < 2100 and wd < 5:
+            return td
+        return _prev_trade_day_str(td)
     d = datetime.date.today()
     while d.weekday() >= 5:
         d -= datetime.timedelta(days=1)
@@ -7824,7 +7976,11 @@ def fetch_market_daily(full, count=None):
     if mk == "us" and _td_key():
         fns.append(("twelvedata",
                     lambda: _td_daily(_market_yf_symbol(full), n)))
-    fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
+    if mk == "futures" and _fut_is_domestic(full):
+        # 国内连续合约 Yahoo 无符号（RB0=F），走新浪直连竞速
+        fns.append(("sina", lambda: _fetch_sina_fut_daily(full, n)))
+    else:
+        fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
     name, rows = _race_sources(fns, timeout=40)
     _MKT_DAILY_SRC["src"] = name
     return rows[-n:] if n and len(rows) > n else rows
@@ -7883,12 +8039,25 @@ def fetch_market_quote(full):
     if QUANT_URL and getattr(CFG, "LIVE_CHART", True) \
             and not _mkt_race_skip():
         fns.append(("quant-live", _quant_guarded))
-    fns.append(("yahoo", _yahoo))
+    if mk == "futures" and _fut_is_domestic(full):
+        fns.append(("sina-fut", lambda: _fetch_sina_fut_quote(full)))
+    else:
+        fns.append(("yahoo", _yahoo))
     try:
         name, q = _race_sources(fns, timeout=25,
                                 prefer="quant-live" if len(fns) > 1 else None,
                                 grace=2.5)
         q.setdefault("src", name)
+        if mk == "futures" and _fut_is_domestic(full) \
+                and not q.get("prev_close"):
+            # quant-live 快照缺 prev 且主库无此连续合约行时昨收为 0，
+            # 用新浪 nf_ 报价补（同为国内源、字段口径一致）
+            try:
+                sq = _fetch_sina_fut_quote(full)
+                if sq.get("prev_close"):
+                    q["prev_close"] = sq["prev_close"]
+            except Exception as e2:
+                flog.info("新浪期货昨收补齐失败 %s: %s", full, e2)
         return q
     except Exception as e:
         if mk == "us" and _td_key():
@@ -8089,6 +8258,29 @@ def _fetch_minute_market(full, interval="1m"):
             return data
         except Exception as e:
             flog.info("kraken 分时回落 yahoo %s %s: %s", full, interval, e)
+    if _market_of(full) == "futures":
+        if _fut_is_domestic(full):
+            # 国内合约：新浪分钟接口已下线，先试 quant 分钟K
+            # （period=<interval>）；无覆盖时抛错走上层缓存回落
+            try:
+                raw = _fetch_quant_minute(full, interval)
+            except Exception as e:
+                flog.info("国内期货分钟线无可用源 %s %s: %s",
+                          full, interval, e)
+                raise RuntimeError(
+                    "国内期货分钟线暂无可用数据源（quant 未覆盖分钟K）"
+                ) from e
+            return _minute_data_from_bars(full, raw, interval,
+                                          src="quant-min")
+        # 国际期货（GC=F 等）：Yahoo 多日窗口 + 截断，避免只看当日、
+        # 夜盘被 period=1d 切掉
+        period = {"1m": "2d", "5m": "5d", "15m": "5d",
+                  "30m": "5d", "60m": "5d"}.get(interval, "5d")
+        raw = _yf_rows(_yf_chart(_market_yf_symbol(full),
+                                 interval=interval, period=period),
+                       interval)
+        return _minute_data_from_bars(full, raw[-720:], interval,
+                                      src="yahoo")
     yf = _market_yf_symbol(full)
     period = "1d"
     if crypto:

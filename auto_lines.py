@@ -440,16 +440,26 @@ class AutoLineEngine:
     # ---------- 水平位 ----------
 
     def _cluster_pivots(self, pts, tol):
+        """枢轴价格聚类（v7.5.64 学 EasyQuant）：按与簇加权均值的距离
+        归属（而非相邻链式），避免 chaining 漂移把一串价位串成一条
+        跨度数倍 tol 的假水平位；代表价仍为强度×近端权重均值。"""
         if not pts:
             return []
         pts = sorted(pts, key=lambda p: p["price"])
         out, cur = [], [pts[0]]
+        w0 = max(0.2, pts[0]["strength"]) * self._rec(pts[0]["i"])
+        wsum, psum = w0, pts[0]["price"] * w0
         for p in pts[1:]:
-            if abs(p["price"] - cur[-1]["price"]) <= tol:
+            mean = psum / wsum if wsum > 0 else cur[-1]["price"]
+            w = max(0.2, p["strength"]) * self._rec(p["i"])
+            if abs(p["price"] - mean) <= tol:
                 cur.append(p)
+                wsum += w
+                psum += p["price"] * w
             else:
                 out.append(cur)
                 cur = [p]
+                wsum, psum = w, p["price"] * w
         out.append(cur)
         clusters = []
         for cl in out:
@@ -637,6 +647,12 @@ class AutoLineEngine:
         c = {"a_idx": a["i"], "b_idx": b["i"],
              "a_price": a["price"], "b_price": b["price"]}
         slope = (c["b_price"] - c["a_price"]) / span
+        # 热循环优化（v7.5.64 学 pytrendline 的 m,b 预计算）：截距一次
+        # 算好，循环内 lv = s0 + slope*i，避免每根 _line_val 的字典
+        # 查表+函数调用；本地绑定列表/_rec/_vol_w 减少属性查找。
+        s0 = c["a_price"] - slope * c["a_idx"]
+        _lows, _highs, _closes = self.lows, self.highs, self.closes
+        _rec, _vol_w = self._rec, self._vol_w
         # 太平 → 交给水平位；太陡 → 不可靠
         if abs(c["b_price"] - c["a_price"]) < 0.012 * self.cur:
             return None
@@ -650,42 +666,42 @@ class AutoLineEngine:
         break_vol = 0.0
         start = max(0, a["i"])
         for i in range(start, self.n):
-            lv = self._line_val(c, i)
+            lv = s0 + slope * i
             if side == "support":
                 # 影线触及/略微刺穿都算；收市明显跌破算违约
-                if self.lows[i] <= lv + tol and self.highs[i] >= lv - tol:
-                    if self.closes[i] >= lv - 0.8 * tol:
+                if _lows[i] <= lv + tol and _highs[i] >= lv - tol:
+                    if _closes[i] >= lv - 0.8 * tol:
                         touches.append(i)
-                        errs.append(abs(self.lows[i] - lv))
-                        if self.lows[i] < lv - 1.2 * tol:
-                            pierce_w += self._rec(i) * 0.5
+                        errs.append(abs(_lows[i] - lv))
+                        if _lows[i] < lv - 1.2 * tol:
+                            pierce_w += _rec(i) * 0.5
                     else:
-                        violations += self._rec(i)
+                        violations += _rec(i)
                         if break_idx is None and i > b["i"]:
                             break_idx = i
-                            break_vol = self._vol_w(i)
-                elif self.closes[i] < lv - 1.5 * tol:
-                    violations += self._rec(i) * 1.5
+                            break_vol = _vol_w(i)
+                elif _closes[i] < lv - 1.5 * tol:
+                    violations += _rec(i) * 1.5
                     if break_idx is None and i > b["i"]:
                         break_idx = i
-                        break_vol = self._vol_w(i)
+                        break_vol = _vol_w(i)
             else:
-                if self.highs[i] >= lv - tol and self.lows[i] <= lv + tol:
-                    if self.closes[i] <= lv + 0.8 * tol:
+                if _highs[i] >= lv - tol and _lows[i] <= lv + tol:
+                    if _closes[i] <= lv + 0.8 * tol:
                         touches.append(i)
-                        errs.append(abs(self.highs[i] - lv))
-                        if self.highs[i] > lv + 1.2 * tol:
-                            pierce_w += self._rec(i) * 0.5
+                        errs.append(abs(_highs[i] - lv))
+                        if _highs[i] > lv + 1.2 * tol:
+                            pierce_w += _rec(i) * 0.5
                     else:
-                        violations += self._rec(i)
+                        violations += _rec(i)
                         if break_idx is None and i > b["i"]:
                             break_idx = i
-                            break_vol = self._vol_w(i)
-                elif self.closes[i] > lv + 1.5 * tol:
-                    violations += self._rec(i) * 1.5
+                            break_vol = _vol_w(i)
+                elif _closes[i] > lv + 1.5 * tol:
+                    violations += _rec(i) * 1.5
                     if break_idx is None and i > b["i"]:
                         break_idx = i
-                        break_vol = self._vol_w(i)
+                        break_vol = _vol_w(i)
         # 端点始终计入触及
         if a["i"] not in touches:
             touches.insert(0, a["i"])
@@ -708,7 +724,7 @@ class AutoLineEngine:
         if len(touches) >= 3:
             ym = _mean([ys[i] for i in touches])
             ss_tot = sum((ys[i] - ym) ** 2 for i in touches)
-            ss_res = sum((ys[i] - self._line_val(c, i)) ** 2 for i in touches)
+            ss_res = sum((ys[i] - (s0 + slope * i)) ** 2 for i in touches)
             if ss_tot > 1e-9:
                 r2 = max(0.0, 1.0 - ss_res / ss_tot)
         score = (2.2 * bounce_w + 1.5 * clusters + 0.8 * span / 10.0
@@ -899,9 +915,12 @@ class AutoLineEngine:
             a_idx, b_idx = c["a_idx"], c["b_idx"]
             if b_idx - a_idx < 6:
                 continue
+            # 平行线与原线同斜率：截距一次预计算（热循环优化同上）
+            _sp = (c["b_price"] - c["a_price"]) / max(1, b_idx - a_idx)
+            _s0 = c["a_price"] - _sp * a_idx
             dists = []
             for i in range(a_idx, self.n):
-                lv = self._line_val(c, i)
+                lv = _s0 + _sp * i
                 if c["side"] == "support":
                     dists.append(self.highs[i] - lv)
                 else:
@@ -925,10 +944,9 @@ class AutoLineEngine:
                     ys = self.lows
                     label = "通道下轨"
                 touches = 0
+                _p0 = prices[0] - _sp * a_idx
                 for i in range(a_idx, self.n):
-                    lv = self._line_val(
-                        {"a_idx": a_idx, "b_idx": b_idx,
-                         "a_price": prices[0], "b_price": prices[1]}, i)
+                    lv = _p0 + _sp * i
                     if abs(ys[i] - lv) <= tol:
                         touches += 1
                 if touches >= 2 and (best is None or touches > best[0]):
@@ -963,30 +981,47 @@ class AutoLineEngine:
                 and x["price"] <= self.cur * 1.02]
         ress = [x for x in levels if x["side"] == "resistance"
                 and x["price"] >= self.cur * 0.98]
-        # 1) 支撑/压力组成的箱体
+        # 1) 支撑/压力组成的箱体（v7.5.64 修复：含纳率校验 + 区间收缩）。
+        # 旧实现 a_idx 硬编码 n-60 且只要求 ≥8 根在框内——歌尔股份实测
+        # 60 根里仅 5 根在框内却成箱，画在图上横跨数月、价格全在框外，
+        # 误导性极强。现：找最长后缀段（含纳率≥0.85、长≥20），段内
+        # 双边各至少触及 2 次才成箱，a_idx 收缩到该段起点。
         for s in sups:
             for r in ress:
                 lo, hi = s["price"], r["price"]
                 if hi <= lo or hi / lo - 1 > 0.22:
                     continue
-                start = max(0, self.n - 60)
-                inside = touches_lo = touches_hi = 0
-                for i in range(start, self.n):
-                    if self.lows[i] >= lo - tol and self.highs[i] <= hi + tol:
-                        inside += 1
+                start0 = max(0, self.n - 60)
+                flags = [self.lows[i] >= lo - tol
+                         and self.highs[i] <= hi + tol
+                         for i in range(start0, self.n)]
+                best_s = None
+                inside_cnt = 0
+                for k in range(len(flags) - 1, -1, -1):
+                    inside_cnt += 1 if flags[k] else 0
+                    seg_len = len(flags) - k
+                    if seg_len >= 20 and inside_cnt / seg_len >= 0.85:
+                        best_s = start0 + k
+                if best_s is None:
+                    continue
+                seg = flags[best_s - start0:]
+                ratio = sum(seg) / max(1, len(seg))
+                touches_lo = touches_hi = 0
+                for i in range(best_s, self.n):
                     if abs(self.lows[i] - lo) <= tol:
                         touches_lo += 1
                     if abs(self.highs[i] - hi) <= tol:
                         touches_hi += 1
-                score = (inside / max(1, self.n - start) * 3.0
+                if touches_lo < 2 or touches_hi < 2:
+                    continue
+                score = (ratio * 3.0
                          + min(3, touches_lo) + min(3, touches_hi)
                          + (s["score"] + r["score"]) * 0.08)
-                if inside >= 8 and touches_lo >= 1 and touches_hi >= 1:
-                    zones.append({
-                        "a_idx": start, "b_idx": self.n - 1,
-                        "lo": lo, "hi": hi, "score": score,
-                        "label": "震荡箱体", "kind": "zone",
-                    })
+                zones.append({
+                    "a_idx": best_s, "b_idx": self.n - 1,
+                    "lo": lo, "hi": hi, "score": score,
+                    "label": "震荡箱体", "kind": "zone",
+                })
         # 2) 纯价格窗口（无明确边界时兜底）
         best_win = None
         for win in (20, 30, 40, 60):
@@ -1007,6 +1042,49 @@ class AutoLineEngine:
                 "lo": lo, "hi": hi, "score": score,
                 "label": "近期震荡", "kind": "zone",
             })
+        # 3) 历史大箱体（v7.5.64 末补）：长窗口（≤120 根）大区间震荡。
+        # 歌尔股份 2026-06 起在 ~20.0–24.1 反复震荡近 120 根即是此形，
+        # 近端窄箱/窗口箱口径都判不出来。判据用收盘含纳（影线刺穿不算
+        # 破箱）：最长后缀段收盘含纳 ≥85%、长 ≥40、双边各触及 ≥3 次
+        # （触及按影线±tol），宽度 ≤25%。
+        sups_all = [x for x in levels if x.get("side") == "support"]
+        ress_all = [x for x in levels if x.get("side") != "support"]
+        win0 = max(0, self.n - 120)
+        for s in sups_all:
+            for r in ress_all:
+                lo, hi = s["price"], r["price"]
+                if hi <= lo or hi / lo - 1 > 0.25:
+                    continue
+                flags_c = [lo - tol <= self.closes[i] <= hi + tol
+                           for i in range(win0, self.n)]
+                best_s = None
+                inside_cnt = 0
+                for k in range(len(flags_c) - 1, -1, -1):
+                    inside_cnt += 1 if flags_c[k] else 0
+                    seg_len = len(flags_c) - k
+                    if seg_len >= 40 and inside_cnt / seg_len >= 0.85:
+                        best_s = win0 + k
+                if best_s is None:
+                    continue
+                ratio = (sum(flags_c[best_s - win0:])
+                         / max(1, self.n - best_s))
+                touches_lo = touches_hi = 0
+                for i in range(best_s, self.n):
+                    if abs(self.lows[i] - lo) <= tol:
+                        touches_lo += 1
+                    if abs(self.highs[i] - hi) <= tol:
+                        touches_hi += 1
+                if touches_lo < 3 or touches_hi < 3:
+                    continue
+                score = (ratio * 2.0 + min(3, touches_lo)
+                         + min(3, touches_hi)
+                         + min(2.0, (self.n - best_s) / 60.0)
+                         + (s["score"] + r["score"]) * 0.08)
+                zones.append({
+                    "a_idx": best_s, "b_idx": self.n - 1,
+                    "lo": lo, "hi": hi, "score": score,
+                    "label": "历史箱体", "kind": "zone",
+                })
         zones.sort(key=lambda x: x["score"], reverse=True)
         out = []
         for z in zones:

@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 补齐 7.5.63，v7.5.56~63 提交未同步）
-APP_VERSION = "7.5.63"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 顶栏画线工具 + 自动线可读性）
+APP_VERSION = "7.5.64"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -7341,6 +7341,146 @@ def _sm701_market_pool(market):
     return out
 
 
+def _fut_is_domestic(full):
+    """国内连续期货（fuRB0/fuA0/fuIF0：1~2 字母 + 0 结尾）。
+
+    国际期货 fuGC/fuES 无尾 0、走 Yahoo "=F"；国内合约 Yahoo 无符号
+    （RB0=F 不存在），日K/报价/分钟必须走新浪/quant 国内源。"""
+    s = (full or "").strip().lower()
+    if _market_of(s) != "futures":
+        return False
+    return bool(re.fullmatch(r"[A-Za-z]{1,2}0", s[2:]))
+
+
+def _fut_trade_date(dt=None):
+    """期货交易日（本地时区）：21:00 起夜盘成交计入下一交易日；
+    周五夜盘计周一，午夜后（<02:30）仍属当晚交易日，Sat/Sun 白天归
+    下周一。节假日不识别（沿用快照新鲜度兜底）。纯日期口径，不涉
+    具体合约月份（连续合约的换月缺口见 README 已知局限）。"""
+    import datetime as _dt
+    now = dt or _dt.datetime.now()
+    d, hm, wd = now.date(), now.hour * 100 + now.minute, now.weekday()
+    if hm >= 2100:
+        add = 3 if wd == 4 else (2 if wd == 5 else 1)
+        d += _dt.timedelta(days=add)
+    elif hm < 230:
+        if wd == 5:
+            d += _dt.timedelta(days=2)
+        elif wd == 6:
+            d += _dt.timedelta(days=1)
+    else:
+        if wd == 5:
+            d += _dt.timedelta(days=2)
+        elif wd == 6:
+            d += _dt.timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def _prev_trade_day_str(ds):
+    """YYYY-MM-DD 往前推到上一工作日（周一~周五）。
+
+    注意与既有 _prev_weekday(date)->date 区分（此函数吃/吐字符串）。"""
+    import datetime as _dt
+    try:
+        d = _dt.datetime.strptime(str(ds)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return time.strftime("%Y-%m-%d")
+    d -= _dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= _dt.timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def _fetch_sina_fut_daily(full, count=600):
+    """国内连续期货日K：新浪 InnerFuturesNewService.getDailyKLine
+    （实测 RB0 全历史 2009-至今，字段 d/o/h/l/c/v/p/s）。
+    与 quant/Yahoo 并行竞速——Yahoo 对 RB0=F 无数据，国内合约此前
+    只能靠 sm701 副本库/quant，现补齐本机直连源。"""
+    body = (full or "").strip().lower()
+    sym = (body[2:] if body.startswith("fu") else body).upper()
+    url = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php"
+           "/var%20_" + sym
+           + "=/InnerFuturesNewService.getDailyKLine?symbol=" + sym)
+    txt = _http_get(url, retries=2, timeout=15,
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    src_name="新浪期货日K")
+    i, j = txt.find("("), txt.rfind(")")
+    if i < 0 or j <= i:
+        raise RuntimeError("新浪期货日K解析失败")
+    arr = json.loads(txt[i + 1:j])
+    if not isinstance(arr, list):
+        raise RuntimeError("新浪期货日K无数据")
+    out = []
+    for b in arr:
+        try:
+            c = float(b["c"])
+            o, h, l = float(b["o"]), float(b["h"]), float(b["l"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if c <= 0 or not all(math.isfinite(x) for x in (o, h, l, c)):
+            continue
+        out.append({"date": str(b.get("d") or "")[:10], "open": o,
+                    "high": h, "low": l, "close": c,
+                    "vol": float(b.get("v") or 0)})
+    if len(out) < 5:
+        raise RuntimeError(f"新浪期货日K不足 {sym}")
+    n = int(count or 0)
+    return out[-n:] if n > 0 else out
+
+
+def _fetch_sina_fut_quote(full):
+    """国内期货快照：新浪 nf_ 报价（字段口径同盘口 _order_book_fut）；
+    返回 fetch_market_quote 同构 dict。"""
+    ob = _order_book_fut(full)
+    t = str(ob.get("time") or "")
+    t = (t.replace("-", "").replace(":", "").replace(" ", ""))
+    return {"name": ob.get("name") or "",
+            "price": float(ob.get("price") or 0),
+            "prev_close": float(ob.get("prev_close") or 0),
+            "open": float(ob.get("open") or 0),
+            "high": float(ob.get("high") or 0),
+            "low": float(ob.get("low") or 0),
+            "time": t, "currency": "CNY", "market": "futures",
+            "vol": float(ob.get("vol") or 0), "src": "新浪期货"}
+
+
+def _fetch_quant_minute(full, interval="1m"):
+    """quant /api/kline 分钟K（period=<interval>，tail=720）。
+
+    服务端支持分钟周期时返回带时分秒的 bars；不支持则期别回落日K
+    （date 仅 10 位），此处直接拒收走上层缓存回落，不拿日K冒充分时。"""
+    base = (QUANT_URL or "").rstrip("/")
+    if not base:
+        raise RuntimeError("quant 源未配置(空数据)")
+    qc = _quant_code(full)
+    if not qc:
+        raise RuntimeError(f"quant 源不覆盖 {full}（空数据）")
+    url = (base + "/api/kline?code=" + urllib.parse.quote(qc, safe=":")
+           + "&period=" + _minute_interval(interval) + "&tail=720")
+    d = json.loads(_http_get(url, retries=1, timeout=12))
+    if d.get("error"):
+        raise RuntimeError(f"quant 分钟空数据 {qc}: {d.get('error')}")
+    out = []
+    for b in (d.get("bars") or []):
+        dt = str(b.get("date") or b.get("datetime") or b.get("ts") or "")
+        dt = dt.replace("T", " ")[:16]
+        if len(dt) < 16:
+            continue
+        try:
+            c = float(b["close"])
+            if c <= 0:
+                continue
+            out.append({"date": dt, "open": float(b["open"]),
+                        "close": c, "high": float(b["high"]),
+                        "low": float(b["low"]),
+                        "vol": float(b.get("vol") or 0)})
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len(out) < 10:
+        raise RuntimeError(f"quant 分钟K不足 {qc}")
+    return out
+
+
 def _market_today(full=""):
     """市场“今天”的日期串：crypto 按 UTC 自然日，其余按本机时区。
 
@@ -7350,6 +7490,8 @@ def _market_today(full=""):
     """
     if full and _market_of(full) == "crypto":
         return time.strftime("%Y-%m-%d", time.gmtime())
+    if full and _market_of(full) == "futures":
+        return _fut_trade_date()
     return time.strftime("%Y-%m-%d")
 
 
@@ -7358,11 +7500,21 @@ def _market_last_expected(full):
 
     - crypto：UTC 昨日。当日 UTC 日K要到次日 00:00 UTC 才收完，盘中
       只用于内存实时 bar，不写入日K缓存（避免把半根K当成已收盘）；
-    - 其余市场：周六日回退到周五（本机自然日口径）。
+    - 其余市场：周六日回退到周五（本机自然日口径）；
+    - futures：按交易日口径——夜盘（21:00~次日 02:30）属下一交易日，
+      该交易日日K未走完故回退上一交易日；白盘收市后（15:00~21:00）
+      为定型点，取当日交易日（周末按周五）。
     """
     import datetime
     if _market_of(full) == "crypto":
         return time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    if _market_of(full) == "futures":
+        now = datetime.datetime.now()
+        hm, wd = now.hour * 100 + now.minute, now.weekday()
+        td = _fut_trade_date(now)
+        if 1500 <= hm < 2100 and wd < 5:
+            return td
+        return _prev_trade_day_str(td)
     d = datetime.date.today()
     while d.weekday() >= 5:
         d -= datetime.timedelta(days=1)
@@ -7802,7 +7954,11 @@ def fetch_market_daily(full, count=None):
     if mk == "us" and _td_key():
         fns.append(("twelvedata",
                     lambda: _td_daily(_market_yf_symbol(full), n)))
-    fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
+    if mk == "futures" and _fut_is_domestic(full):
+        # 国内连续合约 Yahoo 无符号（RB0=F），走新浪直连竞速
+        fns.append(("sina", lambda: _fetch_sina_fut_daily(full, n)))
+    else:
+        fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
     name, rows = _race_sources(fns, timeout=40)
     _MKT_DAILY_SRC["src"] = name
     return rows[-n:] if n and len(rows) > n else rows
@@ -7861,12 +8017,25 @@ def fetch_market_quote(full):
     if QUANT_URL and getattr(CFG, "LIVE_CHART", True) \
             and not _mkt_race_skip():
         fns.append(("quant-live", _quant_guarded))
-    fns.append(("yahoo", _yahoo))
+    if mk == "futures" and _fut_is_domestic(full):
+        fns.append(("sina-fut", lambda: _fetch_sina_fut_quote(full)))
+    else:
+        fns.append(("yahoo", _yahoo))
     try:
         name, q = _race_sources(fns, timeout=25,
                                 prefer="quant-live" if len(fns) > 1 else None,
                                 grace=2.5)
         q.setdefault("src", name)
+        if mk == "futures" and _fut_is_domestic(full) \
+                and not q.get("prev_close"):
+            # quant-live 快照缺 prev 且主库无此连续合约行时昨收为 0，
+            # 用新浪 nf_ 报价补（同为国内源、字段口径一致）
+            try:
+                sq = _fetch_sina_fut_quote(full)
+                if sq.get("prev_close"):
+                    q["prev_close"] = sq["prev_close"]
+            except Exception as e2:
+                flog.info("新浪期货昨收补齐失败 %s: %s", full, e2)
         return q
     except Exception as e:
         if mk == "us" and _td_key():
@@ -8067,6 +8236,29 @@ def _fetch_minute_market(full, interval="1m"):
             return data
         except Exception as e:
             flog.info("kraken 分时回落 yahoo %s %s: %s", full, interval, e)
+    if _market_of(full) == "futures":
+        if _fut_is_domestic(full):
+            # 国内合约：新浪分钟接口已下线，先试 quant 分钟K
+            # （period=<interval>）；无覆盖时抛错走上层缓存回落
+            try:
+                raw = _fetch_quant_minute(full, interval)
+            except Exception as e:
+                flog.info("国内期货分钟线无可用源 %s %s: %s",
+                          full, interval, e)
+                raise RuntimeError(
+                    "国内期货分钟线暂无可用数据源（quant 未覆盖分钟K）"
+                ) from e
+            return _minute_data_from_bars(full, raw, interval,
+                                          src="quant-min")
+        # 国际期货（GC=F 等）：Yahoo 多日窗口 + 截断，避免只看当日、
+        # 夜盘被 period=1d 切掉
+        period = {"1m": "2d", "5m": "5d", "15m": "5d",
+                  "30m": "5d", "60m": "5d"}.get(interval, "5d")
+        raw = _yf_rows(_yf_chart(_market_yf_symbol(full),
+                                 interval=interval, period=period),
+                       interval)
+        return _minute_data_from_bars(full, raw[-720:], interval,
+                                      src="yahoo")
     yf = _market_yf_symbol(full)
     period = "1d"
     if crypto:
@@ -18293,7 +18485,8 @@ def _user_drawings_load():
                     ok = False
                     break
                 try:
-                    date = str(p.get("date") or "")
+                    date = str(p.get("date") or p.get("stamp")
+                               or p.get("ts") or "")
                     price = float(p.get("price"))
                 except (TypeError, ValueError):
                     ok = False
@@ -18301,7 +18494,13 @@ def _user_drawings_load():
                 if len(date) < 8 or not math.isfinite(price) or price <= 0:
                     ok = False
                     break
-                pts.append({"date": date, "price": round(price, 4)})
+                pt = {"date": date, "price": round(price, 4)}
+                # 分钟图锚点（加密/期货）：stamp="MM-DD HH:MM" + 全量序号 i
+                if p.get("stamp"):
+                    pt["stamp"] = str(p["stamp"])
+                if isinstance(p.get("i"), int):
+                    pt["i"] = p["i"]
+                pts.append(pt)
             if ok:
                 clean.append({"kind": kind, "a": pts[0], "b": pts[1]})
         if clean:
@@ -21516,6 +21715,9 @@ class App:
         self.scales = {}
         self._user_lines = _user_drawings_load()   # 用户手动画线（按代码分组）
         self._udraw = None                          # 正在拖拽的画线状态
+        self._draw_armed = None                     # 顶栏一次性画线工具：line/hline/rect
+        self._draw_tool_btns = []                   # 顶栏画线工具图标按钮
+        self._auto_eye_btns = []                    # 自动线显隐图标按钮
         self._auto_lines = {}                       # 脚本自动画线（会话缓存）
         self._auto_busy = False
         self._axis_lpad = 0            # 轴标签左边距让位（_draw_main 计算）
@@ -21543,6 +21745,7 @@ class App:
         self._minute_busy = False
         self._minute_ts = 0.0
         self._minute_gen = 0          # 周期切换时丢弃过期回调
+        self._minute_draw_ctx = None  # 分钟画线坐标上下文（加密/期货）
         self.show_ai_lines = tk.BooleanVar(value=True)  # AI画线显隐（v6.5.2）
         self.show_auto_lines = tk.BooleanVar(value=True)  # 脚本自动画线显隐
         self._auto_lines = {}          # {full_code: auto_lines dict} 会话内缓存
@@ -21764,6 +21967,243 @@ class App:
         except Exception:
             pass
 
+    # ---------- 顶栏矢量图标（Canvas 直接绘制，不用 emoji / 位图） ----------
+
+    @staticmethod
+    def _icon_glyph(cv, kind, color):
+        """在 32×32 画布上画一个小图标（线/框/撤销/清空/自动/眼睛）。
+
+        纯矢量：直线、圆弧、多边形全部由 Tk Canvas 生成，随主题色实时重绘，
+        不依赖 emoji 字体（Windows/Linux 字体缺字时不会变成方框）。
+        v7.5.64 首版 24px 笔画过细碎（<2px 无抗锯齿发虚），本版放大到
+        32px、主笔画 ≥2.2px 并重画形状：铅笔为带笔尖的斜笔身、水平线
+        对称端点+中心菱形、方框虚线+四角手柄、撤销为圆弧回箭、清空为
+        梯形桶身、眼睛为杏仁廓+实心瞳孔。
+        """
+        try:
+            cv.delete("glyph")
+        except tk.TclError:
+            return
+        kw = {"fill": color, "width": 2.2, "capstyle": "round",
+              "joinstyle": "round", "tags": "glyph"}
+        if kind == "pencil":
+            # 斜笔身（四边形，宽 ~4.5px）+ 笔尖三角，与轴线对齐
+            cv.create_polygon(8.4, 22.4, 19.4, 11.4, 22.6, 14.6, 11.6, 25.6,
+                              fill=color, outline=color, tags="glyph")
+            cv.create_polygon(19.4, 11.4, 22.6, 14.6, 25.5, 8.5,
+                              fill=color, outline=color, tags="glyph")
+            cv.create_line(6.5, 28, 14, 25.8, width=2.2, fill=color,
+                           capstyle="round", tags="glyph")
+        elif kind == "line":
+            cv.create_line(8, 24, 24, 8, **kw)
+            for px, py in ((8, 24), (24, 8)):
+                cv.create_oval(px - 3, py - 3, px + 3, py + 3,
+                               outline=color, width=2, tags="glyph")
+                cv.create_oval(px - 1.4, py - 1.4, px + 1.4, py + 1.4,
+                               fill=color, outline="", tags="glyph")
+        elif kind == "hline":
+            cv.create_line(6, 16, 26, 16, **kw)
+            cv.create_line(8, 10, 8, 22, fill=color, width=2,
+                           tags="glyph")
+            cv.create_line(24, 10, 24, 22, fill=color, width=2,
+                           tags="glyph")
+            cv.create_polygon(16, 12, 19.5, 16, 16, 20, 12.5, 16,
+                              fill=color, outline=color, tags="glyph")
+        elif kind == "rect":
+            cv.create_rectangle(7, 8, 25, 24, outline=color, width=2,
+                                dash=(4, 3), tags="glyph")
+            for px, py in ((7, 8), (25, 8), (7, 24), (25, 24)):
+                cv.create_rectangle(px - 1.8, py - 1.8, px + 1.8, py + 1.8,
+                                    fill=color, outline="", tags="glyph")
+        elif kind == "undo":
+            # 圆弧回箭：从左上起顺时针大半圈（留口在左下），箭头指左下
+            pts = []
+            for deg in range(150, -61, -15):
+                a = math.radians(deg)
+                pts += [16 + 9 * math.cos(a), 16 - 9 * math.sin(a)]
+            cv.create_line(*pts, fill=color, width=2.6, capstyle="round",
+                           joinstyle="round", smooth=True, splinesteps=8,
+                           tags="glyph")
+            cv.create_polygon(4.5, 15.5, 9.5, 10, 10.5, 17,
+                              fill=color, outline=color, tags="glyph")
+        elif kind == "clear":
+            cv.create_line(6, 10, 26, 10, **kw)
+            cv.create_line(12, 6.5, 20, 6.5, fill=color, width=2,
+                           tags="glyph")
+            cv.create_line(9, 13, 11, 26, 21, 26, 23, 13,
+                           fill=color, width=2.2, capstyle="round",
+                           joinstyle="round", tags="glyph")
+            cv.create_line(13.5, 16, 14.5, 23, fill=color, width=1.8,
+                           capstyle="round", tags="glyph")
+            cv.create_line(18.5, 16, 17.5, 23, fill=color, width=1.8,
+                           capstyle="round", tags="glyph")
+        elif kind == "auto":
+            cv.create_line(7, 25, 7, 8, fill=color, width=1.8,
+                           dash=(3, 2), capstyle="round", tags="glyph")
+            cv.create_line(7, 25, 25, 25, fill=color, width=1.8,
+                           dash=(3, 2), capstyle="round", tags="glyph")
+            cv.create_line(7, 20, 12, 12, 17, 16, 25, 8, fill=color,
+                           width=2.6, capstyle="round", joinstyle="round",
+                           tags="glyph")
+            for px, py in ((7, 20), (12, 12), (17, 16), (25, 8)):
+                cv.create_oval(px - 2, py - 2, px + 2, py + 2,
+                               fill=color, outline="", tags="glyph")
+        elif kind in ("eye", "eye_off"):
+            # 杏仁眼廓（上下平滑曲线）+ 瞳孔实心点
+            cv.create_line(4, 16, 9, 9, 16, 7.5, 23, 11, 28, 16,
+                           fill=color, width=2.2, smooth=True,
+                           splinesteps=16, capstyle="round", tags="glyph")
+            cv.create_line(4, 16, 9, 23, 16, 24.5, 23, 21, 28, 16,
+                           fill=color, width=2.2, smooth=True,
+                           splinesteps=16, capstyle="round", tags="glyph")
+            cv.create_oval(12.5, 11.5, 19.5, 18.5, outline=color,
+                           width=1.8, tags="glyph")
+            cv.create_oval(14, 12.8, 18, 17.2, fill=color, outline="",
+                           tags="glyph")
+            if kind == "eye_off":
+                cv.create_line(6, 26, 26, 6, fill=color, width=2.6,
+                               capstyle="round", tags="glyph")
+
+    def _icon_button(self, parent, kind, command, tip, color=None,
+                     active_getter=None):
+        """顶栏图标按钮：Canvas 绘制 + 悬停高亮 + 可切换选中态。
+
+        kind 为 _icon_glyph 的图标名；active_getter 返回 True 时按钮显示
+        选中底色（用于画线工具/自动线显隐）。按钮本身无边框、无 emoji。
+        """
+        size = 32
+        cv = tk.Canvas(parent, width=size, height=size, bg=DARK_BG,
+                       highlightthickness=0, bd=0, cursor="hand2",
+                       takefocus=0)
+        cv._icon_kind = kind
+        cv._icon_color = color or FG_MAIN
+        cv._icon_state = {"hover": False, "pressed": False}
+        cv._icon_active = active_getter or (lambda: False)
+        bg = cv.create_rectangle(0, 0, size, size, fill=DARK_BG,
+                                 outline="", tags="ibg")
+        cv.tag_lower(bg)
+
+        def paint():
+            try:
+                on = bool(cv._icon_active())
+                hover = bool(cv._icon_state.get("hover"))
+                pressed = bool(cv._icon_state.get("pressed"))
+                cv.itemconfigure(
+                    bg, fill=(SEL_BG if on else (BTN_HOVER if pressed
+                                                 else (HOVER_BG if hover
+                                                       else DARK_BG))),
+                    outline=(ACCENT if on else ""),
+                    width=(2 if on else 1))
+            except tk.TclError:
+                return
+            glyph, col = kind, cv._icon_color
+            if kind == "eye":
+                glyph = "eye" if on else "eye_off"
+                col = C_ORANGE if on else AXIS_TXT
+            elif not on and hover:
+                col = ACCENT
+            self._icon_glyph(cv, glyph, col)
+
+        def enter(_e=None):
+            cv._icon_state["hover"] = True
+            paint()
+
+        def leave(_e=None):
+            cv._icon_state["hover"] = False
+            paint()
+
+        cv._paint = paint
+        cv.bind("<Enter>", enter)
+        cv.bind("<Leave>", leave)
+        # 注意绑定顺序：_bind_tip 绑 <ButtonPress-1>（与 <Button-1> 同一
+        # 序列），必须先绑 tip 再把命令以 add=True 追加，否则命令被冲掉
+        # （v7.5.64 首版铅笔按钮“按了没反应”的真正根因）
+        self._bind_tip(cv, tip)
+
+        def press(_e=None):
+            cv._icon_state["pressed"] = True
+            paint()
+            command()
+
+        def release(_e=None):
+            cv._icon_state["pressed"] = False
+            paint()
+
+        cv.bind("<Button-1>", press, add=True)
+        cv.bind("<ButtonRelease-1>", release)
+        paint()
+        return cv
+
+    def _refresh_draw_tools(self):
+        """刷新画线工具按钮的选中态（工具栏/菜单/Esc 共用）。"""
+        for cv in list(getattr(self, "_draw_tool_btns", [])):
+            try:
+                cv._paint()
+            except Exception:
+                pass
+
+    def _refresh_auto_eye(self):
+        """刷新自动线“眼睛”图标（工具栏/菜单/自动画线完成共用）。"""
+        for cv in list(getattr(self, "_auto_eye_btns", [])):
+            try:
+                cv._paint()
+            except Exception:
+                pass
+
+    def _toggle_auto_lines_visible(self):
+        self.show_auto_lines.set(not bool(self.show_auto_lines.get()))
+        self._refresh_auto_eye()
+        self._rerender()
+
+    def _after_auto_lines_toggle(self):
+        self._refresh_auto_eye()
+        self._rerender()
+
+    def _build_draw_tools(self, parent):
+        """顶栏手动画线工具组：直线 / 水平线 / 方框 / 撤销 / 清空 /
+        自动画线 / 自动线显隐。全部是 Canvas 矢量图标。"""
+        self._draw_tool_btns = []
+        specs = (
+            ("line", "直线工具：按下立即启用，在主图按住左键拖拽连续画线\n"
+                     "右键拖拽仍可直接画直线 · Esc 或再点图标退出"),
+            ("hline", "水平线工具：按下立即启用，价格锁定在起点\n"
+                      "Esc 或再点图标退出"),
+            ("rect", "方框工具：按下立即启用（Ctrl+左键拖拽也可）\n"
+                     "Esc 或再点图标退出"),
+        )
+        for kind, tip in specs:
+            cv = self._icon_button(
+                parent, kind, lambda k=kind: self._arm_draw_tool(k), tip,
+                color=DRAW_C,
+                active_getter=lambda k=kind: getattr(
+                    self, "_draw_armed", None) == k)
+            cv.pack(side="left", padx=1)
+            self._draw_tool_btns.append(cv)
+        ttk.Separator(parent, orient="vertical").pack(
+            side="left", fill="y", padx=4)
+        undo = self._icon_button(
+            parent, "undo", self.undo_user_line,
+            "撤销最后一条手动画线\n（也可在图上按 Delete）")
+        undo.pack(side="left", padx=1)
+        clear = self._icon_button(
+            parent, "clear", self.clear_user_lines,
+            "清空当前股票的全部手动画线")
+        clear.pack(side="left", padx=1)
+        ttk.Separator(parent, orient="vertical").pack(
+            side="left", fill="y", padx=4)
+        auto = self._icon_button(
+            parent, "auto", self.auto_draw_lines,
+            "自动画线：脚本长周期多轮优化（水平位/趋势/通道/区间）\n"
+            "先快速预览再精修擦除重绘，眼睛图标控制显隐",
+            color=C_ORANGE)
+        auto.pack(side="left", padx=1)
+        eye = self._icon_button(
+            parent, "eye", self._toggle_auto_lines_visible,
+            "显示/隐藏自动画线图层",
+            active_getter=self.show_auto_lines.get)
+        eye.pack(side="left", padx=1)
+        self._auto_eye_btns = [eye]
+
     # ---------- 布局 ----------
 
     def _build_toolbar(self):
@@ -21800,14 +22240,20 @@ class App:
             self.root.bind_all(
                 f"<Control-Key-{_n}>",
                 lambda e, n=_n: self._set_split(n))
-        self._btn_draw = ttk.Button(top, text="画线", width=5,
-                                    style="Tool.TButton",
-                                    command=self._draw_menu)
+        # 画线入口：左键按下直接启用直线工具（连续画线），
+        # 右键打开完整画线菜单（不用 emoji；此前菜单因 _mk_menu
+        # 未定义点了无反应，现已修复）
+        self._btn_draw = self._icon_button(
+            top, "pencil", lambda: self._arm_draw_tool("line"),
+            "手动画线（左键直接启用直线工具，连续画线）\n"
+            "右键=完整菜单 · 右键拖拽=直线 · Ctrl+左键拖拽=方框\n"
+            "Esc 退出工具 · 双击图表=复位视图 · ←→平移 · ↑↓缩放",
+            active_getter=lambda: getattr(
+                self, "_draw_armed", None) == "line")
+        self._btn_draw.bind("<Button-3>", lambda e: self._draw_menu())
         self._btn_draw.pack(side="left", padx=1)
-        self._bind_tip(self._btn_draw,
-                       "画线:右键拖拽=直线 · Ctrl+左键拖拽=方框\n"
-                       "Esc 取消预览 · 点图标=撤销/清空\n"
-                       "双击图表=复位视图 · ←→平移 · ↑↓缩放")
+        if not self.compact:
+            self._build_draw_tools(top)
 
         if self.compact:
             # 两行工具条，保证 320px 宽全部可见（label/entry/分析预测已在上）
@@ -21865,23 +22311,7 @@ class App:
                            bg=DARK_BG, fg=FG_MAIN, activebackground=DARK_BG,
                            activeforeground=FG_MAIN,
                            selectcolor=FIELD_BG).pack(side="left")
-            tk.Checkbutton(top, text="自动线", variable=self.show_auto_lines,
-                           command=self._rerender, font=("Consolas", 8),
-                           bg=DARK_BG, fg=C_ORANGE, activebackground=DARK_BG,
-                           activeforeground=C_ORANGE,
-                           selectcolor=FIELD_BG).pack(side="left")
-            tk.Button(top, text="撤销画线", command=self.undo_user_line,
-                      font=("Consolas", 8), bg=DARK_BG, fg=FG_MAIN,
-                      activebackground=BTN_HOVER, activeforeground=FG_MAIN,
-                      bd=0, padx=4).pack(side="left")
-            tk.Button(top, text="清画线", command=self.clear_user_lines,
-                      font=("Consolas", 8), bg=DARK_BG, fg=DRAW_C,
-                      activebackground=BTN_HOVER, activeforeground=DRAW_C,
-                      bd=0, padx=4).pack(side="left")
-            tk.Button(top, text="自动画线", command=self.auto_draw_lines,
-                      font=("Consolas", 8), bg=DARK_BG, fg=C_ORANGE,
-                      activebackground=BTN_HOVER, activeforeground=C_ORANGE,
-                      bd=0, padx=4).pack(side="left")
+            # 画线工具已改为顶栏矢量图标（见 _build_draw_tools）
 
         if self.compact:
             pass
@@ -22233,6 +22663,7 @@ class App:
         self.cv_main.bind("<B3-Motion>", self._user_draw_move)
         self.cv_main.bind("<ButtonRelease-3>", self._user_draw_end)
         self.cv_main.bind("<Escape>", lambda e: self._user_draw_cancel())
+        self.cv_main.bind("<Delete>", lambda e: self.undo_user_line())
     # ---------- 折叠 ----------
 
     def _open_picks(self):
@@ -22592,7 +23023,7 @@ class App:
         m.add_command(label="自动画线（脚本·多轮优化）",
                       command=self.auto_draw_lines)
         m.add_checkbutton(label="显示自动线", variable=self.show_auto_lines,
-                          command=self._rerender)
+                          command=self._after_auto_lines_toggle)
         m.add_command(label="复制报告", command=self.copy_report)
         m.add_command(label="导出报告", command=self.export_report)
         m.add_command(label="样本明细", command=self.show_samples)
@@ -24984,7 +25415,9 @@ class App:
         类似同花顺键盘精灵——新一次搜索从空的搜索栏开始；
         同一次搜索会话内（如连续输入 600519）则正常追加。
         """
-        if e.keysym == "Escape" and getattr(self, "_udraw", None):
+        if e.keysym == "Escape" and (
+                getattr(self, "_udraw", None)
+                or getattr(self, "_draw_armed", None)):
             self._user_draw_cancel()
             return "break"
         ch = e.char
@@ -27326,8 +27759,14 @@ class App:
         g = {"w": w, "h": h, "L": L, "R": R, "T": T, "B": B,
              "n": n, "ph": ph, "bw": (w - L - R) / max(1, n - 1),
              "minute": True}
+        # 分钟画线上下文（加密/期货）：供吸附/渲染换算全量序号↔可见序号
+        self._minute_draw_ctx = {
+            "L": L, "R": R, "T": T, "ph": ph, "w": w,
+            "bw": g["bw"], "lo": lo, "hi": hi, "start": start,
+            "n_vis": n, "stamps": stamps0, "bars": bars0}
         self._finish_panel(cv, g, "main", lo, hi, axis_times,
                            fmt=lambda v: f"{v:.2f}")
+        self._draw_user_lines(cv, g, xm, ym)
 
         # 副图1：分钟量
         cv2 = self.cv_vol
@@ -27622,7 +28061,8 @@ class App:
             return [None] * len(rows)
         market = (d or {}).get("market") or _market_of(
             (self.res or {}).get("full_code") or "")
-        session = {"cn": 240, "hk": 330, "us": 390}.get(market, 1440)
+        session = {"cn": 240, "hk": 330, "us": 390, "futures": 480}.get(
+            market, 1440)
         step = _MINUTE_INTERVALS[_minute_interval(
             (d or {}).get("interval") or "1m")][1]
         out = []
@@ -27633,7 +28073,7 @@ class App:
                 out.append(None)
                 continue
             el = max(5, (i + 1) * step)
-            if market in ("cn", "hk", "us"):
+            if market in ("cn", "hk", "us", "futures"):
                 el = min(session, el)   # 有固定交易时段，不能超过一日
             exp = avg5 * el / float(session)
             out.append(cum / exp if exp > 0 else None)
@@ -27731,7 +28171,8 @@ class App:
         "res", "view", "view_pan", "scales", "cv_main", "cv_vol", "cv_ind",
         "chart_keys", "ind_name", "minute_mode", "minute_view", "_minute_pan",
         "_minute_n", "_minute_code", "_minute_data", "_minute_busy",
-        "_minute_ts", "_minute_gen", "_udraw", "_drag_x", "_drag_pan",
+        "_minute_ts", "_minute_gen", "_minute_draw_ctx", "_udraw",
+        "_drag_x", "_drag_pan",
         "_drag_moved", "_drag_job", "_wheel_job", "_resize_job",
         "_axis_lpad", "_auto_busy", "_tick_busy",
         "_pane_frame", "_pane_inner", "_pane_hdr",
@@ -27845,6 +28286,7 @@ class App:
         mc.bind("<B3-Motion>", self._user_draw_move)
         mc.bind("<ButtonRelease-3>", self._user_draw_end)
         mc.bind("<Escape>", lambda e: self._user_draw_cancel())
+        mc.bind("<Delete>", lambda e: self.undo_user_line())
 
     def _make_pane(self, symbol=""):
         pf = tk.Frame(self._chart_host, bg=DARK_BG)
@@ -27882,6 +28324,7 @@ class App:
                 "_minute_pan": 0, "_minute_n": None, "_minute_code": "",
                 "_minute_data": None, "_minute_busy": False,
                 "_minute_ts": 0.0, "_minute_gen": 0,
+                "_minute_draw_ctx": None,
                 "_udraw": None,
                 "_drag_x": None, "_drag_pan": 0, "_drag_moved": False,
                 "_drag_job": None, "_wheel_job": None, "_resize_job": None,
@@ -28062,17 +28505,108 @@ class App:
                 pass
             self._tip_win = None
 
+    def _mk_menu(self):
+        """主题化弹出菜单（画线/分屏/标签/图表右键菜单共用）。
+
+        此前 5 处调用误以为该方法存在，实际未定义：点铅笔按钮直接
+        AttributeError 被吞掉，这正是“按了没反应”的主因。"""
+        return tk.Menu(self.root, tearoff=0, bg=PANEL_BG, fg=FG_MAIN,
+                       activebackground=BTN_HOVER, activeforeground=FG_MAIN,
+                       font=("Microsoft YaHei", 10))
+
     def _draw_menu(self):
         m = self._mk_menu()
+        m.add_command(label="直线工具（左键拖拽）",
+                      command=lambda: self._arm_draw_tool("line"))
+        m.add_command(label="水平线工具（锁定起始价）",
+                      command=lambda: self._arm_draw_tool("hline"))
+        m.add_command(label="方框工具（左键拖拽）",
+                      command=lambda: self._arm_draw_tool("rect"))
+        m.add_separator()
         m.add_command(label="撤销最后一条线", command=self.undo_user_line)
         m.add_command(label="清空本股画线", command=self._clear_user_lines)
         m.add_separator()
+        m.add_command(label="自动画线（脚本·多轮优化）",
+                      command=self.auto_draw_lines)
+        m.add_checkbutton(label="显示自动线", variable=self.show_auto_lines,
+                          command=self._after_auto_lines_toggle)
+        m.add_separator()
         m.add_command(label="右键拖拽 = 直线", state="disabled")
         m.add_command(label="Ctrl+左键拖拽 = 方框", state="disabled")
-        m.add_command(label="Esc = 取消预览", state="disabled")
+        m.add_command(label="Esc = 退出画线工具（再次点击图标也可）",
+                      state="disabled")
         m.tk_popup(self._btn_draw.winfo_rootx(),
                    self._btn_draw.winfo_rooty()
                    + self._btn_draw.winfo_height())
+
+    def _minute_draw_allowed(self):
+        """分钟图允许画线：仅加密/期货（v7.5.64 扩展；A股/港美分钟
+        仍禁止——分钟窗口滚动快、锚点易漂移）。"""
+        if not self.minute_mode.get():
+            return False
+        code = ((self.res or {}).get("full_code")
+                or getattr(self, "_minute_code", "") or "")
+        return _market_of(code) in ("crypto", "futures")
+
+    def _can_draw_now(self):
+        """当前视图是否可画线：日K可；分钟仅加密/期货。"""
+        return not self.minute_mode.get() or self._minute_draw_allowed()
+
+    def _apply_draw_cursor(self):
+        """按 _draw_armed 给所有 pane 主图设十字光标（切 pane 不丢）。"""
+        cur = "crosshair" if getattr(self, "_draw_armed", None) else ""
+        cvs = []
+        try:
+            cvs.append(self.cv_main)
+        except Exception:
+            pass
+        for p in getattr(self, "panes", []) or []:
+            cv = p.get("cv_main")
+            if cv is not None and cv not in cvs:
+                cvs.append(cv)
+        for cv in cvs:
+            try:
+                cv.configure(cursor=cur)
+            except Exception:
+                pass
+
+    def _arm_draw_tool(self, kind):
+        """顶栏画线工具：按下即启用并保持（连续画线），再点同一图标
+        或 Esc 退出，点其他工具直接切换。画完一条不退出。"""
+        if self.minute_mode.get() and not self._minute_draw_allowed():
+            self.progress_var.set("分时画线仅限加密/期货分钟图，请切回日K")
+            return
+        if not self.res:
+            self.progress_var.set("先分析一只股票再画线")
+            return
+        if getattr(self, "_draw_armed", None) == kind:
+            self._cancel_draw_tool()
+            self.progress_var.set("已退出画线工具")
+            return
+        self._draw_armed = kind
+        self._refresh_draw_tools()
+        try:
+            self._btn_draw._paint()
+        except Exception:
+            pass
+        names = {"line": "直线", "hline": "水平线", "rect": "方框"}
+        scope = "（分钟图）" if self.minute_mode.get() else ""
+        self.progress_var.set(
+            f"画线工具：{names.get(kind, kind)}{scope}已启用——"
+            "在主图按住左键拖拽连续画线，Esc 或再点图标退出")
+        self._apply_draw_cursor()
+
+    def _cancel_draw_tool(self):
+        """退出顶栏画线工具并恢复所有 pane 光标。"""
+        if not getattr(self, "_draw_armed", None):
+            return
+        self._draw_armed = None
+        self._refresh_draw_tools()
+        try:
+            self._btn_draw._paint()
+        except Exception:
+            pass
+        self._apply_draw_cursor()
 
     def _clear_user_lines(self):
         code = self._user_lines_code()
@@ -28721,9 +29255,17 @@ class App:
             self._ind_click_pending = True
             return
         self._ind_click_pending = False
+        # 顶栏画线工具：按下即启用、连续画线（画完不退出，
+        # Esc / 再点图标退出）；分钟图仅加密/期货放行
+        tool = getattr(self, "_draw_armed", None)
+        if tool and event.widget is self.cv_main \
+                and self._can_draw_now() \
+                and not getattr(self, "_udraw", None):
+            self._user_draw_begin(event, tool)
+            return
         # Ctrl+左键：主图画方框（自动吸附）；不进入平移
         if (event.state & 0x4) and event.widget is self.cv_main \
-                and not self.minute_mode.get():
+                and self._can_draw_now():
             self._user_draw_begin(event, "rect")
             return
         if getattr(self, "_udraw", None):
@@ -28771,8 +29313,7 @@ class App:
 
     def _drag_move(self, event):
         if getattr(self, "_udraw", None):
-            if self._udraw.get("kind") == "rect":
-                self._user_draw_move(event)
+            self._user_draw_move(event)
             return
         if not self.res or not hasattr(self, "_drag_x") \
                 or self._drag_x is None:
@@ -28810,8 +29351,7 @@ class App:
             self._ind_context_menu(event)
             return
         if getattr(self, "_udraw", None):
-            if self._udraw.get("kind") == "rect":
-                self._user_draw_end(event)
+            self._user_draw_end(event)
             return
         self._drag_x = None
         # 拖动结束时立即补一次最终位置重绘
@@ -28842,8 +29382,17 @@ class App:
     # ---------- 用户画线（右键直线 / Ctrl+左键方框，自动吸附） ----------
 
     def _user_draw_plot(self):
-        """主图坐标信息；分时/无数据时返回 None（画线只在日K主图生效）。"""
-        if self.minute_mode.get() or not self.res or not self.view:
+        """主图坐标信息。日K返回 (sg, bars, n_real)；加密/期货分钟图
+        返回 ("MIN", ctx)（ctx 由 _draw_minute_view 写入，含窗口起点/
+        全量 stamps/bars 与分钟 x 映射参数），其余返回 None。"""
+        if self.minute_mode.get():
+            if not self._minute_draw_allowed():
+                return None
+            ctx = getattr(self, "_minute_draw_ctx", None)
+            if not ctx or ctx.get("n_vis", 0) < 2:
+                return None
+            return ("MIN", ctx)
+        if not self.res or not self.view:
             return None
         sg = self.scales.get("main")
         if not sg or sg.get("minute"):
@@ -28867,6 +29416,8 @@ class App:
         plot = self._user_draw_plot()
         if not plot:
             return None
+        if plot[0] == "MIN":
+            return self._user_draw_snap_minute(event, plot[1], start)
         sg, bars, n_real = plot
         xmin = sg["L"]
         xmax = sg["w"] - sg["R"]
@@ -28910,6 +29461,59 @@ class App:
             if idx == start["idx"]:            # 同一根 K → 垂直线
                 x = start["x"]
         return {"idx": idx, "date": sg["dates"][idx],
+                "price": round(float(price), 2), "x": x, "y": y}
+
+    def _user_draw_snap_minute(self, event, ctx, start=None):
+        """分钟图坐标吸附（加密/期货）：x 按可见序号反算（bw=(w-L-R)/(n-1)，
+        非日K的中心距 bw=pw/n），再换算全量序号；y 吸该分钟根 OHLC。
+        锚点用 stamp（"MM-DD HH:MM"）+ 全量序号 i，抗窗口平移/缩放。"""
+        xmin = ctx["L"]
+        xmax = ctx["w"] - ctx["R"]
+        ymin = ctx["T"]
+        ymax = ctx["T"] + ctx["ph"]
+        if not (xmin <= event.x <= xmax and ymin <= event.y <= ymax):
+            return None
+        bw = ctx.get("bw") or 0
+        if bw <= 0:
+            return None
+        n_vis = int(ctx["n_vis"])
+        vis = int(round((event.x - xmin) / bw))
+        vis = max(0, min(n_vis - 1, vis))
+        idx = int(ctx["start"]) + vis
+        lo, hi = ctx["lo"], ctx["hi"]
+        span = max(1e-9, hi - lo)
+        ph = max(1e-9, ctx["ph"])
+        y = max(min(event.y, ymax), ymin)
+        price = hi - (y - ymin) / ph * (hi - lo)
+        bars = ctx.get("bars") or []
+        b = bars[idx] if 0 <= idx < len(bars) else {}
+        snap_px = 12 if getattr(self, "compact", False) else 10
+        best, best_dy = None, None
+        for key in ("open", "high", "low", "close"):
+            try:
+                val = float(b.get(key))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            yy = ymin + (hi - val) / span * ph
+            dy = abs(yy - y)
+            if best_dy is None or dy < best_dy:
+                best, best_dy = val, dy
+        if best is not None and best_dy is not None and best_dy <= snap_px:
+            price = best
+        else:
+            price = round(price, 2)
+        y = ymin + (hi - price) / span * ph
+        x = xmin + bw * vis
+        if start is not None:
+            if abs(y - start["y"]) <= 5:
+                price, y = start["price"], start["y"]
+            if idx == start.get("idx"):
+                x = start["x"]
+        stamps = ctx.get("stamps") or []
+        stamp = stamps[idx] if 0 <= idx < len(stamps) else ""
+        return {"idx": idx, "vis": vis, "date": stamp, "stamp": stamp,
                 "price": round(float(price), 2), "x": x, "y": y}
 
     def _user_draw_clear_preview(self, u):
@@ -28969,6 +29573,9 @@ class App:
         p = self._user_draw_snap(event, start=u["a"])
         if not p:
             return
+        if u["kind"] == "hline":      # 水平线：价格锁定在起点
+            p["price"] = u["a"]["price"]
+            p["y"] = u["a"]["y"]
         u["b"] = p
         cv = self.cv_main
         try:
@@ -28995,33 +29602,43 @@ class App:
             return
         p = self._user_draw_snap(event, start=u["a"])
         if p:
+            if u["kind"] == "hline":
+                p["price"] = u["a"]["price"]
+                p["y"] = u["a"]["y"]
             u["b"] = p
         a, b, kind = u["a"], u["b"], u["kind"]
-        if kind == "line":
+        if kind in ("line", "hline"):
             ok = abs(b["x"] - a["x"]) >= 3 or abs(b["y"] - a["y"]) >= 3
         else:
             ok = abs(b["x"] - a["x"]) >= 3 and abs(b["y"] - a["y"]) >= 3
         self._udraw = None
         self._user_draw_clear_preview(u)
-        code = (self.res or {}).get("full_code")
+        # 注意：工具模式下画完不退出（连续画线）；仅 Esc/再点头标退出
+        code = self._user_lines_code()
         if not ok:
             self.hover_var.set("")
-            if kind == "line":
-                # v7.5.30：右键单击（未拖动）= 主图显示开关菜单
+            # v7.5.30：右键单击（未拖动）= 主图显示开关菜单；
+            # 左键（顶栏工具/Ctrl）未拖动不弹菜单。
+            if kind == "line" and getattr(event, "num", None) == 3:
                 self._main_context_menu(event)
             return
         if not code:
             self.hover_var.set("")
             return
+        def _pt(p):
+            d = {"date": p.get("date", ""), "price": p["price"]}
+            if p.get("stamp"):
+                d["stamp"] = p["stamp"]
+                d["i"] = p.get("idx")
+            return d
         items = self._user_lines.setdefault(code, [])
-        items.append({"kind": kind,
-                      "a": {"date": a["date"], "price": a["price"]},
-                      "b": {"date": b["date"], "price": b["price"]}})
+        items.append({"kind": "line" if kind == "hline" else kind,
+                      "a": _pt(a), "b": _pt(b)})
         if len(items) > USER_LINES_MAX:
             del items[:-USER_LINES_MAX]
         _user_drawings_save(self._user_lines)
         self._sync_user_lines()
-        self.hover_var.set("已保存画线（右键直线 / Ctrl+左键方框，Esc 取消）")
+        self.hover_var.set("已保存画线（顶栏工具 / 右键直线 / Ctrl+左键方框）")
         self._rerender()
 
     def _main_context_menu(self, event):
@@ -29057,12 +29674,19 @@ class App:
     def _user_draw_cancel(self):
         u = getattr(self, "_udraw", None)
         self._udraw = None
+        self._cancel_draw_tool()
         if u:
             self._user_draw_clear_preview(u)
             self.hover_var.set("")
 
     def _user_lines_code(self):
-        return (self.res or {}).get("full_code")
+        """当前画线分桶键：日K=代码本身；加密/期货分钟图=
+        代码@周期（与日K分桶隔离，老 user_drawings.json 零迁移）。"""
+        code = (self.res or {}).get("full_code")
+        if code and self.minute_mode.get() \
+                and self._minute_draw_allowed():
+            return f"{code}@{self._minute_interval_value() or '1m'}"
+        return code
 
     def _sync_user_lines(self):
         """把当前股票手动画线挂到 res，供 AI 上下文/工具读取。"""
@@ -29111,7 +29735,13 @@ class App:
         self.progress_var.set("已清空手动画线")
 
     def auto_draw_lines(self):
-        """纯脚本自动画线：后台多轮优化，结果缓存在会话内。"""
+        """纯脚本自动画线：长周期两段式懒加载（v7.5.64 增强）。
+
+        - 周期：默认取 400 根日K（不再随视野根数缩到 120；上限 600）；
+        - 第一段 rounds=1 快速预览算完即缓存并上图（用户立刻能看）；
+        - 第二段 rounds=3 多轮精修完成后整层擦除重绘（_rerender 重画
+          auto_lines 图层），预览自动被最终结果替换。
+        两段都在后台线程；_auto_gen 代际号丢弃过期回调（切股/重触发）。"""
         res = getattr(self, "res", None)
         if not res:
             self.progress_var.set("先分析一只股票再自动画线")
@@ -29124,45 +29754,79 @@ class App:
         if len(rows) < 40 or not code:
             self.progress_var.set("K线不足，无法自动画线")
             return
-        self._auto_busy = True
-        self.progress_var.set("自动画线：脚本多轮优化中…")
         try:
             n_view = int(self.show_n.get())
         except Exception:
             n_view = 60
-        n_auto = max(120, min(600, n_view * 2))
+        n_auto = max(400, min(600, n_view * 2))
+        bars_in = rows[-n_auto:]
+        self._auto_busy = True
+        self._auto_gen = getattr(self, "_auto_gen", 0) + 1
+        gen = self._auto_gen
+        self.progress_var.set(
+            f"自动画线：快速预览计算中（{len(bars_in)}根日K）…")
 
         def work():
+            import auto_lines
+            out1 = err1 = None
+            try:
+                out1 = auto_lines.auto_draw(bars_in, rounds=1,
+                                            max_bars=n_auto)
+            except Exception as e:
+                log.exception("自动画线预览失败")
+                err1 = e
+            self._safe_after(
+                0, lambda: self._auto_draw_done(code, out1, err1, gen,
+                                                "preview"))
             out = err = None
             try:
-                import auto_lines
-                out = auto_lines.auto_draw(rows[-n_auto:], rounds=3,
+                out = auto_lines.auto_draw(bars_in, rounds=3,
                                            max_bars=n_auto)
             except Exception as e:
-                log.exception("自动画线脚本失败")
+                log.exception("自动画线精修失败")
                 err = e
-            self._safe_after(0,
-                             lambda: self._auto_draw_done(code, out, err))
+            self._safe_after(
+                0, lambda: self._auto_draw_done(code, out, err, gen,
+                                                "final"))
 
         threading.Thread(target=work, daemon=True,
                          name=f"auto-lines-{code}").start()
 
-    def _auto_draw_done(self, code, out, err):
-        self._auto_busy = False
+    def _auto_draw_done(self, code, out, err, gen=None, stage="final"):
+        if gen is not None and gen != getattr(self, "_auto_gen", 0):
+            return      # 过期代际（已切股/重新触发）：丢弃，不刷错 pane
+        final = stage == "final"
         if err or not out:
-            self.progress_var.set(f"自动画线失败：{err or '无结果'}")
+            if final:
+                self._auto_busy = False
+                if (getattr(self, "_auto_lines", {}) or {}).get(code):
+                    self.progress_var.set("自动画线精修失败，保留快速预览")
+                else:
+                    self.progress_var.set(
+                        f"自动画线失败：{err or '无结果'}")
             return
-        if not self.res or self.res.get("full_code") != code:
-            return
+        # 总是先写会话缓存（即使已切到别的股票，回切即可见）；
+        # 只有当前图正是该代码时才重绘（重绘即擦除上一段预览）
         self._auto_lines[code] = out
-        self.show_auto_lines.set(True)
-        self._rerender()
-        meta = out.get("meta") or {}
-        self.progress_var.set(
-            f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
-            f"{len(out.get('segs') or [])}趋势通道 / "
-            f"{len(out.get('zones') or [])}区间"
-            f"（{meta.get('elapsed_sec', 0):.2f}s，{meta.get('rounds', 3)}轮）")
+        cur = bool(self.res and self.res.get("full_code") == code)
+        if stage == "preview":
+            self.show_auto_lines.set(True)
+        if cur:
+            self._refresh_auto_eye()
+            self._rerender()
+            if stage == "preview":
+                self.progress_var.set(
+                    "自动画线预览已显示，正在多轮精修（完成后擦除重绘）…")
+        if final:
+            self._auto_busy = False
+            if cur:
+                meta = out.get("meta") or {}
+                self.progress_var.set(
+                    f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
+                    f"{len(out.get('segs') or [])}趋势通道 / "
+                    f"{len(out.get('zones') or [])}区间"
+                    f"（{meta.get('bars', '')}根，"
+                    f"{meta.get('elapsed_sec', 0):.2f}s，3轮精修重绘）")
 
     @staticmethod
     def _clip_segment(x1, y1, x2, y2, xmin, ymin, xmax, ymax):
@@ -29768,25 +30432,57 @@ class App:
     def _draw_user_lines(self, cv, g, xs, ymap):
         """绘制用户手动画线（日期+价格锚定，按当前视野映射，越界裁剪）。"""
         res = getattr(self, "res", None)
-        if not res or self.minute_mode.get():
+        if not res:
             return
-        items = (self._user_lines or {}).get(res.get("full_code")) or []
+        minute = self.minute_mode.get()
+        if minute and not self._minute_draw_allowed():
+            return
+        items = (self._user_lines or {}).get(
+            self._user_lines_code()) or []
         rows = res.get("disp_rows") or []
-        if not items or not rows:
+        if not items:
             return
-        off = int((self.view or {}).get("off", 0))
-        didx = {r.get("date"): i - off for i, r in enumerate(rows)}
+        off = 0
+        didx = {}
+        smap = {}
+        mstart, nvis = 0, 0
+        if minute:
+            ctx = getattr(self, "_minute_draw_ctx", None)
+            if not ctx:
+                return
+            mstart, nvis = int(ctx.get("start") or 0), int(
+                ctx.get("n_vis") or 0)
+            for i, st in enumerate(ctx.get("stamps") or []):
+                smap.setdefault(st, i)
+            if not smap or nvis < 1:
+                return
+        else:
+            if not rows:
+                return
+            off = int((self.view or {}).get("off", 0))
+            didx = {r.get("date"): i - off for i, r in enumerate(rows)}
         xmin, xmax = g["L"], g["w"] - g["R"]
         ymin, ymax = g["T"], g["T"] + g["ph"]
         for it in items:
             try:
-                ia = didx.get(it["a"]["date"])
-                ib = didx.get(it["b"]["date"])
-                if ia is None or ib is None:
-                    continue
+                if minute:
+                    fa = smap.get(it["a"].get("stamp")
+                                  or it["a"].get("date"))
+                    fb = smap.get(it["b"].get("stamp")
+                                  or it["b"].get("date"))
+                    if fa is None or fb is None:
+                        continue
+                    ia, ib = fa - mstart, fb - mstart
+                    if not (0 <= ia < nvis and 0 <= ib < nvis):
+                        continue
+                else:
+                    ia = didx.get(it["a"]["date"])
+                    ib = didx.get(it["b"]["date"])
+                    if ia is None or ib is None:
+                        continue
                 pa = float(it["a"]["price"])
                 pb = float(it["b"]["price"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, AttributeError):
                 continue
             x1, y1 = xs(ia), ymap(pa)
             x2, y2 = xs(ib), ymap(pb)
@@ -29800,6 +30496,16 @@ class App:
                 cv.create_rectangle(rx1, ry1, rx2, ry2, fill=DRAW_C,
                                     stipple="gray12", outline=DRAW_C,
                                     width=max(1, ind_w()))
+                lo, hi = sorted((pa, pb))
+                _ut = f"{lo:.2f}~{hi:.2f}"
+                _uw = self._text_px(cv, _ut, 8, "Microsoft YaHei")
+                _ux = max(rx1 + 3, min(rx2 - _uw - 5, xmin + 2))
+                _uy = max(ry1 + 9, ymin + 9)
+                cv.create_rectangle(_ux - 2, _uy - 8, _ux + _uw + 4,
+                                    _uy + 8, fill=PANEL_BG,
+                                    outline=DRAW_C)
+                cv.create_text(_ux + _uw / 2, _uy, text=_ut,
+                               fill=DRAW_C, font=("Microsoft YaHei", 8))
                 continue
             seg = self._clip_segment(x1, y1, x2, y2,
                                      xmin, ymin, xmax, ymax)
@@ -29812,9 +30518,38 @@ class App:
                         and ymin - 1 <= py <= ymax + 1:
                     cv.create_oval(px - 2.5, py - 2.5, px + 2.5, py + 2.5,
                                    fill=DRAW_C, outline="")
+            # 手动画线价格标签：贴在较靠右的端点，可读性更好
+            lx, ly, lp = ((x2, y2, pb) if x2 >= x1 else (x1, y1, pa))
+            _ut = f"{lp:.2f}"
+            _uw = self._text_px(cv, _ut, 8, "Consolas")
+            if lx + _uw + 8 <= xmax:
+                _ux, _anc = lx + 6, "w"
+            else:
+                _ux, _anc = lx - 6, "e"
+                _ux = max(_ux, xmin + _uw + 4)
+            _uy = max(ymin + 9, min(ly - 9, ymax - 9))
+            _bx = _ux - 2 if _anc == "w" else _ux - _uw - 2
+            cv.create_rectangle(_bx, _uy - 8, _bx + _uw + 4, _uy + 8,
+                                fill=PANEL_BG, outline=DRAW_C)
+            cv.create_text(_bx + _uw / 2 + 2, _uy, text=_ut,
+                           fill=DRAW_C, font=("Consolas", 8, "bold"))
 
     def _draw_auto_lines(self, cv, g, xs, ymap):
-        """绘制纯脚本自动画线（orange 图层；与 AI 线/用户线分层）。"""
+        """绘制纯脚本自动画线（v7.5.64 可读性重做）。
+
+        可读性要点：
+        ① 语义分色——支撑=跌色、压力=涨色、趋势=金、通道=紫、区间=蓝、
+           破位提示=金；不再所有内容一律橙色；
+        ② 最近的支撑/压力加粗，其余细虚线，避免“满屏一样粗”；
+        ③ 标签统一深色底框+同色描边，同一列自动上下错位/左右换边，
+           不与图例、其他自动标签重叠；
+        ④ 左上角自动线图例，并保留“自动·”前缀，和 AI 线（AI·）区分；
+        ⑤ 区间只留淡点阵填充+顶部标签，不抢 K 线主体；
+        ⑥ 历史疏密（v7.5.64 末补）：最近 45 根之外只画箱体（区间，
+           引擎侧已含纳率校验）与大趋势线（跨度 ≥40 根）；通道须整段
+           在近端、幽灵线/短趋势/旧标注须触及近端才画，水平位为现价
+           参考线不受此限。避免历史区满屏线遮挡 K 线。
+        """
         res = getattr(self, "res", None)
         if not res or not self.show_auto_lines.get():
             return
@@ -29827,13 +30562,136 @@ class App:
             return
         off = int((self.view or {}).get("off", 0))
         didx = {r.get("date"): i - off for i, r in enumerate(rows)}
+        # 历史疏密：最近 45 根之外只留箱体 + 大趋势线（见 docstring ⑥）
+        _vis_vals = list(didx.values())
+        recent_from = (max(_vis_vals) - 44) if _vis_vals else 0
         xmin, xmax = g["L"], g["w"] - g["R"]
         ymin, ymax = g["T"], g["T"] + g["ph"]
-        bot = ymax
-        col = globals().get("C_ORANGE", "#ffa94d")
         font = ("Microsoft YaHei", 8)
-        # 区间
-        for z in (data.get("zones") or [])[:3]:
+        font_b = ("Microsoft YaHei", 8, "bold")
+        col_zone = C_BLUE
+        col_trend = C_GOLD
+        col_channel = C_PURPLE
+        col_warn = C_GOLD
+        try:
+            close = float((data.get("meta") or {}).get("close"))
+        except (TypeError, ValueError):
+            close = None
+
+        # ---- 标签避让：同一图层内不叠字（深色底框 + 同色描边） ----
+        placed = []
+
+        def _free(box):
+            for b in placed:
+                if box[0] < b[2] and box[2] > b[0] \
+                        and box[1] < b[3] and box[3] > b[1]:
+                    return False
+            return True
+
+        def _label(txt, col, x, y, anchor="w", bold=False,
+                   alt_x=None, text_color=None, shifts=None):
+            """放标签：先在原 y；冲突时换边/上下错位。返回落点框或 None。"""
+            tw = self._text_px(cv, txt, 8, "Microsoft YaHei")
+            if tw <= 0:
+                return None
+            anchors = [(x, anchor)]
+            if alt_x is not None:
+                anchors.append((alt_x, "w" if anchor == "e" else "e"))
+            for dy in (shifts or (0, -17, 17, -34, 34, -51, 51, -68, 68)):
+                for ax, aa in anchors:
+                    yy = y + dy
+                    if yy - 9 < ymin + 1 or yy + 9 > ymax - 1:
+                        continue
+                    if aa == "e":
+                        xx = max(xmin + tw + 6, min(ax, xmax - 3))
+                        box = (xx - tw - 5, yy - 9, xx + 2, yy + 9)
+                    else:
+                        xx = max(xmin + 2, min(ax, xmax - tw - 6))
+                        box = (xx - 2, yy - 9, xx + tw + 5, yy + 9)
+                    if not _free(box):
+                        continue
+                    placed.append(box)
+                    cv.create_rectangle(
+                        box[0], box[1], box[2], box[3],
+                        fill=PANEL_BG, outline=col, width=1,
+                        tags="auto_lines")
+                    cv.create_text(
+                        (box[0] + box[2]) / 2, yy, text=txt,
+                        fill=text_color or col,
+                        font=font_b if bold else font,
+                        tags="auto_lines")
+                    return box
+            return None
+
+        levels = data.get("lines") or []
+        segs_all = data.get("segs") or []
+        zones = data.get("zones") or []
+        def _seg_vis(s):
+            a, b = (s or {}).get("a") or {}, (s or {}).get("b") or {}
+            ia, ib = didx.get(a.get("date")), didx.get(b.get("date"))
+            if ia is None or ib is None:
+                return None
+            return (ia, ib) if ia <= ib else (ib, ia)
+
+        def _seg_recent(s):
+            """该线段是否能通过历史疏密过滤（与下方绘制共用规则）。"""
+            v = _seg_vis(s)
+            if v is None:
+                return False
+            kind = (s or {}).get("kind") or "trend"
+            lo_i, hi_i = v
+            if kind == "trend":
+                return hi_i - lo_i >= 40 or lo_i >= recent_from
+            if kind == "channel":
+                return lo_i >= recent_from
+            return hi_i >= recent_from
+
+        has_sup = any((lv or {}).get("kind") == "support" for lv in levels)
+        has_res = any((lv or {}).get("kind") == "resistance"
+                      for lv in levels)
+        has_trend = any((s or {}).get("kind") == "trend"
+                        and _seg_recent(s) for s in segs_all)
+        has_channel = any((s or {}).get("kind") == "channel"
+                          and _seg_recent(s) for s in segs_all)
+        legend = []
+        if has_sup:
+            legend.append(("支撑", DOWN))
+        if has_res:
+            legend.append(("压力", UP))
+        if has_trend:
+            legend.append(("趋势", col_trend))
+        if has_channel:
+            legend.append(("通道", col_channel))
+        if zones:
+            legend.append(("区间", col_zone))
+
+        # ---- 图例：左上角一行，先占位避免标签压上去 ----
+        if legend:
+            t5_on = bool(res.get("t5_pred")
+                         and (self.view or {}).get("at_latest", True))
+            ly = ymin + (27 if t5_on else 12)
+            lx = xmin + 2
+            lw = self._text_px(cv, "自动线", 8, "Microsoft YaHei")
+            for name, _c in legend:
+                lw += 12 + self._text_px(cv, name, 8, "Microsoft YaHei") + 6
+            if ly + 9 < ymax - 1 and lw + 8 < xmax - xmin:
+                placed.append((lx - 2, ly - 9, min(lx + lw, xmax),
+                               ly + 9))
+                cv.create_text(lx, ly, text="自动线", anchor="w",
+                               fill=TITLE_TXT, font=font, tags="auto_lines")
+                cx = lx + self._text_px(cv, "自动线", 8,
+                                        "Microsoft YaHei") + 7
+                for name, _c in legend:
+                    cv.create_line(cx, ly, cx + 8, ly, fill=_c, width=2,
+                                   tags="auto_lines")
+                    cx += 10
+                    cv.create_text(cx, ly, text=name, anchor="w",
+                                   fill=_c, font=font, tags="auto_lines")
+                    cx += self._text_px(cv, name, 8,
+                                        "Microsoft YaHei") + 6
+
+        # ---- 区间：淡点阵 + 顶部标签（文字用亮色 FG_MAIN） ----
+        for z in zones[:3]:
             try:
                 ia = didx.get((z.get("a") or {}).get("date"))
                 ib = didx.get((z.get("b") or {}).get("date"))
@@ -29849,39 +30707,52 @@ class App:
             y1, y2 = max(y1, ymin), min(y2, ymax)
             if x2 - x1 < 1 or y2 - y1 < 1:
                 continue
-            cv.create_rectangle(x1, y1, x2, y2, fill=col,
-                                stipple="gray12", outline=col,
-                                width=max(1, ind_w()), tags="auto_lines")
-            lab = f"自动·{z.get('label') or '区间'}"
-            _tw = self._text_px(cv, lab, 8, "Microsoft YaHei")
-            _ty = min(max(y1 + 8, ymin + 9), ymax - 9)
-            cv.create_rectangle(x1 + 2, _ty - 9, x1 + 6 + _tw, _ty + 9,
-                                fill=PANEL_BG, outline=col,
+            cv.create_rectangle(x1, y1, x2, y2, fill=col_zone,
+                                stipple="gray12", outline=col_zone,
+                                dash=(4, 4), width=max(1, ind_w()),
                                 tags="auto_lines")
-            cv.create_text(x1 + 4, _ty, text=lab, anchor="w",
-                           fill=FG_MAIN, font=font, tags="auto_lines")
-        # 水平位
-        for lv in (data.get("lines") or [])[:8]:
+            _label(f"自动·{z.get('label') or '区间'}", col_zone,
+                   x1 + 5, y1 + 9, text_color=FG_MAIN,
+                   shifts=(0, -17, 17))
+
+        # ---- 水平位：支撑绿 / 压力红；最近的两条加粗 ----
+        lvls = []
+        for lv in levels[:8]:
             try:
                 pv = float(lv.get("price"))
             except (TypeError, ValueError):
                 continue
+            side = lv.get("kind")
+            if side not in ("support", "resistance"):
+                side = "resistance"
+            lab = str(lv.get("label")
+                      or ("支撑" if side == "support" else "压力"))
+            lvls.append((side, pv, lab))
+        near = {}
+        if close and close > 0:
+            for side in ("support", "resistance"):
+                arr = [p for s, p, _ in lvls if s == side]
+                if arr:
+                    near[side] = min(arr, key=lambda p: abs(p - close))
+        for side, pv, lab in lvls:
             yy = ymap(pv)
             if not (ymin <= yy <= ymax):
                 continue
-            cv.create_line(xmin, yy, xmax, yy, fill=col,
-                           dash=(4, 3), width=max(1, ind_w()),
-                           tags="auto_lines")
-            txt = f"自动·{lv.get('label') or '位'} {pv:.2f}"
-            tw = self._text_px(cv, txt, 8, "Microsoft YaHei")
-            tx = max(xmax - 4, xmin + 6 + tw)
-            ly = max(yy - 8, ymin + 8)
-            cv.create_rectangle(tx - tw - 4, ly - 8, tx + 4, ly + 8,
-                                fill=PANEL_BG, outline=col, tags="auto_lines")
-            cv.create_text(tx, ly, text=txt, anchor="e", fill=col,
-                           font=font, tags="auto_lines")
-        # 趋势 / 通道
-        for sg_ in (data.get("segs") or [])[:6]:
+            col = DOWN if side == "support" else UP
+            strong = (side in near
+                      and abs(pv - near[side]) <= 1e-6)
+            cv.create_line(
+                xmin, yy, xmax, yy, fill=col,
+                dash=(5, 3) if strong else (2, 3),
+                width=(max(2, ind_w() + 1) if strong
+                       else max(1, ind_w())),
+                tags="auto_lines")
+            _label(f"自动·{lab} {pv:.2f}", col, xmax - 4, yy,
+                   anchor="e", bold=strong, alt_x=xmin + 4)
+
+        # ---- 趋势 / 通道 / 破位幽灵线（先画线，标签最后统一放） ----
+        seg_labels = []
+        for sg_ in segs_all[:8]:
             try:
                 a, b = sg_.get("a") or {}, sg_.get("b") or {}
                 ia = didx.get(a.get("date"))
@@ -29892,6 +30763,13 @@ class App:
                 x2, y2 = xs(ib), ymap(float(b["price"]))
             except (KeyError, TypeError, ValueError):
                 continue
+            kind = sg_.get("kind") or "trend"
+            col = {"trend": col_trend, "channel": col_channel,
+                   "support": DOWN, "resistance": UP}.get(kind, col_trend)
+            ghost = str(sg_.get("label") or "").startswith("破位")
+            # 历史疏密：大趋势线/整段在近端的通道/触及近端的幽灵线才画
+            if not _seg_recent(sg_):
+                continue
             if sg_.get("extend") and x2 != x1:
                 t = (xmax - x1) / (x2 - x1)
                 x2, y2 = xmax, y1 + t * (y2 - y1)
@@ -29899,38 +30777,41 @@ class App:
                                      xmin, ymin, xmax, ymax)
             if not seg:
                 continue
-            kw = {"fill": col, "width": max(1, ind_w() + 1)}
-            if sg_.get("dash", False):
+            kw = {"fill": col,
+                  "width": max(1, ind_w() + (1 if kind == "trend" else 0)),
+                  "tags": "auto_lines"}
+            if sg_.get("dash") or ghost or kind == "channel":
                 kw["dash"] = (5, 3)
-            kw["tags"] = "auto_lines"
             cv.create_line(*seg, **kw)
             lab = sg_.get("label")
-            if lab:
-                stxt = f"自动·{lab}"
-                stw = self._text_px(cv, stxt, 8, "Microsoft YaHei")
-                stx = min(seg[2] + 4, xmax - stw - 4)
-                sty = max(ymin + 8, min(seg[3] - 9, bot - 8))
-                cv.create_text(stx, sty, text=stxt, anchor="w",
-                               fill=col,
-                               font=("Microsoft YaHei", 8, "bold"),
-                               tags="auto_lines")
-        # 文字标注
+            # 破位幽灵线已有 note 专门说明，不再重复挂一条长标签
+            if lab and not ghost:
+                seg_labels.append((f"自动·{lab}", col, seg, kind))
+
+        # ---- 破位/文字标注：优先于趋势标签，底框 + 虚线引线 ----
         for nt in (data.get("notes") or [])[:6]:
             try:
                 i = didx.get(nt.get("date"))
-                if i is None:
+                if i is None or i < recent_from:
                     continue
                 x, y = xs(i), ymap(float(nt["price"]))
-                txt = f"自动·{nt.get('text') or ''}"
             except (KeyError, TypeError, ValueError):
                 continue
-            tw = self._text_px(cv, txt, 8, "Microsoft YaHei")
-            tx = min(x + 6, xmax - tw - 6)
-            ty = min(max(y - 12, ymin + 10), bot - 8)
-            cv.create_rectangle(tx - 2, ty - 8, tx + tw + 4, ty + 8,
-                                fill=PANEL_BG, outline=col, tags="auto_lines")
-            cv.create_text(tx + tw / 2, ty, text=txt, fill=col,
-                           font=font, tags="auto_lines")
+            box = _label(f"自动·{nt.get('text') or ''}", col_warn,
+                         x + 8, y - 12, bold=True, text_color=FG_MAIN,
+                         shifts=(0, -17, 17, -34, 34, -51, 51))
+            if box:
+                tx = box[0] if box[0] > x else box[2]
+                cv.create_line(x, y, tx, (box[1] + box[3]) / 2,
+                               fill=col_warn, dash=(2, 2),
+                               tags="auto_lines")
+
+        # ---- 趋势/通道标签：放线段中部，冲突时可少画一条标签保清晰 ----
+        for txt, col, seg, kind in seg_labels:
+            mx = (seg[0] + seg[2]) / 2
+            my = (seg[1] + seg[3]) / 2
+            _label(txt, col, mx + 4, my - 10, bold=(kind == "trend"),
+                   shifts=(0, -17, 17, -34, 34))
 
     # ---------- 成交量 ----------
 
