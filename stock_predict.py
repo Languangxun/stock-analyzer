@@ -190,8 +190,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 标签页关闭修复+画线重试补强）
-APP_VERSION = "7.5.72"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
+APP_VERSION = "7.5.73"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -7521,8 +7521,10 @@ def _market_today(full=""):
     """
     if full and _market_of(full) == "crypto":
         return time.strftime("%Y-%m-%d", time.gmtime())
-    if full and _market_of(full) == "futures":
-        return _fut_trade_date()
+    # 期货刻意不用 _fut_trade_date（v7.5.73 回退）：本函数供盘中实时
+    # bar 与快照日期比较（analyze 的 snap_d == today 门控），快照时间
+    # 是自然时刻；映射成交易日会让夜盘（自然日≠交易日）永远对不上、
+    # 实时K线不出。交易日口径只在 _market_last_expected 里用。
     return time.strftime("%Y-%m-%d")
 
 
@@ -12928,10 +12930,23 @@ def _ah_norm_name(name):
 
 
 def _ah_pair_map():
-    """{full_code: 配对 full_code}（H↔A 双向），进程内缓存一次构建。
-    名称归一后唯一匹配才成对（多对多/同名歧义不配对，宁缺毋滥）。"""
-    if _AH_PAIR_CACHE:
+    """{full_code: 配对 full_code}（H↔A 双向），进程内缓存（stocks 表
+    内容签名变化时自动重建，v7.5.73）。名称归一后唯一匹配才成对
+    （多对多/同名歧义不配对，宁缺毋滥）。"""
+    try:
+        with db_conn() as conn:
+            _sig_row = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM stocks"
+            ).fetchone()
+        _sig = tuple(_sig_row) if _sig_row else None
+    except Exception:
+        _sig = None
+    if _AH_PAIR_CACHE and _AH_PAIR_CACHE.get("__sig__") == _sig:
         return _AH_PAIR_CACHE
+    _AH_PAIR_CACHE.pop("__sig__", None)
+    _AH_PAIR_CACHE.clear()
+    if _sig is not None:
+        _AH_PAIR_CACHE["__sig__"] = _sig
     try:
         with db_conn() as conn:
             rows = conn.execute(
@@ -21613,7 +21628,8 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         if on_event and reasoning:
             on_event("reasoning", reasoning)
         if not calls:
-            if _vision_ctx and not _drew and not _draw_retried:
+            if _vision_ctx and not _drew and not _draw_retried \
+                    and not _ai_has_draw_obj(content):
                 # 带图分析必须画线（v7.5.70）：小模型（sm703）常只写文字
                 # 不调 draw_lines——补一轮强制指令再给一次机会。
                 # v7.5.72：附上真实可见价格区间，防小模型编造价位被

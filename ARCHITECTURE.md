@@ -117,7 +117,7 @@
   （`nf_` 字段同 `_order_book_fut`）接入 `fetch_market_daily/quote`
   竞速；期货交易日口径 `_fut_trade_date`（21:00 夜盘计下一交易日、
   周五夜计周一、午夜后属当晚交易日）统一供 `_market_today`/
-  `_market_last_expected`（夜盘中回退上一交易日、白盘收市取当日）；
+  `_market_last_expected`（夜盘中回退上一交易日、白盘收市取当日）（v7.5.73：`_market_today` 改回自然日口径，交易日只供新鲜度判定——映射 today 会让夜盘快照对不上、实时 bar 不出）；
   国内期货分钟线试 quant `/api/kline?period=<interval>`（不支持则
   拒收回落缓存，不拿日K冒充；新浪分钟接口已下线），国际期货改
   Yahoo 多日窗口；分钟量比补 futures 480 分钟时段；
@@ -1892,6 +1892,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.73**<br>（2026-12-12） | **审计修复批**：①期货 `_market_today` 交易日映射致夜盘实时bar不出→改回自然日（交易日口径仅 `_market_last_expected`）；②图标 Enter/Leave 被 _bind_tip 后绑冲掉致 hover 失效→先 tip 后 add=True 追加+Leave 清按下态；③AH 配对缓存加 stocks 内容签名自动失效；④画线重试已有 ai-lines 块时跳过；⑤`_draw_minute_view` 拖拽守卫；`APP_VERSION=7.5.73`，CLI 重新生成 |
 | **v7.5.72**<br>（2026-12-12） | **标签页关闭修复**：关含首 pane 的标签页会连带销毁其帧内 sash，`_layout_panes` 抛 TclError 中断标签条重建（关不掉）；`_ensure_sashes` 存活自检+grid 内层帧重建、`_close_tab` 先换活动 pane 再布局+索引跟随、 `_apply_fold/_row_hw` 销毁守卫；附带画线重试触发放宽（问题含画线/形态关键词）+真实价格区间注入+describe/重试落日志；`APP_VERSION=7.5.72`，CLI 重新生成 |
 | **v7.5.71**<br>（2026-12-12） | **新增 A/H 溢价消融候选**：`_sig_ah_premium`（溢价=A(CNY)/0.92/H−1 近120观测 z 越±1σ，港股低溢价买入/A股镜像）进 GUI 消融池、信号胜率、主分析与研究 gens；配对由 stocks 名称归一唯一匹配（去括号/尾缀/中国前缀/行业词，优先 hk0xxxx 标准代码破双份），实测 105 对（平安/工行/中移动等），无配对恒空落选；3.8 节同步，`APP_VERSION=7.5.71`，CLI 重新生成 |
 | **v7.5.70**<br>（2026-12-12） | **微型看图模型 + sm703 放开输出与必画线**：主模型无原生视觉时由本地视觉小模型（默认 qwen2.5vl:3b）读图转文字再注入文本主模型（失败回退纯文本+状态提示）；本地路由自动 max_tokens=8192/温度≤0.2，Modelfile num_ctx 2048→8192；带图工具轮漏调 draw_lines 自动补一轮强制重试；3.9 节同步，`APP_VERSION=7.5.70`，CLI 重新生成 |
