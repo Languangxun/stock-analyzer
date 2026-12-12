@@ -66,6 +66,7 @@ LABEL_TO_ALGO = {
     "LGBM预测": "lgbm",
     "sm701上涨概率": "sm701",
     "异动·全市场相似": "analog",
+    "A/H溢价均值回归": "ah_premium",
     "多维评分": "composite",
     "策略工坊·外部策略": "studio",
 }

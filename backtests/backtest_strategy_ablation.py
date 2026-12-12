@@ -41,7 +41,7 @@ from stock_gui import (
     _sig_macd, _sig_kdj, _sig_rsi, _sig_boll, _sig_ma_trend, _sig_l1_pattern,
     _sig_chip_peak, _sig_sector_rot, _sig_l2_industry,
     _sig_vol_ratio, _sig_lgbm, _sig_analog, _sig_sm701_from_probs,
-    _signal_ic,
+    _sig_ah_premium, _signal_ic,
     _composite_signals, _composite_precompute,
     _bt_events, _precompute_atr, _bull_bear_score, _regime_map,
     _ablation_pf, _ablation_recent, pick_ablation_consistent,
@@ -217,6 +217,7 @@ def run_ablation_for_stock(args):
         "lgbm": lambda: _sig_lgbm(rows),
         "sm701": lambda: _sm701_signals(code, rows),
         "analog": lambda: _sig_analog(rows, code),
+        "ah_premium": lambda: _sig_ah_premium(rows, code),
     }
 
     cands = []

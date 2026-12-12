@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 微型看图模型+sm703放开输出与画线重试）
-APP_VERSION = "7.5.70"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 A/H溢价消融候选）
+APP_VERSION = "7.5.71"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -9396,6 +9396,8 @@ def strategy_signals_full(rows, strat, industry="", full=""):
                 rows, full)
         if algo == "analog":
             return _sig_analog(rows, full or None)
+        if algo == "ah_premium":
+            return _sig_ah_premium(rows, full)
         if algo == "studio":
             definition = (strat or {}).get("definition") \
                 or studio_get_definition(CFG.STUDIO_ACTIVE)
@@ -11479,6 +11481,7 @@ ALGO_LABEL = {
     "lgbm": "LGBM预测",
     "sm701": "sm701上涨概率",
     "analog": "异动·全市场相似",
+    "ah_premium": "A/H溢价均值回归",
     "composite": "多维评分",
     "studio": "策略工坊·外部策略",
 }
@@ -12868,6 +12871,150 @@ def _sig_vol_ratio(rows, **_kw):
     return out
 
 
+# ---- A/H 溢价均值回归（消融候选，v7.5.71）----
+# 同一公司 A 股（人民币）与 H 股（港元）双重上市，价差长期均值回归：
+# 溢价 = A股收盘(展示价,CNY)/HKD汇率 / H股收盘(HKD) − 1。
+# 信号取溢价的滚动 z 分数（近120个溢价观测）：H股在 z≤−1（H 相对
+# 低估）时 BUY、z≥+1 时 SELL；A股侧镜像。配对由 stocks 表名称
+# 归一唯一匹配自动识别（无配对的股票恒返回 []，不影响其他候选）。
+_AH_PAIR_CACHE = {}
+
+
+def _ah_norm_name(name):
+    """配对归一：去括号注记→剥公司尾缀→去「中国」前缀→去行业尾词。
+    例：中国平安保险(集团)股份有限公司→平安；中国平安→平安。
+    工商银行/中国工商银行→工商银行；中国神华能源股份→神华。"""
+    s = re.sub(r"[（(][^）)]*[）)]", "", name or "")
+    s = re.sub(r"\s+", "", s)
+    _SUFS = ("股份有限公司", "有限责任公司", "控股有限公司",
+             "集团股份有限公司", "集团有限公司", "有限公司",
+             "股份", "控股", "集团")
+    changed = True
+    while changed:
+        changed = False
+        for suf in _SUFS:
+            if s.endswith(suf) and len(s) > len(suf):
+                s = s[:-len(suf)]
+                changed = True
+    if s.startswith("中国"):
+        s = s[2:]
+    for w in ("保险", "能源", "国际", "金融", "实业", "发展"):
+        if s.endswith(w) and len(s) > len(w) + 1:
+            s = s[:-len(w)]
+            break
+    return s.strip()
+
+
+def _ah_pair_map():
+    """{full_code: 配对 full_code}（H↔A 双向），进程内缓存一次构建。
+    名称归一后唯一匹配才成对（多对多/同名歧义不配对，宁缺毋滥）。"""
+    if _AH_PAIR_CACHE:
+        return _AH_PAIR_CACHE
+    try:
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT code, name FROM stocks WHERE "
+                "code LIKE 'hk%' OR code LIKE 'sh%' "
+                "OR code LIKE 'sz%' OR code LIKE 'bj%'").fetchall()
+    except Exception:
+        return _AH_PAIR_CACHE
+    hk, cn = {}, {}
+    for code, name in rows:
+        n = _ah_norm_name(name)
+        if not n:
+            continue
+        (hk if code.startswith("hk") else cn).setdefault(n, []) \
+            .append(code)
+    for n, hcodes in hk.items():
+        ccodes = cn.get(n) or []
+        # 库内同名双份港股代码（hk00941 与 hk80941 同公司两套代码，
+        # 源自 sm701 副本库并入）→ 优先标准 5 位代码 hk0xxxx
+        h_pref = [c for c in hcodes if re.fullmatch(r"hk0\d{4}", c)]
+        if len(h_pref) == 1:
+            hcodes = h_pref
+        if len(hcodes) == 1 and len(ccodes) == 1:
+            _AH_PAIR_CACHE[hcodes[0]] = ccodes[0]
+            _AH_PAIR_CACHE[ccodes[0]] = hcodes[0]
+    return _AH_PAIR_CACHE
+
+
+def _sig_ah_premium(rows, full="", **_kw):
+    """A/H 溢价均值回归信号：溢价 z 分数（近120观测）越 ±1σ 入场。
+
+    港股侧：溢价低位（z≤−1，H 相对便宜）BUY、溢价高位 SELL；
+    A股侧镜像。无 AH 配对/配对行情不可得返回 []（消融中自动落选）。
+    汇率 ini [predict] hkd_cny（默认 0.92，港元兑人民币近似）。"""
+    full = (full or "").strip().lower()
+    if not rows or not full:
+        return []
+    pair = _ah_pair_map().get(full)
+    if not pair:
+        return []
+    try:
+        fx = float(_ai_ini_get("predict", "hkd_cny", "0.92") or 0.92)
+        if not (0.5 < fx < 1.5):
+            fx = 0.92
+    except Exception:
+        fx = 0.92
+    try:
+        prows = get_daily(pair)
+    except Exception:
+        return []
+    pmap = {r.get("date"): float(r["close"]) for r in (prows or [])
+            if r.get("date") and r.get("close")}
+    if not pmap:
+        return []
+    is_hk = _market_of(full) == "hk"
+    a_code = pair if is_hk else full
+    prem = []
+    for r in rows:
+        # prem 恒以 A(人民币折港元)/H(港元) 定义，与分析侧无关
+        if is_hk:
+            pa = pmap.get(r.get("date"))    # A 股收盘（CNY）
+            ph = r.get("close")             # H 股收盘（HKD）
+        else:
+            pa = r.get("close")             # A 股收盘（CNY）
+            ph = pmap.get(r.get("date"))    # H 股收盘（HKD）
+        if pa and ph:
+            prem.append((pa / fx) / ph - 1.0)
+        else:
+            prem.append(None)
+    out = []
+    prev_zone = 0
+    hist = []
+    for i, p in enumerate(prem):
+        if p is None:
+            continue
+        hist.append(p)
+        if len(hist) < 40:
+            continue
+        win = hist[-120:]
+        mu = sum(win) / len(win)
+        var = sum((x - mu) ** 2 for x in win) / len(win)
+        sd = math.sqrt(var)
+        if sd <= 1e-9:
+            continue
+        z = (p - mu) / sd
+        zone = 1 if z >= 1.0 else (-1 if z <= -1.0 else 0)
+        if zone and zone != prev_zone:
+            if is_hk:
+                if zone < 0:
+                    out.append((i, rows[i]["date"], "BUY",
+                                f"H股相对低估(溢价z{z:+.1f})"))
+                else:
+                    out.append((i, rows[i]["date"], "SELL",
+                                f"H股溢价偏高(z{z:+.1f})"))
+            else:
+                if zone > 0:
+                    out.append((i, rows[i]["date"], "BUY",
+                                f"A股相对低估(溢价z{z:+.1f})"))
+                else:
+                    out.append((i, rows[i]["date"], "SELL",
+                                f"A股溢价偏高(z{z:+.1f})"))
+        prev_zone = zone
+    return out
+
+
 # LightGBM 信号（消融候选）：因果——每 50 根在「当日及以前」数据上重训
 # LGBMRegressor 预测次日收益；缺库静默回退（不刷错误日志，避免重复触发提示）
 _V4_LGBM_ABLATION = {"objective": "regression", "num_leaves": 15,
@@ -13537,6 +13684,7 @@ def _run_ablation_body(full, rows, idx_rows=None, progress=None):
         "lgbm": lambda: _sig_lgbm(rows),
         "sm701": lambda: _sig_sm701(rows, full),
         "analog": lambda: _sig_analog(rows, full),
+        "ah_premium": lambda: _sig_ah_premium(rows, full),
         }.items()) if (k != "sm701" or _include_701)}
     for i, (algo, gen) in enumerate(gens.items(), 1):
         if progress:
@@ -14574,7 +14722,8 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
                        "boll": _sig_boll, "ma_trend": _sig_ma_trend,
                        "l1_pattern": _sig_l1_pattern,
                        "vol_ratio": _sig_vol_ratio,
-                       "lgbm": _sig_lgbm}[sel_algo](disp_rows)
+                       "lgbm": _sig_lgbm,
+                       "ah_premium": lambda r: _sig_ah_premium(r, full)}[sel_algo](disp_rows)
             cut = max(1, len(disp_rows) - 250)
             signals = [s for s in raw if s[0] >= cut]
         except Exception:
