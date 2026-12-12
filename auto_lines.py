@@ -1149,11 +1149,13 @@ class AutoLineEngine:
                 ihi = min(z["hi"], y["hi"])
                 if ihi <= ilo:
                     continue
-                # 交集占较小箱体 >35% 视为同一区域（避免大小箱体套娃）
+                # 交集占较小箱体 >70% 视为同一区域（避免大小箱体套娃）；
+                # v7.5.67 放宽至 0.7：嵌套小箱体（如大箱内部的震荡小箱）
+                # 不再被大箱吞掉，大箱小箱都要画
                 contain = (ihi - ilo) / max(1e-9,
                                           min(z["hi"] - z["lo"],
                                               y["hi"] - y["lo"]))
-                if contain <= 0.35:
+                if contain <= 0.7:
                     continue
                 # v7.5.66：价位重叠还须时间重叠才算重复——同价位在
                 # 不同时段的两个箱体（历史大箱 vs 近端小箱）都要画
@@ -1164,7 +1166,7 @@ class AutoLineEngine:
                 t_contain = (t_ihi - t_ilo) / max(
                     1, min(z["b_idx"] - z["a_idx"],
                            y["b_idx"] - y["a_idx"]))
-                if t_contain > 0.35:
+                if t_contain > 0.7:
                     dup = True
                     break
             if not dup:

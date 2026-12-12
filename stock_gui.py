@@ -170,8 +170,8 @@ def setup_logging():
 
 setup_logging()
 
-# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 sm703 自带/修复 + 全量历史箱体）
-APP_VERSION = "7.5.66"
+# 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 对冲知识库+分钟画线修复+嵌套箱体）
+APP_VERSION = "7.5.67"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -18518,11 +18518,19 @@ def _user_drawings_load():
 
 
 def _user_drawings_save(data):
-    """原子写入手动画线文件（临时文件 + os.replace）。"""
+    """原子写入手动画线文件（临时文件 + os.replace）。
+
+    v7.5.67：覆盖前留一份 .bak（防外部误写整文件时全量丢失）。"""
     tmp = USER_LINES_PATH + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+        if os.path.exists(USER_LINES_PATH):
+            try:
+                import shutil
+                shutil.copy2(USER_LINES_PATH, USER_LINES_PATH + ".bak")
+            except OSError:
+                pass
         os.replace(tmp, USER_LINES_PATH)
     except OSError:
         log.warning("保存手动画线失败", exc_info=True)
@@ -18553,6 +18561,20 @@ AI_DRAW_SYSTEM_HINT = (
     "画线：工具列表中存在 draw_lines 时必须调用它（至少1条水平价位 + 1条"
     "斜线/趋势线）；没有工具能力时，在正文末尾输出 ```ai-lines JSON 代码块。"
     "日期用 YYYY-MM-DD，价位用数字；不要只在正文描述而不提交画线。")
+
+# 对冲提醒（v7.5.67）：分析涉及持仓风险/下跌保护、或用户问到与本股
+# 相关的其他股票/板块/ETF 时，顺带提醒组合层面系统性风险的对冲工具
+# 与代价（口径同知识库 knowledge/18_hedging.md，源自 Hull 等）。
+AI_HEDGE_HINT = (
+    "\n【对冲提醒】当回答涉及持仓风险、下跌保护、或用户问到与本股"
+    "相关的其他股票/板块/ETF 时，除个股结论外必须顺带提醒对冲："
+    "①大盘系统性风险可用股指期货（IF/IC/IM，按 β×市值÷合约价值"
+    "定手数）或 ETF 期权保护性认沽对冲，并提示基差贴水与展期成本；"
+    "②同板块龙头/板块 ETF 配对做多空对冲属交叉对冲，须先看回归 β"
+    "与相关性 R²，相关性低时对冲效果差、不要当保险卖；③对冲是付费"
+    "保险（放弃部分上涨收益、权利金/展期/保证金占用），提醒按敞口"
+    "核对比例、勿超量对冲。需要细节时调用 search_knowledge 检索"
+    "「对冲 套期保值 基差」引用知识库口径。")
 
 # 风险偏好 → AI 行为约束（v6.1.7 热修②）。
 # 档次排序：保守 < 稳健 < 激进（v6.2.3 起三档）。
@@ -18647,7 +18669,7 @@ def ai_date_context():
 def ai_system_prompt(mode=""):
     """AI 系统提示词 = 通用分析要求 + 风险偏好约束 + 日期锚 + 画线硬性要求。"""
     return (AI_SYSTEM_PROMPT + "\n" + ai_risk_guide(mode) + "\n"
-            + ai_date_context() + AI_DRAW_SYSTEM_HINT)
+            + ai_date_context() + AI_DRAW_SYSTEM_HINT + AI_HEDGE_HINT)
 
 AI_CACHE_MAX = 24          # 单股缓存对话条数上限（含首条数据上下文）
 
@@ -20994,7 +21016,11 @@ def rag_search(query, top_k=5):
             "支撑": "支撑 支撑位 水平位 压力", "压力": "压力 支撑 水平位",
             "突破": "突破 放量 确认 假突破", "量能": "量能 成交量 量比 换手",
             "板块": "板块 轮动 行业 主线", "回撤": "回撤 资金管理 风险",
-            "涨停": "涨停 跌停 涨跌家数 情绪", "回测": "回测 验证 未来函数 过拟合"}
+            "涨停": "涨停 跌停 涨跌家数 情绪", "回测": "回测 验证 未来函数 过拟合",
+            "对冲": "对冲 套期保值 套保 基差 Beta 期货 指数期货",
+            "套期": "套期保值 对冲 基差 最小方差 对冲比",
+            "期权": "期权 认沽 Delta 对冲 保护性 Gamma",
+            "配对": "配对 对冲 相关性 Beta 交叉对冲 基差"}
     qx = q + " " + " ".join(v for k, v in _SYN.items() if k in q)
     scores = []
     if idx["mode"] == "tfidf" and idx["matrix"] is not None:
@@ -21025,7 +21051,7 @@ def rag_search(query, top_k=5):
 
 def _ai_tool_knowledge(ctx, args):
     """本地知识库 RAG 工具：检索交易知识库（道氏/价格行为/K线/趋势/量价/
-    威科夫/风险仓位/宽度板块/心理/回测验证，源自经典书籍与公开文章的
+    威科夫/风险仓位/宽度板块/心理/回测验证/对冲与套期保值，源自经典书籍与公开文章的
     要点综述）+ 项目文档/研究报告/交易笔记。"""
     q = str((args or {}).get("query") or "").strip()
     k = _ai_tool_int((args or {}).get("top_k"), 5, 1, 10)
@@ -21181,9 +21207,12 @@ def ai_tool_specs():
                           "default": 5}}}}},
         {"type": "function", "function": {
             "name": "search_knowledge",
-            "description": "检索本地知识库（项目文档 ARCHITECTURE/README、研究报告 "
-                           "reports/research、交易笔记）。当用户问“为什么这样设计/"
-                           "某策略/算法/参数依据/历史结论/笔记”等需要项目内部知识时"
+            "description": "检索本地知识库（交易知识库：道氏/价格行为/K线/趋势/"
+                           "量价/威科夫/风险仓位/宽度板块/心理/回测验证/"
+                           "对冲与套期保值；加项目文档 ARCHITECTURE/README、"
+                           "研究报告 reports/research、交易笔记）。"
+                           "当用户问“为什么这样设计/某策略/算法/参数依据/"
+                           "历史结论/笔记/对冲怎么做/套保比例”等需要知识时"
                            "调用；返回相关段落与出处。与联网 search_news 互补。",
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string",
@@ -27607,6 +27636,8 @@ class App:
             return
         self._minute_data = data
         self._minute_ts = time.time()
+        if getattr(self, "_udraw", None):
+            return      # 画线中不重绘（同 _rerender 守卫），落线后恢复
         self._draw_minute_view()
         self.progress_var.set(self._minute_status(data))
 
@@ -28913,7 +28944,11 @@ class App:
                     return self._rerender()
         self._drag_job = None
         if getattr(self, "_udraw", None):
-            self._user_draw_cancel()    # 窗口缩放/行情刷新会清空画布，先取消预览
+            # 画线拖拽中不整图重绘（v7.5.67）：tick 实时刷新/自动刷新
+            # 会清空画布冲掉预览并使 _udraw 悬空——加密分钟图 10~20s
+            # 刷新一次必现（5 分画线画一半消失）。数据在后台照常更新，
+            # _user_draw_end 落线时的重绘会一并体现live 数据。
+            return
         if self.minute_mode.get():
             # 分时模式：独立渲染（数据已在缓存，盘中由 _tick 定时刷新）
             self._draw_minute_view()
@@ -29518,10 +29553,17 @@ class App:
                 best, best_dy = val, dy
         if best is not None and best_dy is not None and best_dy <= snap_px:
             price = best
-        else:
-            price = round(price, 2)
+        # 分时自适应精度（v7.5.67）：小价币种（DOGE 类）固定 2 位小数
+        # 会抹掉有效价格；按量级取 2~6 位。OHLC 吸附值同样归一到该精度。
+        _ap = abs(price)
+        dec = (2 if _ap >= 10 else 3 if _ap >= 1
+               else 4 if _ap >= 0.1 else 6)
+        price = round(float(price), dec)
         y = ymin + (hi - price) / span * ph
-        x = xmin + bw * vis
+        # bars 极密（bw<4px，如加密 720 根全窗）时 x 不吸中心跟鼠标，
+        # 否则预览点位在像素级抖动；锚点序号仍取最近根（存储用）。
+        x = (xmin + bw * vis if bw >= 4
+             else max(xmin, min(event.x, xmax)))
         if start is not None:
             if abs(y - start["y"]) <= 5:
                 price, y = start["price"], start["y"]
@@ -29530,7 +29572,7 @@ class App:
         stamps = ctx.get("stamps") or []
         stamp = stamps[idx] if 0 <= idx < len(stamps) else ""
         return {"idx": idx, "vis": vis, "date": stamp, "stamp": stamp,
-                "price": round(float(price), 2), "x": x, "y": y}
+                "price": round(float(price), dec), "x": x, "y": y}
 
     def _user_draw_clear_preview(self, u):
         cv = self.cv_main
@@ -30477,6 +30519,15 @@ class App:
                 return
             off = int((self.view or {}).get("off", 0))
             didx = {r.get("date"): i - off for i, r in enumerate(rows)}
+        def _fp(p):
+            """价格标签格式：日K 固定 2 位；分钟图按量级自适应（v7.5.67，
+            小价币种 2 位会把有效价格抹平）。"""
+            if not minute:
+                return f"{p:.2f}"
+            ap = abs(p)
+            return (f"{p:.2f}" if ap >= 10 else f"{p:.3f}" if ap >= 1
+                    else f"{p:.4f}" if ap >= 0.1 else f"{p:.6f}")
+
         xmin, xmax = g["L"], g["w"] - g["R"]
         ymin, ymax = g["T"], g["T"] + g["ph"]
         for it in items:
@@ -30513,7 +30564,7 @@ class App:
                                     stipple="gray12", outline=DRAW_C,
                                     width=max(1, ind_w()))
                 lo, hi = sorted((pa, pb))
-                _ut = f"{lo:.2f}~{hi:.2f}"
+                _ut = f"{_fp(lo)}~{_fp(hi)}"
                 _uw = self._text_px(cv, _ut, 8, "Microsoft YaHei")
                 _ux = max(rx1 + 3, min(rx2 - _uw - 5, xmin + 2))
                 _uy = max(ry1 + 9, ymin + 9)
@@ -30536,7 +30587,7 @@ class App:
                                    fill=DRAW_C, outline="")
             # 手动画线价格标签：贴在较靠右的端点，可读性更好
             lx, ly, lp = ((x2, y2, pb) if x2 >= x1 else (x1, y1, pa))
-            _ut = f"{lp:.2f}"
+            _ut = _fp(lp)
             _uw = self._text_px(cv, _ut, 8, "Consolas")
             if lx + _uw + 8 <= xmax:
                 _ux, _anc = lx + 6, "w"
