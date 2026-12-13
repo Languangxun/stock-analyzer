@@ -1892,6 +1892,8 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.75**<br>（2026-12-12） | **sm703 文本伪调用兜底 + 本地输出放开**：`_salvage_text_tool_call` 解析文本形式工具调用（`draw_lines [...]`/函数式/裸画线 JSON/sm703 原生 `draw_lines` 序列协议/句子数字提取）并按真实工具执行；重试指令改死模板+只输出 JSON；localhost 路由 max_tokens 8192（工具轮配 300s 下限、已画线后收尾收窄 2048）；输出清除模板控制符残片；`APP_VERSION=7.5.75`，CLI 重新生成 |
+| **v7.5.74**<br>（2026-12-12） | **v4 预测缓存 HMAC 防伪造（并行合入）**：`research/v4_preds.pkl` 改 HMAC-SHA256 校验后才 unpickle（密钥 `~/.config/stock-analyzer/v4_cache_key` 600、边车 `.hmac`），失败/缺失自动重算，未改因子/模型逻辑 |
 | **v7.5.73**<br>（2026-12-12） | **审计修复批**：①期货 `_market_today` 交易日映射致夜盘实时bar不出→改回自然日（交易日口径仅 `_market_last_expected`）；②图标 Enter/Leave 被 _bind_tip 后绑冲掉致 hover 失效→先 tip 后 add=True 追加+Leave 清按下态；③AH 配对缓存加 stocks 内容签名自动失效；④画线重试已有 ai-lines 块时跳过；⑤`_draw_minute_view` 拖拽守卫；`APP_VERSION=7.5.73`，CLI 重新生成 |
 | **v7.5.72**<br>（2026-12-12） | **标签页关闭修复**：关含首 pane 的标签页会连带销毁其帧内 sash，`_layout_panes` 抛 TclError 中断标签条重建（关不掉）；`_ensure_sashes` 存活自检+grid 内层帧重建、`_close_tab` 先换活动 pane 再布局+索引跟随、 `_apply_fold/_row_hw` 销毁守卫；附带画线重试触发放宽（问题含画线/形态关键词）+真实价格区间注入+describe/重试落日志；`APP_VERSION=7.5.72`，CLI 重新生成 |
 | **v7.5.71**<br>（2026-12-12） | **新增 A/H 溢价消融候选**：`_sig_ah_premium`（溢价=A(CNY)/0.92/H−1 近120观测 z 越±1σ，港股低溢价买入/A股镜像）进 GUI 消融池、信号胜率、主分析与研究 gens；配对由 stocks 名称归一唯一匹配（去括号/尾缀/中国前缀/行业词，优先 hk0xxxx 标准代码破双份），实测 105 对（平安/工行/中移动等），无配对恒空落选；3.8 节同步，`APP_VERSION=7.5.71`，CLI 重新生成 |

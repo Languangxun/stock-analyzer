@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.73"
+APP_VERSION = "7.5.75"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -16394,6 +16394,38 @@ def _v4_portfolio_sim(mats, tier, rules, initial=_V4_CAPITAL):
     return m
 
 
+def _v4_cache_key():
+    """v4 预测缓存 HMAC 密钥：存 ~/.config/stock-analyzer/v4_cache_key（600）。
+
+    缓存文件（research/v4_preds.pkl）用 pickle 落盘，任何能写该目录的人若
+    未经校验直接加载即可任意代码执行；先以本机密钥做 HMAC-SHA256 并把摘要
+    存到同名 .hmac 边车文件，加载前校验通过才允许 unpickle。密钥不可用时
+    返回 None（禁用缓存，自动重算）。"""
+    import secrets as _secrets
+    _dir = os.path.join(os.path.expanduser("~"), ".config", "stock-analyzer")
+    _path = os.path.join(_dir, "v4_cache_key")
+    try:
+        with open(_path, "rb") as f:
+            return f.read().strip() or None
+    except OSError:
+        pass
+    try:
+        os.makedirs(_dir, mode=0o700, exist_ok=True)
+        _key = _secrets.token_bytes(32)
+        _fd = os.open(_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(_fd, _key)
+        finally:
+            os.close(_fd)
+        return _key
+    except OSError:
+        try:
+            with open(_path, "rb") as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+
 def run_v4_research(min_bars=400, limit=0, progress=None):
     """v4.0 全A研究：Walk-Forward 自适应ML + 三档风险回测 + 消融。
 
@@ -16434,9 +16466,20 @@ def run_v4_research(min_bars=400, limit=0, progress=None):
             _sig = {"codes": codes, "min_bars": min_bars,
                     "dmax": _dmax, "nbars": _nbars, "ver": _V4_CACHE_VER}
             if os.path.exists(_cache):
+                import hashlib as _hl
+                import hmac as _hm
                 import pickle as _pk
+                _key = _v4_cache_key()
+                if _key is None:
+                    raise ValueError("v4 缓存密钥不可用，忽略缓存")
                 with open(_cache, "rb") as f:
-                    _blob = _pk.load(f)
+                    _raw = f.read()
+                with open(_cache + ".hmac", encoding="utf-8") as f:
+                    _want = f.read().strip()
+                _got = _hm.new(_key, _raw, _hl.sha256).hexdigest()
+                if not _hm.compare_digest(_got, _want):
+                    raise ValueError("v4 预测缓存 HMAC 校验失败，忽略缓存")
+                _blob = _pk.loads(_raw)
                 if _blob.get("sig") == _sig and _blob.get("preds"):
                     preds = _blob["preds"]
                     p("v4.0：命中预测缓存 research/v4_preds.pkl（%d 只，"
@@ -16484,9 +16527,21 @@ def run_v4_research(min_bars=400, limit=0, progress=None):
             raise RuntimeError("v4.0：无有效股票（缓存不足或依赖缺失）")
         try:
             os.makedirs(os.path.dirname(_cache), exist_ok=True)
+            import hashlib as _hl
+            import hmac as _hm
             import pickle as _pk
-            with open(_cache, "wb") as f:
-                _pk.dump({"sig": _sig, "preds": preds}, f, protocol=4)
+            _key = _v4_cache_key()
+            if _key is not None:
+                _raw = _pk.dumps({"sig": _sig, "preds": preds}, protocol=4)
+                _tmp = _cache + ".tmp"
+                with open(_tmp, "wb") as f:
+                    f.write(_raw)
+                os.replace(_tmp, _cache)
+                _mac = _hm.new(_key, _raw, _hl.sha256).hexdigest()
+                _mtmp = _cache + ".hmac.tmp"
+                with open(_mtmp, "w", encoding="utf-8") as f:
+                    f.write(_mac)
+                os.replace(_mtmp, _cache + ".hmac")
             p("v4.0：预测已缓存 research/v4_preds.pkl（同股票池/数据下规则迭代秒级重跑）")
         except Exception:
             log.exception("v4 预测缓存落盘失败（忽略）")
@@ -19620,7 +19675,7 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
     if "localhost" in _rb or "127.0.0.1" in _rb:
         # 本地模型放开输出（v7.5.70）：本地不限 token，小模型推理链长，
         # 默认截断会只剩 reasoning、正文被饿死（sm703 实测）。
-        payload["max_tokens"] = 4096
+        payload["max_tokens"] = 8192
         payload["temperature"] = min(payload.get("temperature", 0.3), 0.2)
     d = _ai_chat_json(payload, (_rk or api_key) if _routed else api_key,
                       timeout, session=session,
@@ -19628,7 +19683,8 @@ def _deepseek_chat(api_key, messages, model=None, timeout=90, session="",
     _ai_usage_add(usage_sink, d.get("usage"))
     try:
         msg = d["choices"][0]["message"]
-        return msg if return_message else (msg.get("content") or "")
+        return msg if return_message else _ai_clean_sm_text(
+            msg.get("content") or "")
     except (KeyError, IndexError, TypeError, AttributeError):
         raise RuntimeError(f"接口返回格式异常: {str(d)[:200]}")
 
@@ -21678,6 +21734,160 @@ def _vision_describe_images(images, question="", timeout=180):
         return "", "看图模型返回格式异常"
 
 
+def _series_to_seg(entry, data, dates):
+    """sm703 原生画线格式归一：{"type":"line","data":[价格序列]} →
+    trend seg（端点取序列首尾；纯数字序列按最近交易日尾部对齐）。"""
+    pts = []
+    try:
+        if data and all(isinstance(x, (int, float)) for x in data):
+            if not dates or len(dates) < 2:
+                return None
+            ds = dates[-len(data):] if len(dates) >= len(data) \
+                else dates[:len(data)]
+            pts = [(d, float(x)) for d, x in zip(ds, data)]
+        elif data and all(isinstance(x, (list, tuple))
+                          and len(x) >= 2 for x in data):
+            pts = [(str(x[0])[:10], float(x[1])) for x in data]
+        elif data and all(isinstance(x, dict) for x in data):
+            pts = [(str(x.get("date"))[:10], float(x.get("price")))
+                   for x in data
+                   if x.get("date") and x.get("price") is not None]
+    except Exception:
+        return None
+    if len(pts) < 2:
+        return None
+    return {"a": {"date": pts[0][0], "price": pts[0][1]},
+            "b": {"date": pts[-1][0], "price": pts[-1][1]},
+            "label": str(entry.get("label") or "趋势线")[:10],
+            "kind": "trend"}
+
+
+def _ai_clean_sm_text(s):
+    """清除小模型输出里的模板控制符残片（v7.5.74）。
+
+    sm703 收尾轮会把 <｜tool outputs begin｜> 之类 R1 系模板标记写进
+    正文（实测），侧栏直接展示会很难看；返回前统一剥除。
+    """
+    if not s:
+        return s or ""
+    s = re.sub(r"<｜[^｜>]*｜>", "", s)
+    s = re.sub(r"<\|[^>]*\|>", "", s)
+    return s.strip()
+
+
+def _salvage_normalize_args(name, obj, dates=None):
+    """文本伪调用参数归一为工具 dict args；不可信/不合规返回 None。"""
+    if isinstance(obj, dict):
+        if name == "draw_lines" and isinstance(
+                obj.get("draw_lines"), list):
+            return _salvage_normalize_args(name, obj["draw_lines"], dates)
+        return obj or None
+    if isinstance(obj, list):
+        if name == "draw_lines":
+            lines = [e for e in obj if isinstance(e, dict)
+                     and ("price" in e or "level" in e or "value" in e
+                          or "y" in e)]
+            segs = [e for e in obj if isinstance(e, dict)
+                    and ("a" in e or "start" in e or "p1" in e)
+                    and "price" not in e]
+            for e in obj:
+                if isinstance(e, str):
+                    # 句子型伪画线（如 "4.52画支撑线，6.73是买点高点"）：
+                    # 数字邻近关键词（支撑/压力/买点/卖点/高点/低点）→ 水平线
+                    for _m in re.finditer(r"\d+(?:\.\d+)?", e):
+                        _near = e[max(0, _m.start() - 12):_m.end() + 12]
+                        if re.search(r"\d{4}-\d{2}",
+                                     e[max(0, _m.start() - 1):
+                                       _m.end() + 3]):
+                            continue          # 日期数字不算价位
+                        _lab = None
+                        _best = 10 ** 9
+                        for _kw, _kind in (
+                                ("支撑", "support"), ("买点", "buy"),
+                                ("卖点", "sell"), ("压力", "resistance"),
+                                ("高点", "resistance"), ("低点", "support")):
+                            for _km in re.finditer(re.escape(_kw), e):
+                                _d = (max(_km.start() - _m.end(),
+                                          _m.start() - _km.end(), 0))
+                                if _d <= 12 and _d < _best:
+                                    _best, _lab = _d, (_kw, _kind)
+                        if _lab:
+                            lines.append({
+                                "price": float(_m.group()),
+                                "label": _lab[0][:10], "kind": _lab[1]})
+                    continue
+                if not isinstance(e, dict) or e in lines or e in segs:
+                    continue
+                data = (e.get("data") or e.get("points")
+                        or e.get("prices"))
+                if isinstance(data, list) and data:
+                    seg = _series_to_seg(e, data, dates)
+                    if seg:
+                        segs.append(seg)
+            out = {}
+            if lines:
+                out["lines"] = lines
+            if segs:
+                out["segs"] = segs
+            return out or None
+        if name in ("search_knowledge", "search_pattern_images",
+                    "search_news"):
+            return {"query": str(obj)}
+        return None
+    if isinstance(obj, (str, int, float)) and name in (
+            "search_knowledge", "search_pattern_images", "search_news"):
+        return {"query": str(obj)}
+    return None
+
+
+def _salvage_text_tool_call(text, dates=None):
+    """小模型文本形式“工具调用”解析（v7.5.74）。
+
+    sm703（1.8B 微调）不会用原生 function calling，而是把调用写成
+    正文文本（如 `draw_lines [{"price": 6.73, ...}]`，图证）。在
+    工具循环里识别 `工具名 + JSON` 后按真实工具执行，让其落图/
+    检索照常工作。仅当能解析出结构化参数时才触发，纯文字提及
+    工具名不误触。返回 (name, args) 或 None。"""
+    if not text or not isinstance(text, str):
+        return None
+    dec = json.JSONDecoder()
+    for name in sorted(_AI_TOOL_FUNCS.keys(), key=len, reverse=True):
+        i = text.find(name)
+        if i < 0:
+            continue
+        j = i + len(name)
+        m = re.search(r"[\[{\(]", text[j:j + 24])
+        if not m:
+            continue
+        start = j + m.start()
+        if text[start] == "(":
+            j2 = text.find("{", start)
+            if j2 < 0:
+                continue
+            start = j2
+        try:
+            obj, _end = dec.raw_decode(text, start)
+        except Exception:
+            continue
+        args = _salvage_normalize_args(name, obj, dates)
+        if args is not None:
+            return name, args
+    # 裸画线 JSON（sm703 按模板输出 {"lines": [...], "segs": [...]}，
+    # 无工具名前缀时按 draw_lines 兜底执行，v7.5.74）
+    i = text.find("{")
+    if i >= 0:
+        try:
+            obj, _end = dec.raw_decode(text, i)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and (
+                "lines" in obj or "segs" in obj or "levels" in obj):
+            args = _salvage_normalize_args("draw_lines", obj, dates)
+            if args is not None:
+                return "draw_lines", args
+    return None
+
+
 def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                          timeout=120, session="", system=None,
                          max_rounds=8, on_event=None, usage_sink=None,
@@ -21719,6 +21929,14 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
     last = ""
     _drew = False
     _draw_retried = False
+    # 伪调用归一用的交易日序列（纯数字价格序列按尾部对齐，v7.5.74）
+    _res_dates = []
+    try:
+        _res_dates = [r.get("date") for r in
+                      ((tool_ctx or {}).get("res") or {}).get(
+                          "disp_rows") or [] if r.get("date")]
+    except Exception:
+        _res_dates = []
     # 带图分析上下文：直发图片或看图模型转写的读图文本（v7.5.70）；
     # v7.5.72：问题文本明确要求画线/形态/支撑压力时也算预期画线
     # （转写失败回退纯文本时 ask 仍应触发重试，否则必画场景漏网）。
@@ -21744,10 +21962,16 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         }
         payload.update(_ai_thinking_params(thinking, effort, base_url=_rb))
         if "localhost" in _rb or "127.0.0.1" in _rb:
-            # 本地模型放开输出（v7.5.70）：同 _deepseek_chat。
-            payload["max_tokens"] = 4096
+            # 本地模型放开输出（v7.5.70/74）：同 _deepseek_chat；
+            # 工具轮长输出配 300s 下限超时，防 8192 上限下慢生成被砍。
+            payload["max_tokens"] = 8192
             payload["temperature"] = min(
                 payload.get("temperature", 0.3), 0.2)
+            timeout = max(int(timeout or 0), 300)
+            if _drew:
+                # 已完成画线：收尾轮不需要长输出，防小模型在 8192 上限
+                # 下无限续写拖到超时（v7.5.74 实测踩坑）。
+                payload["max_tokens"] = 2048
         d = _ai_chat_json(payload, _key, timeout, session=session,
                           base_url=_base)
         if _AI_LAST_FALLBACK and on_event:
@@ -21767,6 +21991,19 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
         reasoning = (msg.get("reasoning_content")
                      or msg.get("reasoning") or "")
         calls = msg.get("tool_calls") or []
+        if not calls:
+            # 文本伪工具调用兜底（v7.5.74）：sm703 等小模型把调用写成
+            # 正文（如 draw_lines [...]），解析后按真实工具执行一轮。
+            _salv = _salvage_text_tool_call(content, dates=_res_dates)
+            if _salv is not None:
+                _nm, _sa = _salv
+                calls = [{"id": f"salvage-{rnd + 1}", "type": "function",
+                          "function": {
+                              "name": _nm,
+                              "arguments": json.dumps(
+                                  _sa, ensure_ascii=False)}}]
+                log.warning("文本伪工具调用已解析执行: %s (model=%s)",
+                            _nm, _rm)
         last = content or last
         if on_event and reasoning:
             on_event("reasoning", reasoning)
@@ -21801,9 +22038,18 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                              "不便调用工具时，在正文末尾输出 "
                              "```ai-lines 代码块（同样含 lines/segs "
                              "JSON）。" + _rng +
-                             "画完再用一句话收尾，不要只写文字分析。"})
+                             "输出严格按此模板（不要改字段名、不要用"
+                             "自然语言代替）："
+                             '{"lines":[{"price":数字,'
+                             '"label":"支撑","kind":"support"}],'
+                             '"segs":[{"a":{"date":"YYYY-MM-DD",'
+                             '"price":数字},"b":{"date":"YYYY-MM-DD",'
+                             '"price":数字},"label":"趋势线",'
+                             '"kind":"trend"}]}。'
+                             "这一轮只输出JSON对象本身，不要任何解释"
+                             "文字（后续轮会补文字结论）。"})
                 continue
-            return content, reasoning
+            return _ai_clean_sm_text(content), reasoning
         asst = {"role": "assistant", "content": content,
                 "tool_calls": calls}
         if msg.get("reasoning_content") is not None \
@@ -21835,7 +22081,7 @@ def _deepseek_chat_tools(api_key, messages, tool_ctx, model=None,
                 "tool_call_id": cid,
                 "content": result,
             })
-    return last or "（工具调用轮次已达上限，请重试。）", ""
+    return _ai_clean_sm_text(last) or "（工具调用轮次已达上限，请重试。）", ""
 
 
 def _load_sm_brand_logo(master, width=560):
