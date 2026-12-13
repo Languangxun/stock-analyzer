@@ -111,6 +111,8 @@ def market_curve(detail):
     import statistics as st
     by_date = {}
     for r in detail:
+        if not r:
+            continue
         cu = r.get("curve")
         if not cu:
             continue

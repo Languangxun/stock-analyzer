@@ -1158,6 +1158,22 @@ def _sm701_live_one(full, dates, progress=None):
     df["code"] = pd.Categorical([sm_code] * len(df))
     mod = _sm701_module(paths)
     feats = mod._compute_feats(df)
+    # v7.5.79：非 cn 生产模型 = tech + micro 特征（h1 60 / h5|h10 80 个），
+    # 此前只算 tech 导致三模型全部因缺特征被跳过、误报「无可用模型」，
+    # 加密日K 因此只能拿小时概率顶替；补 micro31+micro2（与 sm701 训练、
+    # sm701_quality 复算同一口径）。cn 模型仅 tech、补上也无害（按需取列）。
+    try:
+        _mic = _sm701_py_module(
+            os.path.join(paths["dir"], "features_micro.py"),
+            "_stock_predict_sm701_micro")
+        for _bn in ("build_micro_feats", "build_micro2_feats"):
+            _bf = getattr(_mic, _bn, None)
+            if _bf is None:
+                continue
+            for _k, _s in _bf(df, session=True, quote_vol=False).items():
+                feats.setdefault(_k, _s)
+    except Exception:
+        log.warning("sm701 micro 特征构建失败(忽略)", exc_info=True)
     if mk == "crypto" and (_sm701_model_features(paths) - set(feats)):
         feats.update(_sm701_intraday_feats(df, paths))
     date_arr = [str(d) for d in df["date"]]
@@ -1323,10 +1339,8 @@ def sm701_prob_map(full, dates=None):
                             out[row[di]] = float(row[pi])
                         except ValueError:
                             continue
-        if mk == "crypto":
-            hourly = _sm701_crypto_hourly_map(paths, sm_code)
-            if hourly:
-                out = dict(hourly)
+        # v7.5.79：加密日K 只用日线模型——小时日聚合概率不再兜底/覆盖
+        # （用户口径：日K 不该用小时模型；无日线落盘时下方走日线实时复算）。
         cache[full] = (key, dict(out))
     if dates:
         uniq = list(dict.fromkeys(d for d in dates if d))
@@ -1343,9 +1357,11 @@ def sm701_prob_map(full, dates=None):
             if hist_max:
                 missing = [d for d in uniq if d > hist_max]
             else:
-                # 无历史预测文件：只复算最近窗口，避免把整段历史拖进
-                # 全市场实时复算（A股一次会读上百万行，旧实现会卡数十秒）
-                missing = sorted(uniq)[-_SM701_LIVE_MAX:]
+                # 无历史预测文件：cn 只复算最近窗口（全市场矩阵贵）；非 cn
+                # 单股复算只读本只日K、全段算与窗口算成本接近（v7.5.79，
+                # 加密日K 无落盘时整段走日线模型，不再拿小时概率顶替）
+                missing = (list(uniq) if mk != "cn"
+                           else sorted(uniq)[-_SM701_LIVE_MAX:])
         if missing:
             # （v7.5.21：无本地模型时不再尝试本地实时复算——直接走云端）
             try:
@@ -1423,7 +1439,7 @@ def _sig_sm701(rows, full, **_kw):
         log.exception("sm701 单股概率读取失败")
         return []
     mk = _market_of(full)
-    tag = "sm701小时" if mk == "crypto" else "sm701"
+    tag = "sm701"
     cfg = (_HOST or {}).get("CFG")
     buy_th = getattr(cfg, "SM701_SIG_BUY", _SM701_SIG_BUY)
     sell_th = getattr(cfg, "SM701_SIG_SELL", _SM701_SIG_SELL)

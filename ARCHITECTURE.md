@@ -641,6 +641,22 @@ sm701 改为**外接算法**接入（`external/sm701_ext.py`，`init_host(global
   读账号 `rate_limit_seconds` 自适应节流（管理员 0=不限，普通 2 秒/次）；
   设置→外部策略「测试连接」调 `/v1/balance` 显示余额/限流，未填 Key 时只探活
   `/health`；「试算当前股票」真调 `/v1/predict`（¥0.10）显示概率/模型/时点。
+- **选股风格 + 双因子自动切换（v7.5.76）**：
+  ① `external/sm701_quality.py` 新增 `STYLES`（默认1205/抄底反弹/趋势启动/
+  趋势延续/低波稳健/量价突破/缩量回调）：`_style_mask_score()` 风格硬过滤 +
+  因子 rank 与 1205 h10 概率 rank 混合打分，各出 Top5（行业上限 2 只）；
+  `_validate` 同表输出各风格 2024+ 前向验证；荐股页风格下拉仅 sm701精选
+  模式生效。`_features_at` 统一改复权价窗口（修 dist_high60 基不一致：
+  原均线/高点用原始价、现价用复权价）。
+  ② 单股消融（`_run_ablation_body`）：训练段 sm701 连续概率对未来5日收益
+  Spearman IC（`_series_ic`）≥`CFG.SM701_DUAL_IC_MIN`（默认 0.10，
+  ini `sm701_dual_ic`）时，在排除 sm701 的候选池按 `_pick_one_from_pool`
+  选其他优胜，`_dual_blend` 按 60 日块 walk-forward 估权（250 日回看、
+  网格 0~1 步长 0.1、样本须 `t+H<块起点` 即 embargo=H；`_causal_z`
+  扩展窗严格过去标准化）生成双因子信号，双因子训练 IC ≥ 其他优胜才把
+  该档候选替换为 `dual_sm701`（meta 存 IC 三值/权重轨迹尾）；门槛/组对
+  只用训练段，验证段仅报告。信号生成端 `analyze`/`analyze_finish_signals`/
+  `strategy_signals_full` 经 `_sig_dual_sm701` 同口径重算。
 - **sm701 精选（1205）生产流动性池（v7.5.63）**：`external/sm701_quality.py`
   非 `--validate` 模式只对近 40 日日均成交额 ≥5000 万（且 ≥15 根）的股票复算
   概率，与选股层 `amount20≥5000万` 同口径——微盘股模型分再高也无法在 2 万
@@ -1892,6 +1908,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.76**<br>（2026-12-12） | **选股风格 + 双因子自动切换**：sm701_quality 新增六风格（各 Top5，h10 rank 混合）+ `_features_at` 复权基统一；单股消融训练段 sm701 IC≥0.10 自动切「sm701+其他优胜」双因子（60日块 walk-forward 动态权重，embargo=H 防前视）；`APP_VERSION=7.5.76`，CLI 重新生成 |
 | **v7.5.75**<br>（2026-12-12） | **sm703 文本伪调用兜底 + 本地输出放开**：`_salvage_text_tool_call` 解析文本形式工具调用（`draw_lines [...]`/函数式/裸画线 JSON/sm703 原生 `draw_lines` 序列协议/句子数字提取）并按真实工具执行；重试指令改死模板+只输出 JSON；localhost 路由 max_tokens 8192（工具轮配 300s 下限、已画线后收尾收窄 2048）；输出清除模板控制符残片；`APP_VERSION=7.5.75`，CLI 重新生成 |
 | **v7.5.74**<br>（2026-12-12） | **v4 预测缓存 HMAC 防伪造（并行合入）**：`research/v4_preds.pkl` 改 HMAC-SHA256 校验后才 unpickle（密钥 `~/.config/stock-analyzer/v4_cache_key` 600、边车 `.hmac`），失败/缺失自动重算，未改因子/模型逻辑 |
 | **v7.5.73**<br>（2026-12-12） | **审计修复批**：①期货 `_market_today` 交易日映射致夜盘实时bar不出→改回自然日（交易日口径仅 `_market_last_expected`）；②图标 Enter/Leave 被 _bind_tip 后绑冲掉致 hover 失效→先 tip 后 add=True 追加+Leave 清按下态；③AH 配对缓存加 stocks 内容签名自动失效；④画线重试已有 ai-lines 块时跳过；⑤`_draw_minute_view` 拖拽守卫；`APP_VERSION=7.5.73`，CLI 重新生成 |
@@ -1906,6 +1923,9 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 | **v7.5.64**<br>（2026-12-12） | **顶栏画线工具 + 自动线长周期可读性 + 分钟画线 + 期货源完善**：①手动画线顶栏化——`_icon_glyph/_icon_button` 用 Canvas 矢量绘制铅笔/直线/水平线/方框/撤销/清空/自动/眼睛（无 emoji，32px 重画+按下态），宽屏工具栏新增完整图标组、紧凑模式保留铅笔直达入口，原文本控件移除；②**按下即用持久工具**——修根因双 bug（`_mk_menu` 未定义 + `_bind_tip` 的 `<ButtonPress-1>` 冲掉图标命令绑定），`_arm_draw_tool` 按下启用、连续画线、Esc/再点退出、点其他直接切换，铅笔左键直达直线/右键菜单；`hline` 锁定起点价格以 `kind="line"` 两端同价保存（兼容 `user_drawings.json`），图表 `Delete` 撤销（pane 同步）；③手动画线端点/方框增加价格与区间标签；④`_draw_auto_lines` 语义分色（支撑=跌色/压力=涨色/趋势=金/通道=紫/区间=蓝）、最近支撑压力加粗、左上角图例、标签避让、破位引线、区间淡点阵，自动画线改默认 400 根长周期两段式懒加载（1 轮预览即显→3 轮精修擦除重绘，`_auto_gen` 防过期）；⑤分钟图画线对加密/期货开放（`_minute_draw_ctx` + stamp/序号锚点 + `代码@周期` 分桶，A股/港美分钟仍禁）；⑥期货数据源：国内连续合约新增新浪日K（`getDailyKLine`）+`nf_` 报价竞速、期货交易日口径（夜盘计下一交易日）、quant 分钟K、量比 480 时段、firstaid 期货体检套件；⑦箱体含纳率校验（≥85% 后缀段+双边触及，假箱不画）+历史疏密（近端 45 根外只画箱体与跨度≥40 根的大趋势线）；⑧开源学习优化（学 pytrendline/EasyQuant/bottrade-spot：热循环斜率截距预计算 1.8×、枢轴按簇均值聚类，200 只消融守住率 +1.4pp）；2.0/3.13/3.17/3.18 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.64`，CLI 重新生成 |
 | **v7.5.63**<br>（2026-12-12） | **README 同步 + 版本号补齐 + sm701 精选生产流动性池**：①README 同步至 v7.5.63（选股验证三臂 mf/dps/sm701 与权重 walk-forward 摘要、quant 消融 quant 优先 + 3 次失败回退、指数成交量单位修复、数据与缓存实测 2796 万根/11,015 代码、已知局限第 16 条）；②`APP_VERSION` 7.5.55→7.5.63（v7.5.56~63 提交未同步；关于页 2026-12），`stock_predict.py` 重新生成；③`external/sm701_quality.py` 生产模式加流动性池（近 40 日日均额 ≥5000 万且 ≥15 根，与选股层 amount20 同口径，`--validate` 不受影响）；3.4 节与 README/CHANGELOG 同步 |
 | **v7.5.50**<br>（2026-12-06） | **sm701精选(1205)**：`external/sm701_quality.py` 独立引擎（1205 生产三模型 h10 排序 Top5 / 持有 10 日 / 周度调仓；可执行/流动性/ST/涨停/整手过滤，不做趋势/低波主观过滤）；荐股页新增强制前向验证行（2024+ 年化/MDD/10日胜率/超额/分年）；GUI 后台线程跑全市场评分，输出 `reports/sm701_quality_picks.json/.md`；`APP_VERSION=7.5.50`，CLI 重新生成 |
+| **v7.5.79**<br>（2026-12-13） | **加密日K日线模型 + 回测数据刷新**：`sm701_prob_map` 取消小时概率覆盖/兜底（无落盘时非 cn 单股全段日线复算）、`_sm701_live_one` 补 micro 特征（非 cn 模型 60-80 特征不再全跳过）；README 回测报告按 2026-12-13 批次全节重写（含等权基准/逐年/sm701风格验证）；`APP_VERSION=7.5.79`，CLI 重新生成 |
+| **v7.5.78**<br>（2026-12-13） | **荐股提速**：tier 面板 pandas 填充+`_data/tier_panel_v1.npz` 磁盘缓存、60日β cumsum 向量化、验证特征按日共享、GUI 验证变体收窄（默认三+当前风格）、sm701 验证/补算结果落盘缓存；三档 190s→冷50s/热6s、sm701 258s→冷~65s/热8s；`APP_VERSION=7.5.78`，CLI 重新生成 |
+| **v7.5.77**<br>（2026-12-13） | **启动页呼吸式**：`AppSplash` 重做（520×340）——旋转光环改 Logo 五档呼吸缩放（PIL→内存PNG→`tk.PhotoImage(data=)`，绕开无 ImageTk 环境）+ 三圈光晕扩散渐隐 + 窗口 `-alpha` 0.90~1.0 呼吸 + 呼吸横条/省略号；底部 powered-by 行距底 34px、smlogo 平滑 40px 高确保可见；关闭加 ~180ms 淡出（`fade_out`）；`APP_VERSION=7.5.77`，CLI 重新生成 |
 | **v7.5.41**<br>（2026-12-06） | 启动动画改全窗口覆盖层（alpha 0.97/topmost），先绘制再加载，首帧后关闭，最短 900ms |
 | **v7.5.40**<br>（2026-12-06） | 启动动画延至首帧渲染完成（idle+150ms）；数据池 8→12、实时池 2→3；动画期间暂停预取 |
 | **v7.5.39**<br>（2026-12-06） | 启动动画（iOS 圆角 logo/旋转光环/powered by sm701，加载完成销毁）；pane 标题栏副图指标下拉 + 指标名单击松手弹菜单；本地库 SWR 秒开 |

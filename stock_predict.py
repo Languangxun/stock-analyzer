@@ -191,7 +191,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.75"
+APP_VERSION = "7.5.79"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -461,6 +461,12 @@ class CFG:
     # v7.5.11：sm701 信号滞回阈值（内调参；默认 0.55/0.50）
     SM701_SIG_BUY = 0.55
     SM701_SIG_SELL = 0.50
+    # v7.5.76：双因子自动切换——单股训练段 sm701 连续概率 IC≥阈值时，
+    # 用「sm701 + 消融选出的最佳其他算法」双因子、权重 walk-forward 动态
+    # 寻优（只用当时已实现收益估权重，禁前视）；ini [predict]
+    # sm701_dual / sm701_dual_ic 可关/调阈值。
+    SM701_DUAL = True
+    SM701_DUAL_IC_MIN = 0.10
     # v7.5.21：sm701 云 API（StockModel /platform）——本地无模型时用云端
     # 最新一日概率（ini [predict] sm701_cloud_key/url；环境变量 SM701_API_KEY
     # /SM701_API_URL 优先，避免明文落盘）
@@ -728,6 +734,10 @@ def _load_predict_cfg():
         CFG.SM701_SIG_SELL = gf("sm701_sell", CFG.SM701_SIG_SELL, 0.01, 0.50)
         if CFG.SM701_SIG_SELL >= CFG.SM701_SIG_BUY:
             CFG.SM701_SIG_SELL = max(0.01, CFG.SM701_SIG_BUY - 0.01)
+        CFG.SM701_DUAL = bool(gi("sm701_dual",
+                                 1 if CFG.SM701_DUAL else 0, 0, 1))
+        CFG.SM701_DUAL_IC_MIN = gf("sm701_dual_ic", CFG.SM701_DUAL_IC_MIN,
+                                   0.0, 0.9)
         # v7.5.11：sm702 止损/否决模型（默认关；外部策略页可开/调参）
         CFG.SM702_ON = bool(gi("sm702_ext", 0, 0, 1))
         CFG.SM702_Q = gf("sm702_q", CFG.SM702_Q, 0.01, 0.99)
@@ -9263,6 +9273,188 @@ def _signal_ic(rows, signals, horizon=5, invert=False):
     return num / (dx * dy), n
 
 
+# ---- v7.5.76 双因子（sm701 + 消融优胜，动态权重，严格防前视）----
+# 口径：单股连续分数对未来 H 日收益的 Spearman IC（与 _signal_ic 同秩口径，
+# 但用连续分数而非稀疏买卖点，后者方向翻转太少 IC 退化）。
+# 权重估计：每 BLOCK 日为一段，w 只在「t+H < 段起点」的已实现样本上网格
+# 寻优（embargo=H），再用于本段——任意时点权重只依赖当时已收盘可知的数据；
+# 标准化亦用扩展窗严格过去段（t 之前）均值/方差。验证段信号同此因果规则
+# 滚动生成（walk-forward 交易，非用未来调权重）。
+DUAL_H = 5               # IC 预测窗（与 sm701 h5/荐股 IC 确认同窗）
+DUAL_BLOCK = 60          # 权重更新块（交易日）
+DUAL_LOOKBACK = 250      # 单次估权回看窗
+DUAL_GRID = tuple(round(0.1 * k, 2) for k in range(11))
+DUAL_BUY_TH, DUAL_SELL_TH = 0.35, 0.0
+
+
+def _fwd_ret_series(rows, horizon=DUAL_H):
+    """fwd[t] = close[t+H]/close[t]-1（仅供 IC 配对；t+H 越界为 None）。"""
+    n = len(rows)
+    out = [None] * n
+    for t in range(n - horizon):
+        c0, c1 = rows[t].get("close"), rows[t + horizon].get("close")
+        if c0 and c1 and c0 > 0:
+            out[t] = c1 / c0 - 1.0
+    return out
+
+
+def _series_ic(score, fwd, i0=0, i1=None):
+    """连续分数 vs 未来收益 Spearman IC，区间 [i0,i1)。返回 (ic, n)。"""
+    n = len(score)
+    i1 = n if i1 is None else min(i1, n)
+    pairs = [(score[t], fwd[t]) for t in range(max(0, i0), i1)
+             if score[t] is not None and fwd[t] is not None]
+    if len(pairs) < 20:
+        return None, len(pairs)
+    rx = _rank_avg([p[0] for p in pairs])
+    ry = _rank_avg([p[1] for p in pairs])
+    m = len(pairs)
+    mx, my = sum(rx) / m, sum(ry) / m
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if dx <= 1e-12 or dy <= 1e-12:
+        return None, m
+    return num / (dx * dy), m
+
+
+def _causal_z(x, min_n=20):
+    """扩展窗标准化：z[t] 只用 x[:t]（t 不含自身）均值/方差，防前视。"""
+    n = len(x)
+    out = [None] * n
+    s = s2 = 0.0
+    cnt = 0
+    for t in range(n):
+        if cnt >= min_n and x[t] is not None:
+            mu = s / cnt
+            var = max(s2 / cnt - mu * mu, 1e-12)
+            out[t] = (x[t] - mu) / math.sqrt(var)
+        if x[t] is not None:
+            s += x[t]
+            s2 += x[t] * x[t]
+            cnt += 1
+    return out
+
+
+def _state_series(signals, n):
+    """买卖点 → 持仓状态分数：BUY 后 +1、SELL 后 -1、首信号前 0（因果）。"""
+    by_i = {}
+    for s in signals or []:
+        if 0 <= s[0] < n:
+            by_i[s[0]] = 1.0 if s[2] == "BUY" else -1.0
+    out = []
+    cur = 0.0
+    for t in range(n):
+        if t in by_i:
+            cur = by_i[t]
+        out.append(cur)
+    return out
+
+
+def _dual_blend(rows, prob_series, other_signals, horizon=DUAL_H,
+                block=DUAL_BLOCK, lookback=DUAL_LOOKBACK):
+    """sm701 概率 + 其他算法状态双因子混合（动态权重，防前视）。
+
+    返回 (signals, blend, meta)：signals 为滞回买卖点；
+    meta 含逐块权重轨迹与因果 IC（IC 只计权重已由过去选出的样本）。
+    """
+    n = len(rows)
+    fwd = _fwd_ret_series(rows, horizon)
+    centered = [(2.0 * p - 1.0) if p is not None else None
+                for p in prob_series]
+    z1 = _causal_z(centered)
+    z2 = _causal_z(_state_series(other_signals, n))
+    blend = [None] * n
+    w_of_t = [0.5] * n
+    w_path = []
+    start = min(n, lookback)
+    b = start
+    while b < n:
+        hi = min(n, b + horizon)
+        cand = [t for t in range(max(0, b - lookback - horizon),
+                                 max(0, b - horizon))
+                if z1[t] is not None and z2[t] is not None
+                and fwd[t] is not None]
+        w = 0.5
+        ic_est = None
+        if len(cand) >= 60:
+            best = None
+            for gw in DUAL_GRID:
+                sc = [gw * z1[t] + (1.0 - gw) * z2[t] for t in cand]
+                fw = [fwd[t] for t in cand]
+                ic, _n = _series_ic(sc, fw)
+                if ic is None:
+                    continue
+                key = (ic, -abs(gw - 0.5))          # 同 IC 优先等权
+                if best is None or key > best[0]:
+                    best = (key, gw, ic)
+            if best is not None:
+                w, ic_est = best[1], best[2]
+        for t in range(b, min(n, b + block)):
+            if z1[t] is not None and z2[t] is not None:
+                blend[t] = w * z1[t] + (1.0 - w) * z2[t]
+            elif z1[t] is not None:
+                blend[t] = w * z1[t]
+            elif z2[t] is not None:
+                blend[t] = (1.0 - w) * z2[t]
+            w_of_t[t] = w
+        w_path.append({"i": b, "date": rows[b].get("date"), "w_sm701": w,
+                       "ic_est": ic_est})
+        b += block
+    ic_dual, n_dual = _series_ic(blend, fwd)
+    signals = []
+    state = 0
+    for t in range(n):
+        v = blend[t]
+        if v is None:
+            continue
+        if state <= 0 and v >= DUAL_BUY_TH:
+            signals.append((t, rows[t]["date"], "BUY",
+                            f"双因子分{v:+.2f}≥{DUAL_BUY_TH:.2f}"
+                            f"(w701={w_of_t[t]:.1f}·因果估权)"))
+            state = 1
+        elif state >= 1 and v < DUAL_SELL_TH:
+            signals.append((t, rows[t]["date"], "SELL",
+                            f"双因子分{v:+.2f}<{DUAL_SELL_TH:.2f}"))
+            state = 0
+    meta = {"ic_dual": ic_dual, "n_dual": n_dual, "w_path": w_path,
+            "w_latest": w_path[-1]["w_sm701"] if w_path else None,
+            "horizon": horizon, "block": block, "lookback": lookback}
+    return signals, blend, meta
+
+
+def _sm701_prob_series(rows, full):
+    """与 rows 对齐的 sm701 概率序列（缺失为 None）。"""
+    if not full:
+        return [None] * len(rows)
+    try:
+        pm = sm701_prob_map(full, [r.get("date") for r in rows])
+    except Exception:
+        log.exception("sm701 概率序列读取失败(双因子降级)")
+        return [None] * len(rows)
+    return [pm.get(r.get("date")) for r in rows]
+
+
+def _sig_dual_sm701(rows, full, strat=None):
+    """双因子买卖点：sm701 概率 + strat.dual.other_algo 的信号状态混合。
+
+    权重轨迹由 _dual_blend 因果生成；生成端（analyze/回测）与消融评估共用。
+    """
+    strat = strat or {}
+    dual = strat.get("dual") or {}
+    other_algo = dual.get("other_algo") or "composite"
+    rp = strat.get("params") or CFG.risk_params(
+        mode=strat.get("mode") or CFG.RISK_MODE)
+    if other_algo == "composite":
+        other_sigs = _composite_signals(rows, rp)
+    else:
+        other_sigs = strategy_signals_full(
+            rows, {"algo": other_algo, "params": rp}, full=full)
+    probs = _sm701_prob_series(rows, full)
+    sigs, _blend, _meta = _dual_blend(rows, probs, other_sigs)
+    return sigs
+
+
 def _signal_forward_stats(rows, signals, horizons=(1, 5)):
     """BUY/SELL 信号后 H 日平均收益与上涨占比（方向验证）。"""
     out = {}
@@ -9414,6 +9606,8 @@ def strategy_signals_full(rows, strat, industry="", full=""):
             return _sig_l2_industry(rows, industry=industry)
         if algo == "sector_rot":
             return _sig_sector_rot(rows, industry=industry)
+        if algo == "dual_sm701":
+            return _sig_dual_sm701(rows, full, strat)
         if algo == "sm701":
             return _sm702_filter(
                 _crypto_trend_filter(_sig_sm701(rows, full), rows, full),
@@ -11504,6 +11698,7 @@ ALGO_LABEL = {
     "vol_ratio": "量比放量",
     "lgbm": "LGBM预测",
     "sm701": "sm701上涨概率",
+    "dual_sm701": "双因子(sm701+消融优胜·动态权重)",
     "analog": "异动·全市场相似",
     "ah_premium": "A/H溢价均值回归",
     "composite": "多维评分",
@@ -13828,6 +14023,92 @@ def _run_ablation_body(full, rows, idx_rows=None, progress=None):
              mode_candidates["稳健"]["label"], _pick_notes.get("稳健"),
              mode_candidates["激进"]["label"], _pick_notes.get("激进"))
 
+    # ---- v7.5.76 双因子自动切换（sm701 训练段 IC≥阈值时）----
+    # 门槛与组对选择只用训练段：sm701 连续概率 IC（训练段、 embargo 于
+    # fwd 窗）、以及「最佳其他算法」按既有 _pick_one_from_pool（训练段
+    # 指标 rank + 近窗一致性）选出；双因子权重逐块 walk-forward（见
+    # _dual_blend），切换条件为双因子因果 IC ≥ 其他算法训练 IC（混合
+    # 不增益则保留单因子）。验证段指标只报告，不参与门槛/组对/权重选择
+    # 之外的任何决策（验证段内权重仍由段内已实现收益因果滚动，与策略
+    # 上线后的实盘滚动一致）。
+    dual_info = {}
+    if CFG.SM701_DUAL and _include_701 and sig_cache.get("sm701"):
+        try:
+            _probs = _sm701_prob_series(rows, full)
+            _fwd = _fwd_ret_series(rows, DUAL_H)
+            _ic701, _n701 = _series_ic(_probs, _fwd, 0, split)
+            dual_info = {"ic_sm701_train": _ic701, "n_train": _n701,
+                         "ic_min": CFG.SM701_DUAL_IC_MIN, "switched": {}}
+            if _ic701 is not None and _n701 >= 60 \
+                    and _ic701 >= CFG.SM701_DUAL_IC_MIN:
+                _others = [c for c in cands if c.get("algo") != "sm701"]
+                for _key in ("保守", "稳健", "激进"):
+                    _pool_o = _ablation_pool(_others, _MIN_TR)
+                    if not _pool_o:
+                        continue
+                    _picked_o, _note_o = _pick_one_from_pool(_pool_o, _key)
+                    _rp_o = _picked_o.get("params") or {}
+                    if _picked_o.get("algo") == "composite":
+                        _o_sigs = _composite_signals(rows, _rp_o, pre=comp_pre)
+                    else:
+                        _o_sigs = sig_cache.get(_picked_o.get("algo")) or []
+                    if not _o_sigs:
+                        continue
+                    _d_sigs, _blend, _meta = _dual_blend(
+                        rows, _probs, _o_sigs)
+                    _ic_o, _ = _series_ic(
+                        _state_series(_o_sigs, n), _fwd, 0, split)
+                    _ic_d_tr, _ = _series_ic(_blend, _fwd, 0, split)
+                    dual_info[_key] = {
+                        "other": _picked_o.get("label"),
+                        "other_algo": _picked_o.get("algo"),
+                        "ic_other_train": _ic_o, "ic_dual_train": _ic_d_tr,
+                        "w_latest": _meta.get("w_latest")}
+                    if _ic_d_tr is None or (_ic_o is not None
+                                            and _ic_d_tr < _ic_o):
+                        continue            # 混合无增益：保留单因子优胜
+                    _tr_d = _bt_events(rows, _d_sigs, _rp_o, 0, split,
+                                       atrs=atrs)
+                    _va_d = _bt_events(rows, _d_sigs, _rp_o, split, n,
+                                       atrs=atrs)
+                    _bull_d, _bear_d = (
+                        _bull_bear_score(rows, _tr_d["curve"], _tr_d["i0"],
+                                         regime) if _tr_d else (None, None))
+                    _trm = ({k: v for k, v in _tr_d.items() if k != "curve"}
+                            if _tr_d else {})
+                    dual_meta = {
+                        "other_algo": _picked_o.get("algo"),
+                        "other_label": _picked_o.get("label"),
+                        "ic_sm701_train": round(float(_ic701), 4),
+                        "ic_other_train": (round(float(_ic_o), 4)
+                                           if _ic_o is not None else None),
+                        "ic_dual_train": round(float(_ic_d_tr), 4),
+                        "w_latest": _meta.get("w_latest"),
+                        "w_path_tail": _meta["w_path"][-6:]}
+                    mode_candidates[_key] = {
+                        "algo": "dual_sm701", "mode": _key,
+                        "params": dict(_rp_o),
+                        "label": (f"双因子·sm701+{_picked_o.get('label')}"
+                                  f"(动态权重，IC701={_ic701:.2f}≥"
+                                  f"{CFG.SM701_DUAL_IC_MIN:.2f})"),
+                        "train": _trm,
+                        "val": ({k: v for k, v in _va_d.items()
+                                 if k != "curve"} if _va_d else None),
+                        "recent": None,
+                        "bull": _bull_d, "bear": _bear_d,
+                        "dual": dual_meta}
+                    dual_info["switched"][_key] = dual_meta
+                    _pick_notes[_key] = (
+                        _pick_notes.get(_key, "") +
+                        f"；双因子自动切换(sm701+{_picked_o.get('label')})")
+                    log.info("双因子自动切换 %s %s档: IC701=%.3f "
+                             "IC_other=%.3f IC_dual=%.3f w=%.1f", full, _key,
+                             _ic701, _ic_o or 0.0, _ic_d_tr,
+                             _meta.get("w_latest") or 0.5)
+        except Exception:
+            log.exception("双因子自动切换失败(保留单因子消融选型)")
+            dual_info = {"error": "见日志"}
+
     # ---- 风险档推荐：只用训练集 Calmar 选（验证集仅报告，不参与选择）----
     def _tc(t):
         tr = (mode_candidates.get(t) or {}).get("train") or {}
@@ -13848,6 +14129,7 @@ def _run_ablation_body(full, rows, idx_rows=None, progress=None):
 
     out = {"mode_candidates": mode_candidates,
            "recommend": recommend,
+           "dual": dual_info,
            "pick_notes": dict(_pick_notes),
            "vol_ann": vol,
            "high_vol": high_vol,
@@ -14658,15 +14940,8 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
                 # v7.5.21：无本地模型 → 云 API 最新一日概率（历史段无信号）
                 _label = (f"sm70x云端·{_MARKET_LABELS[mk]}"
                           "（仅最新一日；本地模型未装）")
-            if _local and mk == "crypto":
-                try:
-                    _hp = os.path.join(
-                        sm701_paths(market="crypto").get("dir") or "",
-                        "output", "crypto_hourly_daily_probs.csv.gz")
-                    if os.path.isfile(_hp):
-                        _label = "sm70x外接算法·加密小时（直出，不消融）"
-                except Exception:
-                    pass
+            # v7.5.79：加密日K走日线模型（加密小时概率仅日线缺失时兜底，
+            # 不再把策略标成「加密小时」）
             strat = {"algo": "sm701", "mode": "sm701",
                      "params": dict(_SM701_EXT_RISK),
                      "label": _label}
@@ -14736,11 +15011,13 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # 再由 analyze_finish_signals 后台补算（App._signals_done 重绘）。
     # CLI 与完整报告路径默认 False，口径不变。analog 与异动覆盖块耦合深
     # （覆盖改判/报告专区），不在延后集合内。
-    _defer_heavy = bool(defer_signals and sel_algo in ("sm701", "lgbm"))
+    _defer_heavy = bool(defer_signals
+                        and sel_algo in ("sm701", "dual_sm701", "lgbm"))
     # ---- 指标型策略：直接按该算法规则生成历史买卖点（近250根，同策略）----
     if sel_algo in ("macd", "kdj", "rsi", "boll", "ma_trend", "l1_pattern",
                     "chip_peak", "sector_rot", "vol_ratio", "lgbm",
-                    "analog", "sm701", "studio") and not _defer_heavy:
+                    "analog", "sm701", "dual_sm701", "studio") \
+            and not _defer_heavy:
         try:
             if sel_algo == "chip_peak":
                 raw = _sig_chip_peak(disp_rows)
@@ -14749,6 +15026,8 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
                     disp_rows, industry=(my_info.get("industry") or ""))
             elif sel_algo == "analog":
                 raw = _sig_analog(disp_rows, full)
+            elif sel_algo == "dual_sm701":
+                raw = _sig_dual_sm701(disp_rows, full, strat)
             elif sel_algo == "sm701":
                 raw = _sig_sm701(disp_rows, full)
             elif sel_algo == "studio":
@@ -14811,8 +15090,8 @@ def _analyze_body(full, progress=None, quick=False, defer_signals=False):
     # 外接算法（sm701）/外部策略显式规则：信号少也不混入多维评分；
     # 懒加载延后时同样跳过（后台补算后再按同规则兜底，避免先画兜底信号
     # 又被外接算法信号替换造成误导）。
-    if sel_mode not in ("sm701", "外部策略") and not _defer_heavy \
-            and _recent_n < _min_need:
+    if sel_mode not in ("sm701", "外部策略") and sel_algo != "dual_sm701" \
+            and not _defer_heavy and _recent_n < _min_need:
         try:
             _fb = [s for s in _composite_signals(disp_rows, rp)
                    if s[0] >= max(1, len(disp_rows) - 120)]
@@ -15149,7 +15428,9 @@ def analyze_finish_signals(res, progress=None):
     sel_mode = strat.get("mode") or CFG.RISK_MODE
     full = res.get("full_code") or ""
     try:
-        if sel_algo == "sm701":
+        if sel_algo == "dual_sm701":
+            raw = _sig_dual_sm701(disp_rows, full, strat)
+        elif sel_algo == "sm701":
             raw = _sig_sm701(disp_rows, full)
         else:
             raw = _sig_lgbm(disp_rows)
@@ -15174,7 +15455,8 @@ def analyze_finish_signals(res, progress=None):
     _recent_n = len([s for s in signals if s[0] >= _win])
     _min_need = 8 if sel_mode == "激进" else 2
     _fb_applied = False
-    if sel_mode not in ("sm701", "外部策略") and _recent_n < _min_need:
+    if sel_mode not in ("sm701", "外部策略") and sel_algo != "dual_sm701" \
+            and _recent_n < _min_need:
         try:
             _fb = [s for s in _composite_signals(disp_rows, rp)
                    if s[0] >= max(1, len(disp_rows) - 120)]
@@ -17110,6 +17392,28 @@ def tier_load_panel():
         raise RuntimeError("组合引擎需要 numpy")
     if _TIER_CACHE.get("panel") is not None:
         return _TIER_CACHE["panel"]
+    # v7.5.78：面板磁盘缓存（_data/，已 gitignore）——全库流式填充 ~90s，
+    # 跨进程复用可把每日首次打开的荐股从 ~190s 降到秒级。指纹 = DB 路径 +
+    # (size, mtime_ns)，任一写库都会失效自动重建；读写失败静默回落现算。
+    _cache_f = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "_data", "tier_panel_v1.npz")
+    _fp = None
+    try:
+        _st = os.stat(DB_PATH)
+        _fp = (os.path.abspath(DB_PATH), str(_st.st_size),
+               str(_st.st_mtime_ns))
+        if os.path.isfile(_cache_f):
+            _z = np.load(_cache_f, allow_pickle=False)
+            if (tuple(str(s) for s in _z["fp"]) == _fp
+                    and _z["C"].shape == _z["V"].shape):
+                _panel = (list(_z["codes"]), list(_z["cal"]),
+                          _z["C"], _z["V"])
+                _TIER_CACHE["panel"] = _panel
+                log.info("tier panel 磁盘缓存命中 %d 只 × %d 日",
+                         len(_panel[0]), len(_panel[1]))
+                return _panel
+    except Exception:
+        log.debug("tier panel 磁盘缓存读取失败(现算)", exc_info=True)
     t0 = time.time()
     like = " OR ".join(["code LIKE ?"] * len(_TIER_PREFIXES))
     pres = [p + "%" for p in _TIER_PREFIXES]
@@ -17127,25 +17431,55 @@ def tier_load_panel():
         C = np.full((n, nc), np.nan, np.float32)
         V = np.zeros((n, nc), np.float32)
         code_pos = {c: i for i, c in enumerate(codes)}
-        cur = conn.execute(
-            f"select code,date,close,vol from daily_bars where date>=? "
-            f"and ({like}) order by code,date", ("2020-01-01", *pres))
-        ci, cur_code = -1, None
-        for c, d, cl, v in cur:
-            if c != cur_code:
-                cur_code = c
-                ci = code_pos.get(c, -1)
-                if ci < 0:
+        # v7.5.78：pandas 批量读入 + 向量下标填充（与旧游标循环逐元素一致，
+        # 已实测 C/V 完全相等；填充段 ~90s→~15-40s）。pandas 不可用回落循环。
+        _filled = False
+        try:
+            import pandas as _pd
+            _df = _pd.read_sql_query(
+                f"select code,date,close,vol from daily_bars where date>=? "
+                f"and ({like}) order by code,date", conn,
+                params=["2020-01-01", *pres])
+            _ci = _df["code"].map(code_pos).to_numpy()
+            _di = _df["date"].map(didx).to_numpy()
+            _kv = np.array([adj.get(c, 1.0) for c in codes],
+                           dtype=np.float64)
+            _cl = _df["close"].to_numpy(np.float64)
+            _vals = np.where(_cl != 0, _cl * _kv[_ci], np.nan)
+            C[_ci, _di] = _vals.astype(np.float32)
+            V[_ci, _di] = _df["vol"].fillna(0).to_numpy(np.float32)
+            _filled = True
+        except Exception:
+            log.debug("tier panel pandas 填充失败，回落游标循环", exc_info=True)
+        if not _filled:
+            cur = conn.execute(
+                f"select code,date,close,vol from daily_bars where date>=? "
+                f"and ({like}) order by code,date", ("2020-01-01", *pres))
+            ci, cur_code = -1, None
+            for c, d, cl, v in cur:
+                if c != cur_code:
+                    cur_code = c
+                    ci = code_pos.get(c, -1)
+                    if ci < 0:
+                        continue
+                elif ci < 0:
                     continue
-            elif ci < 0:
-                continue
-            k = adj.get(c, 1.0)
-            col = didx[d]
-            C[ci, col] = (cl * k) if cl else np.nan
-            V[ci, col] = v or 0.0
+                k = adj.get(c, 1.0)
+                col = didx[d]
+                C[ci, col] = (cl * k) if cl else np.nan
+                V[ci, col] = v or 0.0
     log.info("tier panel %d 只 × %d 日 (%.0fs)", len(codes), len(cal),
              time.time() - t0)
     _TIER_CACHE["panel"] = (codes, cal, C, V)
+    if _fp is not None:
+        try:
+            os.makedirs(os.path.dirname(_cache_f), exist_ok=True)
+            _tmp = _cache_f + ".tmp.npz"
+            np.savez(_tmp, codes=np.array(codes), cal=np.array(cal),
+                     C=C, V=V, fp=np.array(_fp))
+            os.replace(_tmp, _cache_f)
+        except Exception:
+            log.debug("tier panel 磁盘缓存写入失败(忽略)", exc_info=True)
     return codes, cal, C, V
 
 
@@ -17688,25 +18022,36 @@ def tier_build_features(cal, C, V):
     barcount = np.cumsum(np.isfinite(C), axis=1)
 
     def _beta(idx_code):
+        # v7.5.78：cumsum 滚动窗向量化（与原逐日循环同口径：窗 60、有效≥48、
+        # 方差>1e-12、β=cov/var_y）；原循环对 3 个指数共 ~68s，现 ~2s。
         _, idx_ret = tier_idx_series(cal, idx_code)
         b = np.full_like(C, np.nan)
-        for t in range(60, NDT):
-            y = idx_ret[t - 59:t + 1]
-            vv = np.isfinite(y)
-            if int(vv.sum()) < 48:
-                continue
-            xs = x[:, t - 59:t + 1]
-            m = np.isfinite(ret1[:, t - 59:t + 1]) & vv[None, :]
-            nn = np.maximum(m.sum(axis=1), 1)
-            ym = np.where(vv, y, 0.0)
-            sx = (xs * m).sum(axis=1)
-            sy = (ym[None, :] * m).sum(axis=1)
-            sxy = (xs * m * ym[None, :]).sum(axis=1)
-            syy = (ym[None, :] ** 2 * m).sum(axis=1)
-            cov = sxy / nn - (sx / nn) * (sy / nn)
-            vr = syy / nn - (sy / nn) ** 2
-            ok = (m.sum(axis=1) >= 48) & (vr > 1e-12)
-            b[ok, t] = cov[ok] / vr[ok]
+        if NDT < 60:
+            return b
+        fin_r = np.isfinite(ret1)
+        fin_y = np.isfinite(idx_ret)
+        m_all = fin_r & fin_y[None, :]
+        xm = np.where(m_all, x, 0.0)
+        ym = np.where(fin_y, idx_ret, 0.0)
+        ym_b = np.where(m_all, ym[None, :], 0.0)
+
+        def _roll(mat):
+            cs = np.cumsum(np.insert(mat, 0, 0.0, axis=1), axis=1,
+                           dtype=np.float64)
+            return cs[:, 60:] - cs[:, :-60]
+        nn = _roll(m_all.astype(np.float64))
+        sx = _roll(xm)
+        sy = _roll(ym_b)
+        sxy = _roll(xm * ym_b)
+        syy = _roll(ym_b * ym_b)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            n_safe = np.maximum(nn, 1.0)
+            cov = sxy / n_safe - (sx / n_safe) * (sy / n_safe)
+            vr = syy / n_safe - (sy / n_safe) ** 2
+            ok = (nn >= 48) & (vr > 1e-12)
+            vals = np.where(ok, cov / np.where(vr > 1e-12, vr, 1.0), np.nan)
+        b[:, 59:] = vals.astype(np.float32)
+        b[:, 59] = np.nan          # 原循环自 t=60 起算（窗 60,..,t-?)，保持口径
         return b
 
     beta60 = _beta("sz399006")        # 对创业板指（全A 激进档用）

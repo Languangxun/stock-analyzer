@@ -226,26 +226,113 @@ def _features_at(C, Cact, V, d):
     if d < 60:
         return None
     i0 = d - 59
-    c = C[:, i0:d + 1]
-    ca = Cact[:, i0:d + 1]
+    # v7.5.76：统一用复权价窗口（与调用方 price=Cact 同基）——此前均线/60日高
+    # 用原始价、现价用复权价比较，dist_high60 对多数股被复权因子压低。
+    c = Cact[:, i0:d + 1]
+    ca = c
     v = V[:, i0:d + 1]
     c20 = c[:, -20:]
     c21 = c[:, -21:]
     with np.errstate(invalid="ignore", divide="ignore"):
         ma20 = np.nanmean(c20, axis=1)
         ma60 = np.nanmean(c, axis=1)
-        ma20_prev = np.nanmean(C[:, d - 24:d - 4], axis=1)
+        ma20_prev = np.nanmean(Cact[:, d - 24:d - 4], axis=1)
         ret5 = c[:, -1] / c[:, -6] - 1.0
         ret20 = c[:, -1] / c[:, -21] - 1.0
+        ret60 = c[:, -1] / c[:, 0] - 1.0
         r1 = c[:, -1] / c[:, -2] - 1.0
         high60 = np.nanmax(c, axis=1)
+        low60 = np.nanmin(c, axis=1)
         amt20 = np.nanmean(ca[:, -20:] * v[:, -20:], axis=1)
         lr = np.diff(np.log(c21), axis=1)
         vol20 = np.nanstd(lr, axis=1)
+        # ---- 风格因子（v7.5.76，只用 ≤T 数据）----
+        bias20 = c[:, -1] / ma20 - 1.0
+        v5 = np.nanmean(v[:, -5:], axis=1)
+        v20m = np.nanmean(v[:, -20:], axis=1)
+        vol_ratio = np.where(v20m > 0, v5 / np.maximum(v20m, 1e-9), np.nan)
+        pos60 = np.where(high60 > low60,
+                         (c[:, -1] - low60) / np.maximum(high60 - low60, 1e-9),
+                         np.nan)          # 60日区间位置：0=最低 1=最高
+        # RSI6（简单均值口径，窗口内 ≤T）
+        dd = np.diff(c21, axis=1)
+        gains = np.nanmean(np.where(dd > 0, dd, 0.0), axis=1)
+        losses = np.nanmean(np.where(dd < 0, -dd, 0.0), axis=1)
+        rsi6 = np.where(losses > 1e-12, 100.0 * gains / (gains + losses),
+                        np.where(gains > 0, 100.0, np.nan))
+        rsi6 = np.where(np.isfinite(c20).sum(axis=1) >= 10, rsi6, np.nan)
     bars = np.isfinite(C[:, :d + 1]).sum(axis=1)
     return dict(ma20=ma20, ma60=ma60, ma20_prev=ma20_prev, ret5=ret5,
-                ret20=ret20, r1=r1, high60=high60, amt20=amt20,
-                vol20=vol20, bars=bars)
+                ret20=ret20, ret60=ret60, bias20=bias20, r1=r1,
+                high60=high60, low60=low60, amt20=amt20, vol20=vol20,
+                vol_ratio=vol_ratio, pos60=pos60, rsi6=rsi6, bars=bars)
+
+
+# ---- 选股风格（v7.5.76；依据公开因子研究口径实现，见 README「选股风格」节）----
+# 共通原则：风格因子横截面 rank(0~1) 加权 + sm701 1205 h10 概率 rank 混合；
+# 硬过滤只做「位置/动量不过热/不接飞刀」类结构约束，不用验证集调参——
+# 窗口取文献常用值（短反转 20 日、乖离 20 日、量比 5/20 日）。
+STYLES = {
+    "默认1205": "1205 模型 h10 排序（生产口径，不叠风格因子）",
+    "抄底反弹": "超跌反弹/A股短期反转：20日深跌+低区间位+负乖离，止跌确认后低吸",
+    "趋势启动": "趋势启动/突破前夕：站上MA20/60且MA20上行、贴近60日高、温和放量",
+    "趋势延续": "强势趋势延续：多头排列+20日强势但不极端、低波配合",
+    "低波稳健": "低波动异象：20日波动低位、趋势未破，防御型底仓风格",
+    "量价突破": "放量突破：5日量比≥1.5 且收涨、贴近60日高，增量资金确认",
+    "缩量回调": "强势股缩量回调低吸：20日强势后5日小回调、量能萎缩、守住MA20",
+}
+
+
+def _style_mask_score(style, f, price, pr, base, limit_arr):
+    """风格硬过滤 + 打分。返回 (ok, score)；score 已含 1205 概率 rank(pr)。"""
+    def rk(x):
+        return np.nan_to_num(_rank(x, base))
+    c = price
+    dist = c / np.maximum(f["high60"], 1e-9)
+    above = (c > f["ma20"]) & (f["ma20"] > f["ma60"]) & (f["ma20"] > f["ma20_prev"])
+    if style == "抄底反弹":
+        ok = (base & (f["ret20"] <= -0.05) & (f["ret20"] >= -0.45)
+              & (f["pos60"] <= 0.40) & (f["bias20"] <= -0.02)
+              & (f["ret5"] >= -0.15) & (f["r1"] >= -limit_arr + 0.005)
+              & (f["vol20"] <= VOL_HI))
+        score = (0.30 * rk(-f["ret20"]) + 0.20 * rk(-f["bias20"])
+                 + 0.15 * rk(-f["pos60"]) + 0.10 * rk(-f["vol_ratio"])
+                 + 0.25 * np.nan_to_num(pr))
+    elif style == "趋势启动":
+        ok = (base & (c > f["ma20"]) & (f["ma20"] >= f["ma60"] * 0.99)
+              & (f["ret20"] >= -0.02) & (f["ret20"] <= 0.25)
+              & (dist >= 0.75) & (f["vol_ratio"] >= 1.0)
+              & (f["ret5"] >= -0.03) & (f["ret5"] <= 0.12)
+              & (f["r1"] < limit_arr))
+        score = (0.30 * rk(f["ret20"]) + 0.20 * rk(dist)
+                 + 0.20 * rk(f["vol_ratio"]) + 0.30 * np.nan_to_num(pr))
+    elif style == "趋势延续":
+        ok = (base & above & (f["ret20"] >= 0.05) & (f["ret20"] <= 0.40)
+              & (f["ret5"] <= 0.15) & (f["vol20"] <= 0.06)
+              & (f["r1"] < limit_arr))
+        score = (0.35 * rk(f["ret20"]) + 0.20 * rk(-f["vol20"])
+                 + 0.15 * rk(dist) + 0.30 * np.nan_to_num(pr))
+    elif style == "低波稳健":
+        ok = (base & (f["vol20"] <= 0.030) & (f["vol20"] >= VOL_LO * 0.5)
+              & (f["ret20"] >= -0.05) & (c >= f["ma60"] * 0.98)
+              & (f["r1"] < limit_arr))
+        score = (0.45 * rk(-f["vol20"]) + 0.20 * rk(f["ret20"])
+                 + 0.35 * np.nan_to_num(pr))
+    elif style == "量价突破":
+        ok = (base & (f["vol_ratio"] >= 1.5) & (f["ret5"] >= 0.03)
+              & (c > f["ma20"]) & (dist >= 0.90) & (f["r1"] < limit_arr))
+        score = (0.35 * rk(f["vol_ratio"]) + 0.25 * rk(f["ret5"])
+                 + 0.40 * np.nan_to_num(pr))
+    elif style == "缩量回调":
+        ok = (base & (f["ret20"] >= 0.08) & (f["ret5"] >= -0.10)
+              & (f["ret5"] <= 0.01) & (c > f["ma20"])
+              & (f["vol_ratio"] <= 0.85) & (dist >= 0.75)
+              & (f["r1"] < limit_arr))
+        score = (0.30 * rk(f["ret20"]) + 0.25 * rk(-f["vol_ratio"])
+                 + 0.15 * rk(-f["ret5"]) + 0.30 * np.nan_to_num(pr))
+    else:
+        raise ValueError("未知风格: " + str(style))
+    return ok, score
 
 
 def _rank(x, mask):
@@ -259,9 +346,11 @@ def _rank(x, mask):
 
 def _select_at(d, P1, P5, P10, Pw, C, Cact, V, codes, info, capital,
                top=TOP_N, gate_on=True, quality=True, enforce_lots=True,
-               prob=None, risk_guard=False, industry_cap=False):
-    """返回 (picks, watchlist, diag)。quality=False 为模型原始 Top5 对照。"""
-    f = _features_at(C, Cact, V, d)
+               prob=None, risk_guard=False, industry_cap=False,
+               style="默认1205", feat=None):
+    """返回 (picks, watchlist, diag)。quality=False 为模型原始 Top5 对照。
+    feat：v7.5.78 调用方按日预计算的特征（验证多变体共享同一日特征，省重复算）。"""
+    f = feat if feat is not None else _features_at(C, Cact, V, d)
     if f is None:
         return [], [], {}
     p = prob[:, d] if prob is not None else Pw[:, d]
@@ -282,7 +371,9 @@ def _select_at(d, P1, P5, P10, Pw, C, Cact, V, codes, info, capital,
             & (f["bars"] >= MIN_BARS) & (price >= MIN_PRICE)
             & (f["amt20"] >= MIN_AMOUNT20) & ~risky)
     pr = _rank(p, base)
-    if quality:
+    if style != "默认1205":
+        ok, score = _style_mask_score(style, f, price, pr, base, limit)
+    elif quality:
         # 1205 是低波/反转型 alpha：不要用「必须站上 MA20」去对抗模型，
         # 质量层只做风险约束（不接坠落刀、不追高、不碰极端波动）。
         ok = (base & (p >= MIN_PROB) & (p3 >= 0.52) & (p >= p20)
@@ -339,6 +430,11 @@ def _select_at(d, P1, P5, P10, Pw, C, Cact, V, codes, info, capital,
             "amount20": round(float(f["amt20"][k]) * 100 / 1e8, 2),
             "ma20": round(float(f["ma20"][k]), 2),
             "ma60": round(float(f["ma60"][k]), 2),
+            "style": style,
+            "ret60": round(float(f["ret60"][k]) * 100, 2),
+            "bias20": round(float(f["bias20"][k]) * 100, 2),
+            "vol_ratio": round(float(f["vol_ratio"][k]), 2),
+            "pos60": round(float(f["pos60"][k]) * 100, 1),
             "lots": lots, "cost": round(lots * 100 * px, 0),
         }
         if len(watch) < top * 3:
@@ -346,7 +442,7 @@ def _select_at(d, P1, P5, P10, Pw, C, Cact, V, codes, info, capital,
         if enforce_lots and lots <= 0:
             continue
         ind = rec["industry"] or "-"
-        if ((quality or risk_guard or industry_cap)
+        if ((quality or risk_guard or industry_cap or style != "默认1205")
                 and ind_n.get(ind, 0) >= INDUSTRY_CAP):
             continue
         ind_n[ind] = ind_n.get(ind, 0) + 1
@@ -420,7 +516,8 @@ def _stats(weekly, dates_w, eq, cohorts, idx_rets):
 
 
 def _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info, capital,
-              idx_close, gate, start="2024-01-02", include_series=False):
+              idx_close, gate, start="2024-01-02", include_series=False,
+              only=None):
     di = {d: i for i, d in enumerate(dates)}
     d0 = next((i for i, d in enumerate(dates) if d >= start and i >= 60), None)
     if d0 is None:
@@ -440,7 +537,13 @@ def _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info, capital,
                             industry_cap=True),
         # 模型原始 Top5：等权概率、无闸门、无资金约束（对照 1205 报告口径）
         "raw_equal": dict(quality=False, gate=False, lots=False, prob="equal"),
+        # v7.5.76 风格 Top5（h10 概率 rank + 风格因子，同生产口径：无闸门/整手/行业上限）
+        **{("style_" + s): dict(quality=False, gate=False, lots=True,
+                                prob="h10", style=s)
+           for s in STYLES if s != "默认1205"},
     }
+    if only:
+        variants = {k: v for k, v in variants.items() if k in set(only)}
     res = {k: {"weekly": [], "dates": [], "eq": [1.0], "cohorts": [],
                "idx": [], "picks": 0, "gate_off": 0, "periods": 0}
            for k in variants}
@@ -450,6 +553,7 @@ def _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info, capital,
     d = d0
     while d + HOLD_DAYS + 1 < len(dates):
         g = bool(gate[d])
+        f_d = _features_at(C, Cact, V, d)   # 同日多变体共享特征（v7.5.78）
         for name, cfg in variants.items():
             st = res[name]
             st["periods"] += 1
@@ -462,6 +566,7 @@ def _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info, capital,
                 quality=cfg["quality"], gate_on=use_gate,
                 enforce_lots=cfg["lots"], risk_guard=cfg.get("risk_guard", False),
                 industry_cap=cfg.get("industry_cap", False),
+                style=cfg.get("style", "默认1205"), feat=f_d,
                 prob=prob_map.get(cfg["prob"]) if cfg["prob"] else None)
             fw = _forward(C, d, HOLD_DAYS)
             r1 = r2 = None
@@ -508,12 +613,15 @@ def _fmt_validation(v):
         "前向验证（2024-01 起，T+1 收盘买入，持有 10 日，成本单边 0.1%）",
         "  规则             年化      最大回撤   周胜率   10日均收益   10日胜率   10日超额   均持仓   空仓占比",
     ]
-    for name, s, tag in (("model_h10", q, "1205精选(默认)"),
-                         ("model_nogate", v.get("model_nogate") or {},
-                          "1205·三周期加权"),
-                         ("model_top5", b, "1205·MA20闸门"),
-                         ("raw_equal", v.get("raw_equal") or {},
-                          "原始Top5(等权)")):
+    _rows = [("model_h10", q, "1205精选(默认)"),
+             ("model_nogate", v.get("model_nogate") or {},
+              "1205·三周期加权"),
+             ("model_top5", b, "1205·MA20闸门"),
+             ("raw_equal", v.get("raw_equal") or {},
+              "原始Top5(等权)")]
+    _rows += [("style_" + s, v.get("style_" + s) or {}, s)
+              for s in STYLES if s != "默认1205" and v.get("style_" + s)]
+    for name, s, tag in _rows:
         if not s:
             continue
         lines.append(
@@ -529,9 +637,16 @@ def _fmt_validation(v):
     return "\n".join(lines)
 
 
+def _val_cache_path():
+    return os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "_data", "sm701_val_cache_v1.json")
+
+
 def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
         asof=None, validate=False, progress=None, use_gate=False,
-        strict=False):
+        strict=False, style="默认1205", validate_variants=None):
+    if style not in STYLES:
+        raise ValueError("未知风格: %s（可选 %s）" % (style, "、".join(STYLES)))
     sm701_dir = _sm701_dir(sm701_dir)
     con = _connect(db)
     hist_path = os.path.join(sm701_dir, "production",
@@ -541,6 +656,27 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
     db_max = con.execute(
         f"select max(date) from daily_bars where {_pool_where()}"
     ).fetchone()[0]
+    # v7.5.78：验证结果磁盘缓存（指纹=db_max+历史预测文件+capital；GUI 只需
+    # 默认+当前风格变体，validate_variants 限定范围；命中时面板只取近 500 天）
+    _val_fp, _val_cached = None, None
+    if validate:
+        try:
+            _st = os.stat(hist_path)
+            _val_fp = [str(db_max), str(_st.st_size), str(_st.st_mtime_ns),
+                       str(capital)]
+            _cf = _val_cache_path()
+            if os.path.isfile(_cf):
+                _cj = json.load(open(_cf, encoding="utf-8"))
+                _vars = _cj.get("variants") or {}
+                _ok = (_cj.get("fp") == _val_fp and bool(_vars) and (
+                    bool(validate_variants)
+                    and set(validate_variants) <= set(_vars)
+                    or (not validate_variants and _cj.get("complete"))))
+                if _ok:
+                    _val_cached = _vars
+                    log("验证缓存命中（%d 变体），跳过 2024+ 全量验证" % len(_vars))
+        except Exception:
+            _val_cached = None
     hist = None
     hist_max = ""
     if validate:
@@ -560,7 +696,7 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
 
     # 面板：验证从 2024-01 起，需要 250 根上市根数门槛 → 2022-09 起；
     # 只做最新选股时用近 500 天，显著降低 quant 生产机内存峰值。
-    if validate:
+    if validate and _val_cached is None:
         panel_start = "2022-09-01"
     else:
         panel_start = (pd.Timestamp(asof) - pd.Timedelta(days=500)
@@ -591,17 +727,60 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
     if hist is not None:
         log(f"对齐历史概率 {_fill(hist):,} 行")
         del hist
-    # 实时补历史预测末日之后（不加载历史时直接算最新 400 天）
+    # 实时补历史预测末日之后（不加载历史时直接算最新 320 天，约 210 交易日
+    # 预热 > 模型 180 根窗口要求；v7.5.78 由 400 天缩短）。补算结果落盘
+    # 缓存（_data/sm701_live_cache_v1.npz，指纹=hist_max+asof+三模型文件），
+    # 命中时跳过整段实时复算（~90s），只把缓存的缺失段概率对齐进面板。
     live = None
     if asof > hist_max:
-        base = hist_max or asof
-        live_start = (pd.Timestamp(base) - pd.Timedelta(days=400)
-                      ).strftime("%Y-%m-%d")
-        if progress:
-            progress(f"sm701：补算 {hist_max or '最新 400 天'} 的全市场概率 ...")
-        live = _live_predict(db, sm701_dir, live_start, asof,
-                             set(codes_all), progress=progress)
-        live = live[live["date"] > hist_max]
+        _lfp = None
+        _lcache = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "_data",
+            "sm701_live_cache_v1.npz")
+        try:
+            _mst = []
+            for _h in (1, 5, 10):
+                _mp = os.path.join(sm701_dir, "production",
+                                   "prod_h%d_tech.txt" % _h)
+                _st = os.stat(_mp)
+                _mst.append("%d:%d" % (_st.st_size, _st.st_mtime_ns))
+            _lfp = [str(hist_max), str(asof), ",".join(_mst)]
+            if os.path.isfile(_lcache):
+                _z = np.load(_lcache, allow_pickle=False)
+                if list(_z["fp"]) == _lfp and len(_z["dates"]):
+                    live = pd.DataFrame({
+                        "code": list(_z["codes"]), "date": list(_z["dates"]),
+                        "prob_h1": _z["p1"], "prob_h5": _z["p5"],
+                        "prob_h10": _z["p10"]})
+                    log(f"实时补算缓存命中 {len(live):,} 行，跳过全市场复算")
+        except Exception:
+            live = None
+        if live is None:
+            base = hist_max or asof
+            live_start = (pd.Timestamp(base) - pd.Timedelta(days=320)
+                          ).strftime("%Y-%m-%d")
+            if progress:
+                progress(f"sm701：补算 {hist_max or '最新 320 天'} 的全市场概率 ...")
+            live = _live_predict(db, sm701_dir, live_start, asof,
+                                 set(codes_all), progress=progress)
+            live = live[live["date"] > hist_max]
+            if _lfp is not None and len(live):
+                try:
+                    os.makedirs(os.path.dirname(_lcache), exist_ok=True)
+                    _tmp = _lcache + ".tmp.npz"
+                    # 定长 unicode dtype（object 数组在 allow_pickle=False 下不可读）
+                    np.savez(_tmp,
+                             codes=np.asarray(live["code"].astype(str),
+                                              dtype="U16"),
+                             dates=np.asarray(live["date"].astype(str),
+                                              dtype="U10"),
+                             p1=live["prob_h1"].to_numpy(np.float32),
+                             p5=live["prob_h5"].to_numpy(np.float32),
+                             p10=live["prob_h10"].to_numpy(np.float32),
+                             fp=np.array(_lfp, dtype="U128"))
+                    os.replace(_tmp, _lcache)
+                except Exception:
+                    pass
         log(f"实时概率补齐 {_fill(live):,} 行")
     con.close()
 
@@ -615,10 +794,33 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
     # 闸门默认关闭（验证显示 MA20 闸门把年化 26% 降到 ~7%，且 2024 被来回打脸）
     picks, watch, diag = _select_at(
         d, P1, P5, P10, Pw, C, Cact, V, codes, info, capital,
-        quality=strict, gate_on=g, industry_cap=strict,
+        quality=strict, gate_on=g, industry_cap=strict, style=style,
         prob=None if strict else P10)
-    val = _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info,
-                    capital, idx_close, gate) if validate else {}
+    if validate and _val_cached is not None:
+        val = _val_cached
+    elif validate:
+        val = _validate(P1, P5, P10, Pw, C, Cact, V, codes, dates, info,
+                        capital, idx_close, gate, only=validate_variants)
+        if _val_fp is not None:
+            try:
+                _cf = _val_cache_path()
+                _merged, _complete = dict(val), validate_variants is None
+                if os.path.isfile(_cf):
+                    _old = json.load(open(_cf, encoding="utf-8"))
+                    if _old.get("fp") == _val_fp:
+                        _merged = {**(_old.get("variants") or {}), **val}
+                        _complete = bool(_old.get("complete")) or _complete
+                os.makedirs(os.path.dirname(_cf), exist_ok=True)
+                _tmp = _cf + ".tmp"
+                with open(_tmp, "w", encoding="utf-8") as _fh:
+                    json.dump({"fp": _val_fp, "complete": _complete,
+                               "variants": _merged}, _fh,
+                              ensure_ascii=False)
+                os.replace(_tmp, _cf)
+            except Exception:
+                pass
+    else:
+        val = {}
 
     model_version = {}
     try:
@@ -642,7 +844,10 @@ def run(db, sm701_dir, out_json=None, out_md=None, capital=20000.0,
                  f"{'>' if g else '<='} MA20 {idx_ma20[d]:.2f}"
                  if np.isfinite(idx_close[d]) and np.isfinite(idx_ma20[d])
                  else "指数缺失"),
-        "rule": ("1205 模型 h10 排序 Top5（持有 10 日）+ 可执行/流动性约束"
+        "style": style,
+        "style_desc": STYLES.get(style, ""),
+        "rule": (f"[{style}] {STYLES.get(style, '')}；1205 h10 概率 rank "
+                 "混合排序 Top5（持有 10 日）+ 可执行/流动性约束"
                  + (" + 严格质量过滤" if strict else "")
                  + (" + 上证MA20闸门" if use_gate else " + 默认无闸门")),
         "picks": picks if (g or not use_gate) else [],
@@ -714,10 +919,12 @@ def main(argv=None):
                     help="启用上证 MA20 闸门（验证显示会显著降低收益）")
     ap.add_argument("--strict", action="store_true",
                     help="启用严格质量过滤（趋势/低波/行业2只，研究用）")
+    ap.add_argument("--style", default="默认1205", choices=list(STYLES),
+                    help="选股风格（默认1205=原生产口径；其余各出 Top5）")
     a = ap.parse_args(argv)
     run(a.db, a.sm701_dir, out_json=a.out_json, out_md=a.out_md,
         capital=a.capital, asof=a.asof, validate=a.validate,
-        use_gate=a.gate, strict=a.strict, progress=log)
+        use_gate=a.gate, strict=a.strict, style=a.style, progress=log)
     return 0
 
 
