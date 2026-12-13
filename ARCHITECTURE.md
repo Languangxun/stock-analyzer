@@ -1766,6 +1766,265 @@ Treeview 展示 段/序号/买入日价/卖出日价/收益/原因，可按段�
 
 ---
 
+### 3.19 外接算法 sm701/sm702 深度架构（`external/sm701_ext.py`，v7.3.0/v7.4.0/v7.5.79）
+
+**隔离原则**：适配层代码入库，模型/特征/预测/行情库全部在仓库外
+（`~/桌面/sm701`、`sm701 (副本)` 或 `SM70_DIR`/`SM701_DIR` 指定）；
+`check_open_source.py` 提交前自检。宿主通过 `init_host(gui_globals)`
+注入 `np/db_conn/DB_PATH/_market_of/tier_load_panel` 惰性解析，本模块
+不 import stock_gui（CLI 生成物同目录复用同一适配层）。
+
+**模型工厂**：每市场一套生产三周期 LightGBM 文本模型
+`production/prod_{mpre}h{1,5,10}_tech.txt`（mpre：cn 空、hk/us/fut/crypto
+为市场前缀）+ 特征清单 `production/features_tech.json`（tech40）。
+booster 实际特征数按市场不同：cn 仅 tech40；hk/us/futures/crypto 为
+tech+micro（h1=60、h5/h10=80）。标错一行即全跳过（见下方 7.5.79 修复）。
+
+**特征管线**（模型目录内脚本按绝对路径加载，路径缓存）：
+`lgbm_train_backtest._compute_feats`（tech40：ret1/5/10/20/60、ma*r、
+vol20/60、rsi、macd、kdj、bollpos、atr、gap、vr、logvol 及各自相对
+指数的 `r_*` 版本等）；`features_micro.build_micro_feats`（micro31：
+logamt20/amihud20/vrel60/abvol20/amt_r5_60/beta60/ivol/max/skew/hi120r/
+dd60/runup60/amt_z60/dvol/hi250r/pv_corr60 等）；
+`build_micro2_feats`（micro2_14）；crypto h10 额外 11 个分时特征
+（`train_crypto_intraday.build_intraday`，读 `crypto_hourly` 近 60 天、
+锚定当日 23:00 UTC bar；缺失时该模型自动跳过、余模型等权）。
+
+**概率管线** `_sm701_predict_feats`：逐模型按其 `feature_name()` 选列
+打分并等权平均；某模型缺列则警告跳过该模型（≥1 可用即出数，全缺才
+报错）。Booster 按 (mtime,size) 缓存（上限 24），加载时 CRLF→LF
+规范化（Windows git 检出防 `Model format error`），失败回落 model_file。
+
+**历史融合** `sm701_prob_map(full, dates)`：
+1. 落盘段流式读 `valid_predictions[_市场].csv.gz`（prob 列优先级
+   prob>prob_lgbm>prob_fuse>prob_avg），按文件 mtime 缓存单股序列；
+2. 末日之后缺失段实时复算：cn 走全市场矩阵 `sm701_score_matrix`
+   （与 `tier_load_panel` 同日历对齐，历史段一次填充、缺失段一次复算，
+   缓存键 = codes/cal/db_mtime/模型mtime/pred_mtime/主库最新日/30分钟桶）；
+   非 cn 走单股 `_sm701_live_one`（读副本库同源表、主库补最新段、≥180
+   根预热、tech+**micro**+（crypto）intraday，v7.5.79 补齐 micro 前非 cn
+   三模型全部因缺特征被跳过、误报「无可用模型」）；
+3. 无本地模型集时云 API（`sm701_cloud.py`，StockModel）仅补最新一日。
+
+**只读数据接入**：副本库以 `file:...?mode=ro` URI 打开；`_sm701_db_kind`
+区分原生表（cn=daily_bars、hk_daily、us_daily、fut_daily、crypto_daily）
+与 `global_daily.db` 统一表（market 列）；代码口径经 `_sm701_code` 转换
+（hk00700→00700、us/fut→大写、crypto→BTCUSDT）。桌面探测兼容
+OneDrive 重定向（`_win_known_desktop` SHGetFolderPathW 实测桌面）。
+
+**信号映射**：概率滞回 `_sig_sm701_from_probs`——`p≥buy_th(0.55)` BUY、
+`p<sell_th(0.50)` SELL（ini `[predict] sm701_buy/sm701_sell` 可调内参，
+同向不重复）；宿主侧再经 `_crypto_trend_filter`（MA60 闸门必须在信号
+压缩后执行，否则 `_dedup_signals` 会把近期信号合并消失）与
+`_sm702_filter`。A 股作消融候选（`sm701_ablation` 开关）；多市场市场
+策略链直出（工坊绑定 > sm701 直出）。
+
+**加密日线修复（v7.5.79）**：v7.5.6 起 `_sm701_crypto_hourly_map` 的
+小时模型日聚合概率整段覆盖日线落盘（`out=dict(hourly)`），且本机无
+`valid_predictions_crypto.csv.gz`、日线实时复算又因缺 micro 全跳过，
+导致 crypto 日K 实际全程使用小时模型。现改为：日K 只认日线来源
+（落盘+日线实时复算，含 micro 后已通），小时 map 不再参与
+`sm701_prob_map`（函数保留备查）；无落盘时非 cn 单股全段日线复算
+（cn 仍限最近 250 日防全市场矩阵成本）；策略标签去掉「加密小时」。
+
+**sm702 加密风控模型**（与 sm701 机制独立）：只读
+`outputs_crypto/predictions_wf.csv.gz`（历史 walk-forward）+
+`latest_signals.csv`；BUY 否决 = 止损概率连续 `persist` 日处于
+top-q（默认 q=0.30）；仓位倍数 `mult=(win-0.5)*scale` 截断 [0,max]，
+win=1-p（多头）/p（空头），低于 `min_rate(0.55)` 返回 0 否决
+（`sm702_veto`/`sm702_mult`，设置页可调，默认关）。
+
+**开关矩阵**：`[predict] sm701_ext=0` 全断开（A股消融剔除候选、
+多市场只看行情）；`sm701_ablation=0` 仅关 A 股消融候选；
+`sm701_dir/sm702_dir` 手动目录经 `_apply_sm70_env` 映射环境变量并
+`reset_cache()` 生效；云 API Key 环境变量优先于 ini。
+
+### 3.20 选股风格与双因子自动切换（v7.5.76）
+
+**风格选股**（`external/sm701_quality.py::STYLES`，荐股页仅 sm701精选
+模式可选风格下拉，各风格 Top5）：
+特征在 `_features_at` 以**复权价**窗口统一计算（v7.5.76 修基不一致：
+此前均线/60日高用原始价、现价用复权价，`dist_high60` 被复权因子压低）：
+`ret5/20/60`、`bias20=c/MA20-1`、`vol_ratio=mean(vol,5)/mean(vol,20)`、
+`pos60=(c-min60)/(max60-min60)`、`rsi6`（窗内涨跌均值口径）、`vol20`。
+每风格 = 硬过滤（结构约束）+ 横截面 rank 加权（风格权重见下表，
+`_style_mask_score`，窗口全取文献常用值不调参）+ **1205 h10 概率
+rank 权重 0.25~0.40** 混合排序，行业上限 2 只、整手预算
+`min(capital/5, capital×10%)`：
+
+| 风格 | 硬过滤要点 | 风格权重 | 概率权重 |
+|---|---|---|---|
+| 抄底反弹 | ret20∈[-45%,-5%]、pos60≤0.40、bias20≤-2%、ret5≥-15%、非跌停 | -ret20 .30 / -bias20 .20 / -pos60 .15 / -vol_ratio .10 | .25 |
+| 趋势启动 | c>MA20、MA20≥MA60×0.99、ret20∈[-2%,25%]、距高≥75%、量比≥1.0 | ret20 .30 / dist .20 / vol_ratio .20 | .30 |
+| 趋势延续 | 多头排列(c>MA20>MA60,MA20上行)、ret20∈[5%,40%]、波动≤6% | ret20 .35 / -vol20 .20 / dist .15 | .30 |
+| 低波稳健 | vol20≤3%、ret20≥-5%、c≥MA60×0.98 | -vol20 .45 / ret20 .20 | .35 |
+| 量价突破 | vol_ratio≥1.5、ret5≥3%、c>MA20、距高≥90% | vol_ratio .35 / ret5 .25 | .40 |
+| 缩量回调 | ret20≥8%、ret5∈[-10%,1%]、c>MA20、vol_ratio≤0.85、距高≥75% | ret20 .30 / -vol_ratio .25 / -ret5 .15 | .30 |
+
+依据：A股短期反转与低波异象强、标准动量弱（趋势类改用「贴近60日高+
+温和放量」的 52 周高效应而非裸追涨幅）、`_validate` 同表输出各风格
+2024+ 前向验证（7.5.78 实测各风格均弱于默认 h10，风格仅作观察入口）。
+
+**双因子自动切换**（单股买卖点，`_run_ablation_body` 末段自动步骤，防前视）：
+- 门槛：训练段（前 75%）sm701 **连续概率** 对未来 H=5 日收益的
+  Spearman IC（`_series_ic`，平均秩 `_rank_avg`）≥ `SM701_DUAL_IC_MIN`
+  （默认 0.10，ini `sm701_dual_ic`；`sm701_dual=0` 总关）且有效样本 ≥60。
+  用连续分数而非滞回信号算 IC——后者方向翻转太少、IC 退化
+  （`_signal_ic` 仅作稀疏信号口径对照）。
+- 组对：排除 sm701 的候选按既有 `_pick_one_from_pool`（训练段四指标
+  rank + 近端一致性，见 3.8）选每档优胜者 `other`。
+- 动态权重（`_dual_blend`）：`s1=2p-1`（sm701 中心化概率）、
+  `s2=_state_series(other)`（BUY 后 +1/SELL 后 -1 持仓状态）；两者经
+  `_causal_z` 严格过去扩展窗标准化（z[t] 只用 x[:t] 的均值/方差）；
+  权重每 60 日一块，块起点 b 的 w 在样本集
+  `{t∈[b-250-H, b-H)}`（回看 250、**embargo=H**）上对网格
+  w∈{0,0.1,…,1.0} 逐一算 IC 取最大（同 IC 优先 0.5）——样本 t 的
+  前向收益在 t+H≤b 时才已实现，故估权时点不含任何未来信息；
+  混合分 `w·z1+(1-w)·z2` 滞回出信号（BUY≥0.35 / SELL<0）。
+- 切换条件：双因子因果 IC（权重逐块因果生成后的混合分 IC）≥ other
+  训练 IC 才替换该档候选为 `dual_sm701`（meta 存三路 IC 与权重轨迹
+  尾部，标签含 IC 与另一腿名称）；门槛/组对/权重全程不碰验证段，
+  验证段内权重仍由段内已实现收益因果滚动（walk-forward 交易，非
+  未来调权）。信号生成端 `analyze`（含 defer 后台补算）与
+  `strategy_signals_full` 经 `_sig_dual_sm701` 同口径重算。
+- 与现有 IC 口径的分工：`tier_ic_confirm` 是 120 日窗 Pearson
+  「近5日收益→未来5日收益」滚动 IC（荐股确认层，T 日用 T-1 值）；
+  `_series_ic` 是 Spearman 连续分数口径（双因子门槛/估权），两者
+  不混用。
+
+### 3.21 指标与信号发生器全表（`calc_*` / `_sig_*` / `_composite_signals`）
+
+指标默认周期由 `CFG`/`INDP` 统一（设置→指标参数可调，ini 落盘）：
+MACD(12,26,9)：DIF=EMA12-EMA26、DEA=EMA(DIF,9)、柱×2；
+KDJ(9,3,3)：RSV=(C-L9)/(H9-L9)×100，K/D 递归平滑、J=3K-2D；
+RSI：Wilder 平滑（短 6 信号打分/长 12 图表），首值取前 n 根均值；
+BOLL(20,2)：中轨 SMA20，±2σ（总体标准差）；ADX(14,14)：TR/±DM Wilder
+平滑 → ±DI → DX → ADX；筹码 `calc_chips`：360 桶、逐日按换手衰减
+（有总股本用真实换手 `vol×100/shares`（上限 35%），否则
+`2%×vol/中位量`（上限 20%），再乘 `CHIP_DECAY_SCALE=0.5`），支撑/压力取
+现价上/下方 3-bin 平滑后最厚筹码带（非局部峰，防主峰侧面误判）；
+量比 `vol_ratio_at` = 当日量 / 前 5 日均量。
+
+信号发生器（均为 T 日收盘生成、回测 T+1 成交；展示侧截近 250 根）：
+
+| algo | BUY | SELL | 备注 |
+|---|---|---|---|
+| macd | DIF 上穿 DEA | DIF 下穿 DEA | 无滞回，靠 `_dedup_signals` 压缩同向 |
+| kdj | K 上穿 D 且 K<45 | K 下穿 D 且 K>65 | 低/高位过滤 |
+| rsi | RSI6 上穿 20 | RSI6 下穿 80 | 超卖回升/超买回落 |
+| boll | 前收≤下轨且收回轨上 | 前收≥上轨且跌回轨下 | 回归触发而非触轨 |
+| ma_trend | MA20 上穿 MA60 | MA20 下穿 MA60 | 状态机去重（同向不重复） |
+| l1_pattern | TopK 样本次日上行概率≥0.60 | ≤0.40 | step=5 因果重算（3.1 同引擎） |
+| l2_ind | 行业指数>MA20 且行业5日动量>0 | 指数<MA20 且动量<0 | 行业指数优先同名行业ETF、否则等权合成，步长3 |
+| chip_peak | 贴峰支撑企稳且获利盘<35% | 获利盘>90% 或跌破支撑>0.5% | 内置筹码引擎因果快照 |
+| sector_rot | 行业5日动量>全行业中位且个股5日>0 | 行业动量落后且个股5日<0 | 需行业上下文 `_ind_ctx_set` |
+| vol_ratio | 量比(5/前15)≥1.5 首次跨越1.2 且收阳 | ≤0.5，或 ≥2.0 收阴 | 首次跨越防重复 |
+| lgbm | 预测次日收益>+0.5% | <-0.5% | 每 50 根因果滚动重训（8 特征），无库静默空 |
+| analog | 异动事件后状态匹配方向为多 | 方向为空 | 全市场相似历史（3.15），ANALOG_SIG_STEP 全局推进 |
+| ah_premium | 溢价 z≤-1（120 观测窗，港股侧） | z≥+1（A股侧镜像） | 需 A/H 配对与汇率 ini `hkd_cny` |
+| sm701 | p≥0.55 / p<0.50 滞回 | 同左 | 3.19 |
+| dual_sm701 | 混合分≥0.35 | 混合分<0 | 3.20 |
+| composite | 打分≥buy_th(档位 1~3) | 打分≤-2 且过卖出冷却 | 下 |
+
+多维评分 `_composite_signals`（消融与 GUI 展示同源；
+`daily_pick_score` 为其最新一根同构快照版，另供荐股分臂）：
+维度分 ±1/±2 后乘 `CFG.IND_W` 再取整累加——MACD 1.1、KDJ 0.0
+（v7.5.26 800只×三档回测剔除，训练 PF 1.36→1.49 且验证三档净胜）、
+RSI 0.9（动量口径：超卖不加分、强势加分）、量价/MA20/量能/板块 1.0、
+MA趋势 1.4（IC 0.228 最强规则维度）、形态 1.2（L1 概率 IC 0.265）、
+爆发力 1.2（20日动量 10%~35% 强势区加分、>35% 过热减分）、
+筹码/布林带/ADX 0.8。触发：分≥`rp.buy_th` BUY、分≤-2（`SIGNAL_SCORE_SELL`）
+SELL，买/卖独立冷却 `cooldown/sell_cooldown`（保守/稳健 8、激进 3，见 3.6）。
+
+### 3.22 回测引擎口径全表（`_bt_events` / `_bt_simulate` / `tier_sim_phase` / 验证脚本）
+
+**单股事件引擎 `_bt_events`**（消融/信号胜率/工具面板共用，保证三处逐笔一致）：
+信号在 T 日收盘生成、**T+1 成交**（`_exec_mode` 可切开盘价；ATR 止损用
+T-1 日 ATR(14) 设定防前视）；持仓中先判退出再判新开仓：ATR 止损
+`entry-atr_mult×ATR`、移动止盈（最高价突破 `trail_trigger×entry` 后按
+`trail_ratio` 回落）——三档参数：保守 ATR1.5/触发1.01/回落0.96、
+稳健 1.5/1.015/0.95、激进 2.5/1.05/0.90（买卖触发分 buy_th 与冷却见
+3.21）；外部策略改显式 `stop_loss_pct/take_profit_pct/max_hold_days`
+（`use_atr_stop=False`）。引擎本身不计费用（逐笔为价格比），平仓<2 笔
+返回 None（防假策略）；`arrays` 参数供批量回测传 (o,h,l,c) 平行数组
+避免重复字典取值；`detail_out` 产逐笔明细（含未平仓浮盈条）。
+训练/验证切分统一 `split = n-max(200,n//4)`（近窗一致性只在训练段
+末尾 250 根取数，验证段不参与任何选型门槛）。
+
+**信号回测 `_bt_simulate`/`backtest_signals`**：多/空/反转三口径打包
+（无做空权限时反转=多头）；杠杆档（融资/自适应置信度按 sm701 概率
+`conf_lo/conf_hi` 插值）、MA60 趋势闸门（开多需收盘站上 MA60）、
+组合级 maxdd 强平、爆仓净值重置（期货/加密杠杆路径）；每侧附
+train/val 分段与 `_signal_ic`（horizon 1/5 的 Spearman IC）。
+
+**三档组合引擎 `tier_sim_phase`**（相位平均：以 reb 步长错开起点逐相位
+模拟后净值对齐平均，报告相位年化区间）：费用全口径——滑点单边
+0.1%（成交价）、佣金万2.5 且最低 5 元、印花税卖出 1‰、过户费沪市
+十万分之一；整手、涨跌停不可成交（允许打板档除外）、停牌/退市顺延；
+时点过滤 `价>1 且 上市≥250根 且 20日均额≥3000万`
+（`_TIER_MIN_*`，防幸存者/仙股偏差）；换仓缓冲带（稳健20/均衡10；
+跌出缓冲带外才换）、荐股 IC 确认层（`tier_ic_confirm`：120 日窗近5日
+收益→未来5日收益 Pearson IC，T 日用 T-1 确认值且要求 MA20/60 多头
+趋势在场，确认不足宁缺毋滥留现金）；稳健档 mdd_guard 回撤超 8%
+清仓至下个调仓日并重置峰值（机械限制单段回撤，连续下跌仍可多次触发）。
+
+**验证脚本口径**（研究报告数字来源，与生产引擎同常数）：
+`selection_validation.py`：T 打分→T+1 开盘买→持有 H 日开盘卖，买入费
+0.125%（佣金+滑点估算）、卖出另加印花，涨停开盘不可买、跌停顺延，
+止盈+10%/止损-6%（同日双触按止损）；`--wf` 权重 walk-forward 训练段
+搜权重（默认 300 组 Dirichlet）、验证段只跑一次（训练 IC 与验证 IC
+之差即过拟合差）；`sm701_quality._validate`：T+1 收盘买入持有 10 日、
+周度重叠 cohort（相邻两周各半仓滚动）、单边成本 0.1%；
+`backtest_picks10.py`：10 万本金 IC 确认+Top10 相位平均（与
+`tier_latest_picks` 同引擎，`capital` 可调做本金敏感性）。
+
+### 3.23 性能与缓存体系（进程内 + 落盘两级）
+
+原则：贵计算一律按「数据指纹」缓存，宁可偶尔重算一次，不重复算上百秒。
+进程内存（`_TIER_CACHE` 等 dict）：tier 面板/特征/IC 确认/板块特征
+（进程内单例，荐股第二次打开 ~1s）；sm701 概率矩阵与单股概率序列
+（键含模型 mtime/数据最新日/当日 30 分钟桶）；Booster 实例（上限 24）；
+行情行缓存 `_ROWS_CACHE`（键=(根数,最大日期)）、异动事件表
+`_analog_events`（锁保护、构建一次）、板块/指数/盘口短 TTL 缓存群。
+
+落盘缓存（均在已 gitignore 的 `_data/`，写失败静默回落现算）：
+`tier_panel_v1.npz`（全A∩ETF 面板 7250×1683 全矩阵，指纹=DB 路径+
+size+mtime_ns；冷构建改 pandas 批量填充与旧游标逐元素一致已实测，
+约 15-40s，命中加载 ~2s——三档首次荐股 190s→冷 ~50s/热 ~6s）；
+60 日 β 改 cumsum 滚动窗向量化（与逐日循环同窗/同门槛，68s→~2s）；
+`sm701_val_cache_v1.json`（验证结果，指纹=db_max+预测文件+capital，
+GUI 只算「默认三变体+当前风格」并 merge 存储）；
+`sm701_live_cache_v1.npz`（实时补算缺失段概率长表，指纹=hist_max+
+asof+三模型文件，命中跳过 ~90s 全市场复算；存定长 unicode dtype
+防 object 数组 allow_pickle 不可读）。
+效果（2026-12-13 实测）：三档 190s→冷 52s/热 7.6s，sm701 精选
+258s→冷 ~60s/热 7.6s。DB 每日更新会使指纹失效，当天首次仍付冷构建价。
+
+线程模型：GUI 后台任务走 `_run_bg` + `_after_q` 回投主线程队列
+（不跨线程碰 Tk）；消融候选评估 ThreadPoolExecutor（≤8 worker）；
+重信号（sm701/dual/lgbm）`defer_signals=True` 先渲染首屏、后台
+`analyze_finish_signals` 补算后 `_rerender`；启动页构建期主窗隐藏，
+`_splash_done`（最短展示 900ms、首帧 idle+150ms 后）才 deiconify；
+全市场逐股类长跑（`run_backtest.sh` 第 5 步）为独立子进程脚本。
+
+### 3.24 启动页呼吸动画（`AppSplash`，v7.5.39/v7.5.77）
+
+520×340 无边框置顶深色页（仿 OpenCode/ZCode 极简式）：中心 Logo、
+三圈光晕、标题、加载省略号、底部呼吸横条、底部 powered-by 行。
+周期 `CYCLE_MS=2600`，相位 `br=0.5+0.5·sin(2π·t/C-T π/2)`：
+(1) Logo 在预渲染 5 档尺寸（88/92/96/100/104px，PIL LANCZOS→内存
+PNG→`tk.PhotoImage(data=)`，绕开无 ImageTk 的 Pillow；失败回落
+Tk subsample 静态图）间按 br 取档切换实现缩放呼吸（Tk Canvas 不能
+平滑缩放图片）；(2) 三圈光晕轮流扩散（半径 56→110，错相 1/3 周期），
+描边色在 ACCENT→DARK_BG 间线性插值模拟透明度渐隐（Canvas 无单项
+alpha）；(3) 窗口 `-alpha` 在 0.90~1.0 按 br 呼吸（`_set_alpha` 缓存
+上次值、变化 <0.01 不写，平台不支持则 `_alpha_ok=False` 永久降级）；
+(4) 横条宽 28~68px 与颜色随 br；(5) 省略号每 400ms 轮转 1~3 点。
+smlogo 行固定距窗底 34px：powered 时以 PIL 平滑缩放至高 40px 居中
+显示（Tk subsample 丢像素会发虚），图缺失回落文字「sm701」。
+关闭：`fade_out` 以 30ms 步进把 alpha 0.82→0.10（约 180ms）后回调
+销毁并 deiconify 主窗（`App._splash_done`），无 alpha 支持时直接关。
+
 ## 四、研究与发布流程
 
 ### 4.1 研究脚本与产物
@@ -1834,7 +2093,21 @@ stock_gui.py（引擎：APP_VERSION / tier_eval.phase_anns / tier_picks_stats.re
    （同名资产先删后传，幂等；Token 从 `git credential` 读取，不落盘）；
 4. 标签对应 Release 资产：客户端包 + 研究包；>100MB 的逐对象明细随研究包分发，不入仓。
 
-### 4.4 版本链
+### 4.4 CLI 单文件生成机制（`build_cli.py`）
+
+`stock_gui.py` 是唯一算法源（改算法只改它），`stock_predict.py` 为生成物
+（勿手改）。`build_cli.py` 三步拼装：①抽出内嵌 SQLite 缓存层；
+②截取算法主体（`QT_URL` 起至 `slice_view` 前止，不含任何 tkinter
+代码——GUI 类在 CLI 中整体剔除）；③拼 CLI 专属导入与命令行入口
+（`--tiers/--tiers-backtest/--picks-backtest/--research/--v4/--push` 等）。
+生成物与 GUI 同版本号、同 ini（`stock_gui.ini` 配置段共享）、同
+`external/` 适配层（需同目录）、同 `_data/` 缓存体系；改完算法后必须
+重跑生成并 `py_compile` 双文件。客户端包由 `build_client_zip.py`
+打包（GUI+CLI+插件+全量 DB，空 Key 模板且打包后全包扫描 Key/私有
+模型自检），开源隔离由 `check_open_source.py` 把关（无 sm70x 模型/
+数据/预测、无 API Key，326+ 文件扫描模式）。
+
+### 4.5 版本链
 `v6.1.9`（高风险档重做为新开发的高风险策略：板块轮动选股/闸门、大盘降权、宽止损暂不控制回撤）→ `v6.1.8`（高风险档=激进复制 + 打板 + MDD 止损）→ `v6.1.7`（新增高风险档）→ `v6.1.6`（18 策略综合荐股 + 仪表盘/回测口径统一 + 旧口径重跑）→ `v6.1.5`（回测产物版本化 + 复权口径切换 + 仪表盘）→ `v6.1.4`（热修：容灾/缓存/回测面板）→ `v6.1.3`（L2 消融对象 + numpy 加速）→ `v6.1.2`（ETF 四口径）→ `v6.1.1`（激进档对标科创50 / 主板激进重做）→ `v6.2.0`（荐股 IC 确认层 + 10 万组合回测）→ `v6.2.1`（基本面工具 + 仪表盘 IC/表格 + 消融重跑）→ `v6.2.2`（研究消融打通 GUI）→ `v6.2.3`（**三档重定名：稳健/均衡/激进，去「高风险」名；三工具性能优化**）
 → `v6.1`（标准回测 + AI/设置/搜索）→ `v6.0`（三档生产化 + 全库数据修复）→ `v5.0` → `v4.0.x`。
 
@@ -1923,6 +2196,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 | **v7.5.64**<br>（2026-12-12） | **顶栏画线工具 + 自动线长周期可读性 + 分钟画线 + 期货源完善**：①手动画线顶栏化——`_icon_glyph/_icon_button` 用 Canvas 矢量绘制铅笔/直线/水平线/方框/撤销/清空/自动/眼睛（无 emoji，32px 重画+按下态），宽屏工具栏新增完整图标组、紧凑模式保留铅笔直达入口，原文本控件移除；②**按下即用持久工具**——修根因双 bug（`_mk_menu` 未定义 + `_bind_tip` 的 `<ButtonPress-1>` 冲掉图标命令绑定），`_arm_draw_tool` 按下启用、连续画线、Esc/再点退出、点其他直接切换，铅笔左键直达直线/右键菜单；`hline` 锁定起点价格以 `kind="line"` 两端同价保存（兼容 `user_drawings.json`），图表 `Delete` 撤销（pane 同步）；③手动画线端点/方框增加价格与区间标签；④`_draw_auto_lines` 语义分色（支撑=跌色/压力=涨色/趋势=金/通道=紫/区间=蓝）、最近支撑压力加粗、左上角图例、标签避让、破位引线、区间淡点阵，自动画线改默认 400 根长周期两段式懒加载（1 轮预览即显→3 轮精修擦除重绘，`_auto_gen` 防过期）；⑤分钟图画线对加密/期货开放（`_minute_draw_ctx` + stamp/序号锚点 + `代码@周期` 分桶，A股/港美分钟仍禁）；⑥期货数据源：国内连续合约新增新浪日K（`getDailyKLine`）+`nf_` 报价竞速、期货交易日口径（夜盘计下一交易日）、quant 分钟K、量比 480 时段、firstaid 期货体检套件；⑦箱体含纳率校验（≥85% 后缀段+双边触及，假箱不画）+历史疏密（近端 45 根外只画箱体与跨度≥40 根的大趋势线）；⑧开源学习优化（学 pytrendline/EasyQuant/bottrade-spot：热循环斜率截距预计算 1.8×、枢轴按簇均值聚类，200 只消融守住率 +1.4pp）；2.0/3.13/3.17/3.18 节与 README/CHANGELOG 同步，`APP_VERSION=7.5.64`，CLI 重新生成 |
 | **v7.5.63**<br>（2026-12-12） | **README 同步 + 版本号补齐 + sm701 精选生产流动性池**：①README 同步至 v7.5.63（选股验证三臂 mf/dps/sm701 与权重 walk-forward 摘要、quant 消融 quant 优先 + 3 次失败回退、指数成交量单位修复、数据与缓存实测 2796 万根/11,015 代码、已知局限第 16 条）；②`APP_VERSION` 7.5.55→7.5.63（v7.5.56~63 提交未同步；关于页 2026-12），`stock_predict.py` 重新生成；③`external/sm701_quality.py` 生产模式加流动性池（近 40 日日均额 ≥5000 万且 ≥15 根，与选股层 amount20 同口径，`--validate` 不受影响）；3.4 节与 README/CHANGELOG 同步 |
 | **v7.5.50**<br>（2026-12-06） | **sm701精选(1205)**：`external/sm701_quality.py` 独立引擎（1205 生产三模型 h10 排序 Top5 / 持有 10 日 / 周度调仓；可执行/流动性/ST/涨停/整手过滤，不做趋势/低波主观过滤）；荐股页新增强制前向验证行（2024+ 年化/MDD/10日胜率/超额/分年）；GUI 后台线程跑全市场评分，输出 `reports/sm701_quality_picks.json/.md`；`APP_VERSION=7.5.50`，CLI 重新生成 |
+| **v7.5.80**<br>（2026-12-13） | **技术文档扩写**：新增 3.19 外接算法深度（模型工厂/特征/概率融合/加密日线修复）、3.20 风格公式+双因子数学口径、3.21 指标与信号发生器全表、3.22 回测引擎口径全表、3.23 缓存与性能体系、3.24 启动动画实现，及 4.4 CLI 生成机制（版本链顺延 4.5）；纯文档，本行与 3.19-3.24/4.4 同步 |
 | **v7.5.79**<br>（2026-12-13） | **加密日K日线模型 + 回测数据刷新**：`sm701_prob_map` 取消小时概率覆盖/兜底（无落盘时非 cn 单股全段日线复算）、`_sm701_live_one` 补 micro 特征（非 cn 模型 60-80 特征不再全跳过）；README 回测报告按 2026-12-13 批次全节重写（含等权基准/逐年/sm701风格验证）；`APP_VERSION=7.5.79`，CLI 重新生成 |
 | **v7.5.78**<br>（2026-12-13） | **荐股提速**：tier 面板 pandas 填充+`_data/tier_panel_v1.npz` 磁盘缓存、60日β cumsum 向量化、验证特征按日共享、GUI 验证变体收窄（默认三+当前风格）、sm701 验证/补算结果落盘缓存；三档 190s→冷50s/热6s、sm701 258s→冷~65s/热8s；`APP_VERSION=7.5.78`，CLI 重新生成 |
 | **v7.5.77**<br>（2026-12-13） | **启动页呼吸式**：`AppSplash` 重做（520×340）——旋转光环改 Logo 五档呼吸缩放（PIL→内存PNG→`tk.PhotoImage(data=)`，绕开无 ImageTk 环境）+ 三圈光晕扩散渐隐 + 窗口 `-alpha` 0.90~1.0 呼吸 + 呼吸横条/省略号；底部 powered-by 行距底 34px、smlogo 平滑 40px 高确保可见；关闭加 ~180ms 淡出（`fade_out`）；`APP_VERSION=7.5.77`，CLI 重新生成 |
