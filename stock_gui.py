@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.94"
+APP_VERSION = "7.5.95"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -20363,7 +20363,16 @@ def tier_report_text(capital=100000.0, tiers=None, universe="all"):
 
 
 def slice_view(res, show_n, pan=0):
+    """切出当前视野。
+
+    pan>0 回看历史；pan<0 为 v7.5.95 新增：越过最新交易日向右拖拽，
+    在预测幽灵K线右侧保留空白未来槽（pad_right），总槽位与最新视图一致，
+    拖动时每根K线宽度不跳变。"""
     n_total = len(res["disp_rows"])
+    future = max(0, int(-pan)) if int(pan or 0) < 0 else 0
+    # 未来空白至少保留 2 根真实K线可见，避免拖到全空
+    if future and n_total > 0:
+        future = min(future, max(0, n_total - 2), max(0, int(show_n) - 2))
     off = max(0, n_total - show_n - pan)
     end = min(n_total, off + show_n)
     vis = res["disp_rows"][off:end]
@@ -20386,11 +20395,18 @@ def slice_view(res, show_n, pan=0):
         if not overlay_t:
             extra_dates.append("T+1" if pd.startswith("T+") else "T日")
         extra_dates += [g["date"] for g in ghosts]
+    pad_right = future if at_latest else 0
+    real_dates = [r["date"] for r in vis] + extra_dates
+    slots = len(vis) + len(extras) + pad_right
     view = {
         "bars": vis + extras,
-        "dates": [r["date"] for r in vis] + extra_dates,
+        "dates": real_dates + [""] * pad_right,
         "off": off,
         "at_latest": at_latest,
+        "n_real": len(vis),
+        "n_extras": len(extras),
+        "n_future": pad_right,
+        "n_slots": slots,
         "tday_pred": (res.get("tpred_bar") or res.get("pred"))
         if overlay_t else None,
         "tpred": res.get("tpred_bar") if at_latest else None,
@@ -20408,7 +20424,7 @@ def slice_view(res, show_n, pan=0):
         "boll_up": res["ind"]["boll_up"][off:end],
         "boll_low": res["ind"]["boll_low"][off:end], "pdi": res["ind"]["pdi"][off:end], "mdi": res["ind"]["mdi"][off:end], "adx": res["ind"]["adx"][off:end],
         "vr_arr": (res["ind"].get("vr_arr") or [None] * len(vis))[off:end],
-        "vols": res["vols"][off:end] + [None] * len(extras),
+        "vols": res["vols"][off:end] + [None] * (len(extras) + pad_right),
         "signals": [(i - off, dt, t, txt) for i, dt, t, txt in res["signals"]
                     if off <= i < end],
     }
@@ -25182,6 +25198,8 @@ class App:
         ("多股同屏", "1/2/4 屏自选股K线对比"),
     )
     PANEL_H = {"main": 400, "vol": 110, "ind": 160}
+    MIN_SHOW_N = 10                 # v7.5.95：K线最少显示根数（放大更宽容）
+    MAX_SHOW_N = 800                # v7.5.95：K线最多显示根数（缩小更宽容）
     REFRESH_MS = 15 * 60 * 1000     # 完整重分析间隔
     # 行情快照刷新：盘中 3 秒（配合 _tick_quote_ttl 的短缓存），
     # 休市/非交易日自动回退到 60 秒 TTL，不会额外压上游。
@@ -33580,13 +33598,15 @@ class App:
             n = int(self.show_n.get())
         except Exception:
             n = 60
-        n = max(20, min(n, 250))
+        n = max(self.MIN_SHOW_N, min(n, self.MAX_SHOW_N))
         # 屏幕比例异常（过窄/筹码列过宽）时自动减小K线数量保证可读性：
-        # cap 不改写用户 show_n 设置，窗口变宽后自动放宽
-        cap = self._n_read_cap()
+        # cap 不改写用户 show_n 设置，窗口变宽后自动放宽（v7.5.95 放宽上限）
+        cap = min(self.MAX_SHOW_N, self._n_read_cap())
         if n > cap:
-            n = max(20, cap)
+            n = max(self.MIN_SHOW_N, cap)
             self.progress_var.set(f"K线根数: {n}（屏幕过窄，已自动减小保证可读性）")
+        self._view_n = n
+        self.view_pan = self._clamp_view_pan(self.view_pan, n)
         self.view = slice_view(self.res, n, pan=self.view_pan)
         self._axis_lpad = 0          # 主图按实际字体重新计算轴标签让位
         self._draw_main()
@@ -33639,8 +33659,43 @@ class App:
         if chip_on and not compact:
             R = max(R, min(int(w * CFG.CHIP_W_RATIO), int(w * 0.30)))
         pw = w - L - R
-        min_bw = 5 if compact else 6   # 每根K线最小占宽(px)：body≈4px 仍可辨
-        return int(pw // min_bw)
+        min_bw = 1.5 if compact else 2.0  # v7.5.95 放宽最大缩放（更密集K线）
+        return max(self.MIN_SHOW_N, int(pw // min_bw))
+
+    def _current_view_n(self):
+        try:
+            n = int(getattr(self, "_view_n", 0) or 0)
+        except Exception:
+            n = 0
+        if n > 0:
+            return n
+        try:
+            return max(self.MIN_SHOW_N,
+                       min(self.MAX_SHOW_N, int(self.show_n.get())))
+        except Exception:
+            return 60
+
+    def _max_future_pan(self, n=None):
+        """v7.5.95：最新K线右侧可拖出的未来空白槽上限。"""
+        n = int(n or self._current_view_n())
+        total = len((self.res or {}).get("disp_rows") or [])
+        limit = max(5, min(150, n - 10)) if n > 10 else max(1, n // 2)
+        if total:
+            limit = min(limit, max(0, total - 2))
+        return max(0, int(limit))
+
+    def _clamp_view_pan(self, pan, n=None):
+        """视野平移钳制：正值回看历史，负值进入最新右侧未来空白。"""
+        try:
+            pan = int(round(float(pan)))
+        except (TypeError, ValueError):
+            pan = 0
+        total = len((self.res or {}).get("disp_rows") or [])
+        if total <= 0:
+            return 0
+        max_hist = max(0, total - 20)
+        min_future = -self._max_future_pan(n)
+        return max(min_future, min(pan, max_hist))
 
     def _on_wheel(self, event):
         """滚轮：上下缩放，Shift+滚轮左右平移。"""
@@ -33654,21 +33709,24 @@ class App:
             return
         if event.state & 0x1:  # Shift held → pan
             step = 5 if (event.delta > 0 or getattr(event, "num", None) == 4) else -5
-            self.view_pan = max(0, min(self.view_pan + step,
-                                       len(self.res["disp_rows"]) - 20))
-            self.progress_var.set(f"平移: 第{self.view_pan}根起")
-        else:
-            if getattr(event, "num", None) == 4:
-                step = -10
-            elif getattr(event, "num", None) == 5:
-                step = 10
+            self.view_pan = self._clamp_view_pan(self.view_pan + step)
+            if self.view_pan < 0:
+                self.progress_var.set(
+                    f"平移: 最新右侧留白 +{-self.view_pan} 格（可继续向右拖拽）")
+            elif self.view_pan > 0:
+                self.progress_var.set(f"平移: 回看 {self.view_pan} 根")
             else:
-                step = -10 if event.delta > 0 else 10
+                self.progress_var.set("平移: 最新K线")
+        else:
+            up = (getattr(event, "num", None) == 4
+                  or getattr(event, "delta", 0) > 0)
             try:
                 old_n = int(self.show_n.get())
             except Exception:
                 old_n = 60
-            n = max(20, min(250, old_n + step))
+            step = max(5, int(old_n * 0.12))
+            n = old_n - step if up else old_n + step
+            n = max(self.MIN_SHOW_N, min(self.MAX_SHOW_N, int(n)))
             # v7.5.28 行情图表式光标锚定缩放：鼠标下的K线保持原位，
             # 不再固定右边缘（旧版缩放时视野右端不动，左端伸缩）
             sg_ = (getattr(self, "scales", None) or {}).get("main")
@@ -33682,9 +33740,11 @@ class App:
                 total = len(self.res["disp_rows"])
                 new_off = anchor - frac * n
                 pan = total - n - new_off
-                self.view_pan = max(0, min(int(round(pan)), total - 20))
+                self.view_pan = self._clamp_view_pan(pan, n)
             self.show_n.set(n)
-            self.progress_var.set(f"K线根数: {n}（光标锚定缩放）")
+            self.progress_var.set(
+                f"K线根数: {n}（光标锚定缩放 | 范围 {self.MIN_SHOW_N}-"
+                f"{self.MAX_SHOW_N}）")
         if getattr(self, "_wheel_job", None):
             self.root.after_cancel(self._wheel_job)
         self._wheel_job = self.root.after(60, self._rerender)
@@ -33708,7 +33768,7 @@ class App:
         else:
             step = max(5, int(cur_n * 0.15))
             new_n = cur_n - step if up else cur_n + step
-            new_n = max(20, min(total, new_n))
+            new_n = max(5, min(total, new_n))
             self._minute_n = None if new_n >= total else new_n
             self._minute_pan = min(self._minute_pan, max(0, total - new_n))
             self.progress_var.set(
@@ -33969,8 +34029,8 @@ class App:
                                           max(0, total - cur_n)))
             self._draw_minute_view()
             return "break"
-        self.view_pan = max(0, min(self.view_pan - step,
-                                   len(self.res["disp_rows"]) - 20))
+        self.view_pan = self._clamp_view_pan(
+            self.view_pan - step, self._current_view_n())
         self._rerender()
         return "break"
 
@@ -33981,16 +34041,18 @@ class App:
         if self.minute_mode.get():
             total = len((self._minute_data or {}).get("rows") or [])
             cur_n = self._minute_n or total
-            new_n = max(20, min(total, cur_n + step))
+            new_n = max(5, min(total, cur_n + step))
             self._minute_n = None if new_n >= total else new_n
             self._minute_pan = min(self._minute_pan, max(0, total - new_n))
             self._draw_minute_view()
             return "break"
         try:
-            n = int(self.show_n.get()) + step
+            cur_n = int(self.show_n.get())
         except Exception:
-            n = 60
-        self.show_n.set(max(20, min(250, n)))
+            cur_n = 60
+        delta = max(5, int(cur_n * 0.12))
+        n = cur_n + (delta if step > 0 else -delta)
+        self.show_n.set(max(self.MIN_SHOW_N, min(self.MAX_SHOW_N, int(n))))
         self._rerender()
         return "break"
 
@@ -34020,8 +34082,8 @@ class App:
                     self._drag_job = self.root.after(
                         60, self._draw_minute_view)
             return
-        new_pan = max(0, min(self._drag_pan + bars_moved,
-                             len(self.res["disp_rows"]) - 20))
+        new_pan = self._clamp_view_pan(self._drag_pan + bars_moved,
+                                       self._current_view_n())
         if new_pan != self.view_pan:
             self.view_pan = new_pan
             # 拖拽节流：armv6 小屏 60ms 一次重绘，跟手不卡
@@ -34669,6 +34731,7 @@ class App:
         cv, v = self.cv_main, self.view
         cv.delete("all")
         bars = v["bars"]
+        n_slots = int(v.get("n_slots") or len(bars))
         has_chips = self.show_chips.get() and v.get("chips") and v["chips"].get("bins")
         if not bars:
             return
@@ -34715,7 +34778,7 @@ class App:
                 samples.append(af(mx) if callable(af) else af.format(mx))
         lpad = max(self._text_px(cv, s) + 8 - base_l for s in samples)
         self._axis_lpad = max(0, lpad)
-        g = self._geom(cv, len(bars), chips=has_chips,
+        g = self._geom(cv, n_slots, chips=has_chips,
                        lpad=self._axis_lpad)
 
         def ymap(val):
@@ -34788,7 +34851,8 @@ class App:
         ghost_lab = {"T+1预测": "T+1", "T日预测": "T日",
                      "今日(T)": "T日",   # 兼容旧/外部 res 的盘前预测日期
                      "T+5预测": "T+5", "T+10预测": "T+10"}
-        n_real = len(bars) - 1 - int(v.get("ghost_n", 0))
+        n_real = int(v.get("n_real")
+                     or (len(bars) - int(v.get("ghost_n", 0))))
         for i, b in enumerate(bars):
             x = xs(i)
             if b["date"] in ghost_lab:
@@ -34827,7 +34891,7 @@ class App:
         # 不再单独占下一格，避免被误读成 T+1。
         td = v.get("tday_pred")
         if td:
-            i_live = len(bars) - 1 - int(v.get("ghost_n", 0))
+            i_live = n_real - 1
             if 0 <= i_live < len(bars):
                 x = xs(i_live)
                 yo, yc = ymap(td["open"]), ymap(td["close"])
@@ -34846,7 +34910,9 @@ class App:
                                font=("Consolas", 7, "bold"))
 
         # 预测区分隔线：只在视野到达最新K线时出现（翻看历史时随幽灵K线隐藏）
-        if v.get("at_latest", True) and 0 < n_real < len(bars):
+        if (v.get("at_latest", True)
+                and int(v.get("n_extras", 0) or 0) > 0
+                and 0 < n_real < len(bars)):
             xd = g["L"] + g["bw"] * n_real
             cv.create_line(xd, g["T"] + 2, xd, g["h"] - g["B"],
                            fill=TPRED_C, dash=(2, 4))
@@ -35111,12 +35177,14 @@ class App:
                 lx = cv.bbox(it)[2] + 8
             except Exception:
                 lx += 70
-        step = max(1, len(bars) // 10)
-        for i in range(0, len(bars), step):
+        step = max(1, n_slots // 10)
+        for i in range(0, n_slots, step):
             cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
                            fill=GRID_C, dash=(2, 3))
-            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
-                           font=("Consolas", 7), fill=AXIS_TXT)
+            _d = v["dates"][i] if i < len(v["dates"]) else ""
+            if _d:
+                cv.create_text(xs(i), g["h"] - 7, text=_d[5:],
+                               font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "main", lo, hi, v["dates"])
 
     def _draw_user_lines(self, cv, g, xs, ymap):
@@ -35518,9 +35586,9 @@ class App:
         cv, v = self.cv_vol, self.view
         cv.delete("all")
         vols = list(v["vols"])
-        while vols and vols[-1] is None:   # 剔除尾部预测占位空槽
+        while vols and vols[-1] is None:   # 剔除尾部预测/未来空白空槽
             vols.pop()
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get() and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
         vmax = max(vols) if vols else 1.0
@@ -35568,8 +35636,10 @@ class App:
         for i in range(0, n, step):
             cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
                            fill=GRID_C, dash=(2, 3))
-            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
-                           font=("Consolas", 7), fill=AXIS_TXT)
+            _d = v["dates"][i] if i < len(v["dates"]) else ""
+            if _d:
+                cv.create_text(xs(i), g["h"] - 7, text=_d[5:],
+                               font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "vol", lo, hi, v["dates"],
                            fmt=lambda v: fmt_vol_cn(v) + "手")
 
@@ -35593,7 +35663,7 @@ class App:
         cv, v = self.cv_ind, self.view
         cv.delete("all")
         vr = v.get("vr_arr") or []
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get()
                                          and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
@@ -35623,8 +35693,10 @@ class App:
         for i in range(0, n, step):
             cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
                            fill=GRID_C, dash=(2, 3))
-            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
-                           font=("Consolas", 7), fill=AXIS_TXT)
+            _d = v["dates"][i] if i < len(v["dates"]) else ""
+            if _d:
+                cv.create_text(xs(i), g["h"] - 7, text=_d[5:],
+                               font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
                            fmt=lambda x: f"{x:.2f}")
 
@@ -35633,7 +35705,7 @@ class App:
         cv, v = self.cv_ind, self.view
         cv.delete("all")
         pdi, mdi, adx = v["pdi"], v["mdi"], v["adx"]
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get()
                                          and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
@@ -35673,8 +35745,10 @@ class App:
         for i in range(0, n, step):
             cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
                            fill=GRID_C, dash=(2, 3))
-            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
-                           font=("Consolas", 7), fill=AXIS_TXT)
+            _d = v["dates"][i] if i < len(v["dates"]) else ""
+            if _d:
+                cv.create_text(xs(i), g["h"] - 7, text=_d[5:],
+                               font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"],
                            fmt=lambda x: f"{x:.0f}")
 
@@ -35682,7 +35756,7 @@ class App:
         cv, v = self.cv_ind, self.view
         cv.delete("all")
         dif, dea, mh = v["dif"], v["dea"], v["mhist"]
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get() and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
         vals = [x for x in dif + dea + mh if x is not None]
@@ -35725,7 +35799,7 @@ class App:
         cv, v = self.cv_ind, self.view
         cv.delete("all")
         k, d, j = v["k"], v["d"], v["j"]
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get() and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
         lo, hi = self._pad_range(min(j + [0]), max(j + [100]), 0.06)
@@ -35762,7 +35836,7 @@ class App:
     def _draw_rsi(self):
         cv, v = self.cv_ind, self.view
         cv.delete("all")
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get() and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
         lo, hi = self._pad_range(0, 100, 0.02)
@@ -35857,7 +35931,7 @@ class App:
         cv, v = self.cv_ind, self.view
         cv.delete("all")
         arr = v.get(cfg["key"]) or []
-        n = len(v["bars"])
+        n = int(v.get("n_slots") or len(v["bars"]))
         g = self._geom(cv, n, chips=bool(self.show_chips.get()
                                          and v.get("chips")),
                        lpad=getattr(self, "_axis_lpad", 0))
@@ -35893,8 +35967,10 @@ class App:
         for i in range(0, n, step):
             cv.create_line(xs(i), g["T"], xs(i), g["T"] + g["ph"],
                            fill=GRID_C, dash=(2, 3))
-            cv.create_text(xs(i), g["h"] - 7, text=v["dates"][i][5:],
-                           font=("Consolas", 7), fill=AXIS_TXT)
+            _d = v["dates"][i] if i < len(v["dates"]) else ""
+            if _d:
+                cv.create_text(xs(i), g["h"] - 7, text=_d[5:],
+                               font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"], fmt=cfg["fmt"])
 
     # ---------- K线数据表格（v7.5.28 行情图表式数据窗） ----------
@@ -35943,8 +36019,8 @@ class App:
         for i in range(len(bars) - 1, max(-1, len(bars) - 151), -1):
             b = bars[i]
             dt = b.get("date") or ""
-            if dt.endswith("预测"):
-                continue            # 幽灵K线不入数据表
+            if not dt or dt.endswith("预测"):
+                continue            # 幽灵K线/未来空白不入数据表
             gi = off + i
             pc = rows[gi - 1]["close"] if 0 < gi <= len(rows) else None
             try:
@@ -36025,6 +36101,12 @@ class App:
 
         bars = self.view["bars"]
         if idx >= len(bars):
+            c2.itemconfigure(sg["did"], text="")
+            try:
+                self._draw_sig_tip(cv, sg, idx, None)
+            except Exception:
+                pass
+            self.hover_var.set("")
             return
         b = bars[idx]
         v = self.view
