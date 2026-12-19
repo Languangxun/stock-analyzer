@@ -54,7 +54,7 @@ research/perstock_backtest_v*/
 reports/每只股回测_*
 
 # sm70x 外接算法（v7.3.0；v7.4.0 兼容 global_daily；v7.5.2 sm701/sm702
-# 全系列）：数据+模型目录在桌面（~/桌面/sm701、sm702），本地只读接入，
+# 全系列）：数据+模型目录放在仓库外（如桌面 sm701、sm702），本地只读接入，
 # 绝不入仓库；若误拷进仓库按目录/库文件一并忽略。
 # 适配层 external/sm701_ext.py 本身入库（无 sm70x 模型/数据）。
 /sm70*/
@@ -67,7 +67,7 @@ reports/每只股回测_*
 **/sm70*.db
 **/sm70*.db-*
 **/sm70*.txt
-# sm703 GGUF 本机自带（v7.5.66）：models/sm703/ 随项目在本机，
+# sm703 GGUF 本地自带（v7.5.66）：models/sm703/ 随项目在本地，
 # 1.1GB 超 GitHub 单文件 100MB 上限不入 git，tools/setup_sm703.py 导入
 *.gguf
 /models/
@@ -76,7 +76,7 @@ reports/每只股回测_*
 **/valid_predictions*.csv*
 **/lgbm_train_backtest.py
 **/lgbm_model.txt
-# 多市场行情库（v7.4.0；默认读 ~/桌面/global_daily.db，只读）
+# 多市场行情库（v7.4.0；默认读本地桌面目录 global_daily.db，只读）
 global_daily*.db
 crypto_daily*.db*
 crypto_hourly*.db*

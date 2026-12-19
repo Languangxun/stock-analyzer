@@ -5,6 +5,82 @@
 
 ## 版本历史
 
+> **v7.5.90：消融默认 quant（local_ablation 默认关）+ 文档措辞去个人化与 README 补充（2026-12-19）**：
+> ①默认 `LOCAL_ABLATION=False`（ini 缺失 `local_ablation` 时也回落 0）：单股消融
+> 默认消费 quant 每日批次/导入结果，缓存缺失自动同步，未覆盖 ETF/指数明确提示；
+> 本地 `run_ablation` 回退/重算需在设置→预测参数勾选「允许本地消融」或设
+> `local_ablation=1`（quant 连续失败 N 次后才回退），设置标签同步改为「默认关=
+> 用 quant 导入结果」。②README / ARCHITECTURE / CHANGELOG 补充 v7.5.87 Fuyao
+> AI Agent 工具、v7.5.88 DuckDB 多窗口回退、v7.5.89 消融自动选择与 v7.5.90
+> 默认 quant 说明。③文档/注释中的个人本机路径与私有服务地址改为通用配置表述
+> （桌面 sm70x 数据目录/环境变量 `SM70_DIR`、`SM702_DIR`、`STUDIO_HOME`、
+> `SM70_DB`，quant 地址占位 `<quant-host>` 可配），代码默认值保持兼容不变。
+> `APP_VERSION=7.5.90`，`stock_predict.py` 由 `build_cli.py` 重新生成。
+
+> **v7.5.89：消融策略自动选择（设置新增「自动选择」档，免弹窗自动应用推荐策略，2026-12-19）**：
+> 设置→预测参数→消融策略选择下拉新增「**自动选择**」（ini `[predict]
+> ablation_view=auto`），与原有「三档推荐」「全部组合」并列。消融完成后
+> 不再弹三档窗/全表，由新增 `pick_auto_ablation(abl)` 自动选档并立即
+> `save_strategy` + 重新分析：优先取消融结果 `recommend`（本地消融=训练集
+> Calmar 最优并按高波动股规则修正；quant/研究批次=批次推荐档/当前偏好
+> 匹配档）；若无效则回退当前风险偏好（`auto` 按 `auto_boll_zone` 解析）→
+> 候选池验证年化最高（缺训练期用训练年化）→ 首个可用档。`_show_strategy_result`
+> 新增 auto 分支；缓存过期自动续期 `_auto_reablation` 与指数本地消融推荐
+> 统一复用 `pick_auto_ablation`；状态栏/日志标注自动选中的档位与策略名。
+> `APP_VERSION=7.5.89`，`stock_predict.py` 由 `build_cli.py` 重新生成；
+> README / ARCHITECTURE 同步。
+
+> **v7.5.88：修复 DuckDB 多进程锁冲突 IO Error（单写锁仲裁 + SQLite 兼容回退，2026-12-19）**：
+> DuckDB 同一时间只允许一个进程打开数据库文件，此前同时打开第二个 GUI/脚本会在
+> 分析或读库时弹出 `Could not set lock on file ... stock_cache.duckdb` 原始错误。
+> `stock_store.py` 新增进程级单写锁（`stock_cache.duckdb.lock`，POSIX `flock`/
+> Windows `msvcrt`，进程退出自动释放）：首个使用行情库的进程取得并持有 DuckDB
+> 所有权；其余进程的 `DBRouter`/`router()` 自动回退 SQLite `daily_bars` 兼容表
+> （可读可写，日志提示另一进程 PID 与"建议只保留一个主窗口"），不再抛锁异常；
+> `duck_status()` 返回 `mode=duckdb|sqlite-fallback`，迁移脚本在库被占用时给中文
+> 提示并退出；若被旧版本进程占用，`_open_duck` 转为可读中文错误并自动释放本进程
+> 锁。`APP_VERSION=7.5.88`，`stock_predict.py` 由 `build_cli.py` 重新生成；
+> README / ARCHITECTURE 同步。
+
+> **v7.5.87：AI Agent 接入 Fuyao 新数据（6 个新工具 + 市场全景摘要 + 调用提示优化，2026-12-19）**：
+> 新增工具 **`get_market_heatmap`**（全市场/自选热力图：涨跌摘要、强弱行业、
+> 指定行业 Top 成分/涨跌前列、当前标的行业；day 走 Fuyao 实时快照，5d/20d
+> 走本地日K）、**`get_industry_strength`**（行业强度矩阵：20日超额/5日强度
+> 变化/宽度/热度/Top12 成分，自动附本股行业）、**`get_limit_overview`**
+> （涨停情绪总览：封板率/晋级率/最高连板、涨停/炸板/跌停池、近3日连板天梯，
+> 可按 pool 只取所需）、**`get_hot_radar`**（热股榜/飙升榜 + 个股近20日热榜
+> 走势）、**`get_dragon_tiger`**（全部/机构/游资榜，可按 code 查单股）、
+> **`get_watchlist_anomaly`**（自选池行情 + 异动解读 + 严重异动监控，自选空
+> 回退当前 A 股）；`get_market_overview` 在配置 Key 时附 `fuyao_panorama`
+> （涨停情绪/热股/行业强弱摘要）；统一紧凑 JSON + 60s 级短缓存（`_ai_fy_cached`）
+> 避免重复请求与 token 膨胀，未配 Key 返回明确不可用提示不编造；`AIAgent`
+> 增加 `on_watchlist` 回调供自选范围工具使用；首轮工具提示补充 Fuyao 工具
+> 的调用场景与回退口径。`APP_VERSION=7.5.87`，`stock_predict.py` 由
+> `build_cli.py` 重新生成；README / ARCHITECTURE 同步。
+
+> **v7.5.86：工具页内嵌为主界面标签页 + 热力图/行业强度/多股同屏图表标签 + Fuyao 盘面交互优化（2026-12-19）**：
+> ①**工具页→主界面标签页**：不再弹独立工具窗（Toplevel），主界面图表布局标签条右端
+> 新增「工具」标签（与图表标签并列，点击切换中部视图）；工具内容首次打开懒构建、切换
+> 复用（保留回测/日志/表格状态与运行中子进程），`open_tools(tab=...)` 可直达子页（数据
+> 工具/热力图/行业强度/多股同屏等）；未分析股票时仅禁用「信号胜率」（按控件定位，不再
+> 写死索引），`_ext_win`/数据工具/策略工坊适配内嵌 Frame。②**三个行情图表大图标签页**：
+> **热力图**（行业外层按总市值、内层个股按市值的 squarified 矩形树图；当日=Fuyao 全市场
+> 快照 6 页并行 ~1.6s，5日/20日=本地全市场完整日K窗口 ~0.7s；红涨绿跌按涨跌幅映射、
+> 色阶随主题；悬停明细、单击行业下钻、双击个股主界面分析；摘要卡涨跌家数/平均/中位/
+> 成交额/样本；内部/自选股切换、刷新与 30/120s 缓存）、**行业强度**（本地全市场 30 个
+> 完整交易日等权行业收益：20日相对超额×5日强度变化气泡散点、近20日横截面 z-score
+> 热力带、选中行业归一化曲线/基准与成分股表，右侧面板联动，气泡标签防重叠）、
+> **多股同屏**（1/2/4 屏自选A股日K + MA5/20 + 成交量，滚轮缩放、十字光标+OHLC读数、
+> 自选分页、主图打开）。数据层新增 `_a_share_meta_map` / `_local_market_window` /
+> `_fetch_fuyao_all_snapshot` / `fetch_fuyao_heatmap` / `fetch_industry_strength`
+> （纯标准库并行，缓存 30~180s）。③**Fuyao 盘面新增紧凑「热力图」子标签**（「大图」
+> 按钮直达主界面工具标签的热力图页）；原有 4 页交互优化：表格列头点击排序（▲/▼）、
+> 热股雷达选中股近20日排名走势折线图（请求防抖/结果缓存/刷新保持选中）、周期与龙虎榜
+> 切换强制刷新（修复 60s TTL 把切榜当成自动刷新而跳过）、异动监控「仅看有异动」筛选、
+> 状态/摘要行随面板宽度换行；多股同屏图例移至标题下避免与价格刻度重叠。④统一清理界面
+> 与文档中的第三方图表平台字样。`APP_VERSION=7.5.86`，`stock_predict.py` 由
+> `build_cli.py` 重新生成；README / ARCHITECTURE 同步。
+
 > **v7.5.85：默认 DuckDB 行情库（2600 万行迁移 + 路由层，2026-12-19）**：
 > 日K缓存从 SQLite 行式表改为 **DuckDB 列存表**（`data/stock_cache.duckdb`，
 > 主键 code,date）。`db_conn` 返回 `stock_store.DBRouter`，按 SQL 语义路由：
@@ -271,7 +347,7 @@
 > 100MB 硬上限不能入 git，`*.gguf`/`/models/` 已 gitignore，开源
 > 检查保持通过）；新增 `tools/setup_sm703.py` + `tools/Modelfile.sm703`
 > 一键 `ollama create sm703` 导入并验证（找不到 GGUF 时依次找
-> `models/sm703/`、`~/桌面/sm703/deploy/`）。
+> `models/sm703/`、`本地 sm703 部署目录`）。
 > ②**修 sm703 拉不起来**——根因是冷缓存竞态：模型列表还没后台拉完
 > 就用裸名 `sm703:latest` 聊天时路由缓存为空、被发往 DeepSeek 主
 > 接口报模型不存在。`_ai_route_for_model` 缓存为空时同步补拉模型
@@ -625,7 +701,7 @@
 > `stock_predict.py` 重新生成。
 
 
-> **v7.5.37：TradingView 式标签页/分屏优化 + 右键菜单热修（2026-12-06）**：
+> **v7.5.37：行情图表式标签页/分屏优化 + 右键菜单热修（2026-12-06）**：
 > ①标签条重做（TV 风）：活动标签高亮、代码+名称、`×` 关闭、右键「关闭/
 > 关闭其他」、`+` 新建；切换保留各自图表状态；②分屏优化：4 屏默认填入
 > **自选股前四**并自动加载；每 pane 独立副图指标（`ind_name` 进 pane 状态）、
@@ -649,7 +725,7 @@
 > 分屏 pane 右键拖拽/方框/Esc/B3 预览绑定齐全；④`APP_VERSION=7.5.36`，
 > `stock_predict.py` 重新生成；GUI 冒烟 errors: []，`test_us235` 通过。
 
-> **v7.5.35：分屏标签页（TradingView 式）（2026-12-06）**：①图表上方布局标签
+> **v7.5.35：分屏标签页（行情图表式）（2026-12-06）**：①图表上方布局标签
 > （新建/重命名/关闭，`ini [ui] chart_tabs/chart_tab` JSON 持久化，重启恢复）；
 > ②工具栏 ⊞ 图标与 `Ctrl+1/2/4` 切 1/2/4 屏（原放在标签条上的分屏按钮已按
 > 要求移入工具栏）；每 pane 独立标的/缩放/画线/分时/分析，标题栏显示代码+
@@ -749,7 +825,7 @@
 > `stock_predict.py` 重新生成。
 
 > **v7.5.29：面板长宽可调可折叠 + 分时指标 + 加密1分K实时修复 + 网格背景 + sm703 路由（2026-12-05）**：
-> ①**面板可调可折叠**（类 TradingView）：图表区改 5 行 grid（主图/分隔条/
+> ①**面板可调可折叠**（类行情图表）：图表区改 5 行 grid（主图/分隔条/
 > 成交量/分隔条/指标），**拖拽分隔条 1:1 调高**（minsize+weight+画布请求高
 > 三同步，纯 weight 只分配剩余空间拖不动）、**双击分隔条折叠/恢复**相邻
 > 副图；自选池与右侧栏各加**横向分隔条拖拽调宽**，双击折叠/恢复自选池；
@@ -766,7 +842,7 @@
 > 警示（此前静默沿用旧数据无任何提示）。实测 mainloop 下 10s 刷新、
 > 末根价格持续变动 ✓。
 > ④**网格状背景**：主图/量图/全部指标副图在日期刻度处加**纵向网格线**
-> （GRID_C 虚线，与横向网格成 TradingView 式网格）。
+> （GRID_C 虚线，与横向网格成 行情图表式网格）。
 > ⑤**本地 sm703 调用修复**：Ollama 服务与 sm703:latest 模型实测正常，
 > 问题是裸模型名被发往主接口（模型不存在）——`_ai_route_for_model`
 > 新增**裸模型ID经聚合缓存自动路由**（唯一命中非活动接口时路由过去，
@@ -774,7 +850,7 @@
 > （无需手动刷新即可选「Ollama备选/sm703:latest」）。实测路由调用成功。
 > GUI 冒烟 errors: []；`APP_VERSION=7.5.29`，`stock_predict.py` 重新生成。
 
-> **v7.5.28：全市场盘口 + TradingView 式 UI + 4 个新插件 + AI 多接口列表（2026-12-05）**：
+> **v7.5.28：全市场盘口 + 行情图表式 UI + 4 个新插件 + AI 多接口列表（2026-12-05）**：
 > ①**全市场盘口**：`fetch_order_book` 不再 cn-only——加密=币安公共 depth
 > 五档（vision 域优先，OKX 兜底，24hr ticker 补开高低/昨收）；期货=新浪
 > `nf_` 尾部多档（买价<最新<卖价分类，实测 RB0 4+4 档）；港/美=腾讯报价
@@ -782,7 +858,7 @@
 > 面板渲染按市场适配（总量单位/源标注）。**修复 normalize_code 市场模式
 > 吞显式前缀 bug**：crypto 模式下 `sh601398` 曾被包成 `cryptosh601398`
 > 走错市场（盘口/分析全错），现 sh/sz/bj 显式前缀优先。
-> ②**TradingView 式 UI**：**光标锚定滚轮缩放**（鼠标下K线保持原位，
+> ②**行情图表式 UI**：**光标锚定滚轮缩放**（鼠标下K线保持原位，
 > 不再固定右缘）；**键盘手势** ←/→平移、↑/↓/+/-缩放、Home 回最新
 > （点击图表获得焦点）；**自选池改多列行情表**（代码|名称|现价|涨跌%，
 > 红涨绿跌）；新增右侧栏**「数据表格」面板**（当前视野 OHLCV+涨跌%，
@@ -805,7 +881,7 @@
 > 加密盘口 5+5 档实时 ✓；GUI 冒烟 errors: []；`APP_VERSION=7.5.28`，
 > `stock_predict.py` 重新生成。
 
-> **v7.5.27：期货/加密/美股两机协同拉取 + TradingView 式实时K线（2026-12-05）**：
+> **v7.5.27：期货/加密/美股两机协同拉取 + 行情图表式实时K线（2026-12-05）**：
 > ①**quant 机新接口 `/api/live?code=`**（部署脚本 `quant_live_api_patch.py`，
 > 已上线 systemd 服务）：读 `intraday_all.db`（cron 5 分钟多源采集港/美/期/
 > 加密快照），快照 >8s 且开市 → 按该市场多源链**单标的按需补拉**（腾讯港美/
@@ -816,7 +892,7 @@
 > 第一个有效结果即用，其余取消不等在途慢源；quant 连续失败 3 次轻量熔断
 > 120s。日K纯速度优先（实测加密 0.8s/美股 1.1s/期货 1.9s）；快照设
 > prefer=quant-live + grace 2.5s（实时性优先：Yahoo 加密 meta 分钟级延迟，
-> quant live 秒级 tick）。③**实时K线（TradingView 式）**：新增
+> quant live 秒级 tick）。③**实时K线（行情图表式）**：新增
 > `_market_live_session`（crypto 7×24 / 港股 09:30-16:00 / 美股 21:30-次日05:00
 > 北京近似 / 期货日盘+夜盘 21:00-02:30），交易时段快照 TTL 60s→**3s**；
 > **修复 analyze 实时 bar 门控把 A股 9:30~15:00 套所有市场**——美股/期货
@@ -981,7 +1057,7 @@
 > ④`APP_VERSION=7.5.19`，`stock_predict.py` 重新生成。
 
 > **v7.5.18：quant 机（Tailscale）统一行情源接入（2026-11-28）**：
-> ①**达标实测**：`quant.tail6a6cc8.ts.net` 下载中心/REST 全通——/health
+> ①**达标实测**：`<quant-host>` 下载中心/REST 全通——/health
 > ok、五市场日K全部新鲜至 11-27（crypto 按 UTC 已完成日口径，与本工程
 > 一致）、A 股非 watchlist（含 ETF）也新鲜、延迟 0.04~0.12s、
 > `Accept-Ranges` 支持断点续传；北交所（bj）不覆盖（08-26 停更）；
@@ -1001,7 +1077,7 @@
 > **v7.5.17：Windows 桌面目录实测 + sm70x 模型目录可选（2026-11-28）**：
 > ①**Windows 优化**：桌面目录改走 `SHGetFolderPathW` 实测（OneDrive
 > 「桌面备份」把桌面重定向到 `~/OneDrive/Desktop|桌面` 时，原
-> `~/桌面`、`~/Desktop` 硬编码全部落空），OneDrive* 环境变量/桌面兜底
+> 硬编码桌面路径会全部落空），OneDrive* 环境变量/标准桌面目录兜底
 > 一并探测——sm701/sm702 自动发现、global_daily.db 查找、报告导出/
 > 回测导出初始目录、品牌图与画线 PDF 查找共用该逻辑；
 > ②**sm70x 模型目录手动选择**：设置→外部策略 新增「sm701/sm702 模型
@@ -1071,7 +1147,7 @@
 > `q`（止损概率 top-q）、`persist`（连续 N 日）、`mult_scale`、`mult_max`、
 > `min_rate`（最低胜率）；ini `[predict] sm702_ext/sm702_*`，默认关；
 > ②**只读接入**：`external/sm701_ext.py` 读取
-> `~/桌面/sm702/outputs_crypto/predictions_wf.csv.gz`（历史 walk-forward）
+> `sm702/outputs_crypto/predictions_wf.csv.gz`（历史 walk-forward）
 > 与 `latest_signals.csv`（最新日），按代码/日期缓存；模型/数据仍在仓库外、
 > 不上传；
 > ③**信号层**：crypto BUY 连续 `persist` 日处于止损概率 top-q（或胜率
@@ -1115,7 +1191,7 @@
 > B=quant 单票基准（A股1成、港美期1.92成、加密3.2成，10/5/3 仓口径），
 > E=B×实际杠杆；未融资显示 1.0x；未开做空的 SELL 显示「平多」；
 > ④**sm701 加密库**：从 quant 机 `~/sm701/crypto_hourly.db` 生成一致性快照
-> 并 rsync 到本机 `~/桌面/sm701/crypto_hourly.db`（quick_check ok，
+> 并 rsync 到本机 `本地 sm701 数据目录/crypto_hourly.db`（quick_check ok，
 > 1,223,156 行，2017-08-17 ~ 2026-11-22 06:00 UTC，20 币），
 > 并重算 `output/crypto_hourly_daily_probs.csv.gz`
 > （2023-11-18 ~ 2026-11-22）；库/模型仍在仓库外、不上传；
@@ -1175,14 +1251,14 @@
 > 0.50，主图可见的近 250/130 根内没有新的 BUY；
 > ②**接入 quant 机加密模型（仅本机）**：从 quant 机拉取
 > `prod_crypto_hourly_k24.txt`、`features_hourly_k24.json`、`crypto_hourly.db`
-> 到 `~/桌面/sm701`（仓库外，git 不分发、不上传）；本机
+> 到 `本地 sm701 数据目录`（仓库外，git 不分发、不上传）；本机
 > `gen_crypto_hourly_daily.py` 用小时模型生成
 > `output/crypto_hourly_daily_probs.csv.gz`（每个 UTC 日最后一小时概率）；
 > ③`external/sm701_ext.py` 的 crypto `sm701_prob_map` 优先读该本地文件，
 > 缺失/无该币/新日期才回落日线实时复算；信号说明显示「sm701小时概率」；
 > BTC 实测 1101 天 79 个信号，最近 2026-11-06 BUY、11-14 SELL、11-15 BUY，
 > ETH/SOL 同样恢复买点；
-> ④本机刷新脚本 `~/桌面/sm701/sync_quant_crypto.sh` 只拉取+本地生成，
+> ④本机刷新脚本 `sm701/sync_quant_crypto.sh` 只拉取+本地生成，
 > 不推送；未改 git/cron；`APP_VERSION=7.5.6`，`stock_predict.py` 重新生成；
 > README/ARCHITECTURE 同步。
 
@@ -1333,7 +1409,7 @@
 > ①右侧栏下拉新增 **「画线指导」**：内置桌面《金融市场技术分析.pdf》31 页
 > 文字整理版（`DRAWING_GUIDE_TEXT`，分层标题/要点、可滚动、只读）；
 > ②面板右上角 **「打开原版PDF」** 调系统默认程序查看原稿图表（含 K 线形态示意图）；
-> PDF 依次查找 `~/桌面` / `~/Desktop` / 程序目录，找不到时仅隐藏按钮，文字版
+> PDF 依次查找桌面目录/程序目录，找不到时仅隐藏按钮，文字版
 > 不受影响；③解析按缩进/短标题映射 h1/h2/h3/b1~b4 标签，侧栏宽度按
 > `_rt_fit_width` 自适应；`APP_VERSION=7.4.5`，`stock_predict.py` 重新生成；
 > README/ARCHITECTURE 3.13 同步。
@@ -1365,7 +1441,7 @@
 > `APP_VERSION=7.4.3`，`stock_predict.py` 重新生成；README/ARCHITECTURE 同步。
 
 > **v7.4.2：quant 每日消融数据接入（2026-11-15）**：
-> ①新增 **`ablation_quant.py`**：从 `https://quant.tail6a6cc8.ts.net/downloads`
+> ①新增 **`ablation_quant.py`**：从 `https://<quant-host>/downloads`
 > 的「每日消融数据」下载 `public/ablation/latest.csv`（5460 只 × 保守/稳健/
 > 激进 三档策略 + 验证年化/胜率/回撤）+ `latest.json`（批次时间/汇总），
 > 按「策略名·风险档」反查 `algo`（KDJ/RSI/布林/MACD/LGBM/L1/L2/筹码峰/
@@ -1588,7 +1664,7 @@
 > 叠加高并发把腾讯源打到限流（实测三域探测全灭），现队列 10931→7362 只；
 > ② 新增**连续失败熔断**：连续 ≥8 只失败全局暂停 180s 降温（原仅 501/429
 > 暂停），温和限流不再被激成硬封禁；③ 桌面新增双击脚本
-> `~/桌面/一键更新数据库.sh`（+ `.desktop` 启动器）：把主库 A股日K同步到
+> `本地一键更新数据库.sh`（+ `.desktop` 启动器）：把主库 A股日K同步到
 > `sm701/stock_cache.db`（8.5GB，港股/美股/期货/基本面等特有表原样保留）
 > 与 `ai-quant/scripts/cli/stock_cache.db`（2.2GB），旧库自动备份 `.bak`、
 > 同步后删多市场前缀行；`chaodi_strategies`/`stock_pi_mobile` 直接读主库
@@ -2074,7 +2150,7 @@
 > README 与第七节同步。
 >
 > **v6.6.0：支持导入「股票策略工坊」自定义策略 + 外部策略参数化风控（2026-10-17）**：
-> 设置新增「外部策略」分区：一键扫描 `~/桌面/stock_strategy_studio/strategies/custom/*.json`
+> 设置新增「外部策略」分区：一键扫描 `本地桌面 stock_strategy_studio/strategies/custom/*.json`
 > 或手动选择 JSON 导入（复制到仓库 `studio_strategies/`，可刷新/删除）。规则引擎
 > 按工坊 `core/indicator_catalog.py` 同口径纯标准库移植——**42 个技术指标**、
 > AND/OR、数值/指标比较、上穿/下穿、介于区间、较前值升/降，成交量=手、
@@ -2306,7 +2382,7 @@
 > ① **独立档位**：`TIER_CFG*` 新增 `test`（Top10、每日按分数重排、无指数闸门），
 > 与稳健/均衡/激进并列但标记为实验档；GUI 荐股下拉、设置荐股偏好和工具菜单均提供
 > 手动入口，默认研究/回测与 AI 自动选档仍只跑稳定三档（偏好选 test 时回退稳健并注明）。
-> ② **sm701 接入**：默认优先只读连接 `~/桌面/sm701 (副本)`，可用
+> ② **sm701 接入**：默认优先只读连接 `桌面 sm701 (副本)`，可用
 > `SM701_DIR` / `SM701_DB` / `SM701_MODEL` / `SM701_PRED` 覆盖；股票表、
 > 行业表与日K来自副本 `stock_cache.db`，不复制 7GB 扩展库。
 > ③ **评分链路**：2024-01 起读取 `lgbm_output/valid_predictions.csv.gz` 历史概率；
@@ -2767,7 +2843,7 @@
 > ①全期四口径 × 四档 → ②样本外 val → ③强势段 bull → ④全市场逐股回测
 > （进程数=min(核数,8)）；每步终端与 `research/oneclick_backtest_<时间戳>.log`
 > 双写，任一步失败即停并保留窗口；跑完自动打开 `research/dashboard.html`。
-> 桌面快捷方式 `~/桌面/stock_backtest.desktop`（Name=一键回测，Terminal=true，
+> 桌面快捷方式 `桌面 stock_backtest.desktop`（Name=一键回测，Terminal=true，
 > 已设 `metadata::trusted`）双击即可。实测：逐年 95s、全市场逐股 260s
 > （6897 只 / 27588 行 / 四档工作表）均正常；快捷方式默认不含 `--yearly`，
 > 需要逐年数据时执行 `bash run_backtest.sh --yearly`。
@@ -3192,7 +3268,7 @@
 > `TradingCalendar` 默认加载；`python -m sim.run` 周末/节假日**直接跳过**（`--force` 可强制），
 > 避免休市日拿陈旧行情误成交。
 > ⑧ **ai-quant 拆分独立仓库**（2026-09-25）：模拟盘/决策链/回测/状态页/休市日历整体迁至
-> **<https://github.com/Languangxun/ai-quant>**（公开；本地 `~/桌面/ai-quant`）；
+> **<https://github.com/Languangxun/ai-quant>**（公开；本地 `本地 ai-quant 克隆目录`）；
 > 主库只保留 CLI 同源接口（`--push` 收件箱与 `build_cli.py` 部署物），⑥⑦ 能力随新仓库维护。
 > ⑨ **时间与选型修正（2026-09-25）**：非交易日/停牌时快照不再是"今日"——市场状态带日期
 > （如 `09-24 16:14 收盘（快照非今日）`），预测锚点改用**快照收盘**（`最近收盘(09-24)`），

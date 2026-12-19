@@ -24,8 +24,8 @@
 用法
 ----
   python external/sm701_quality.py --validate
-  python external/sm701_quality.py --db /home/lan/ai-quant/scripts/cli/stock_cache.db \
-      --sm701-dir /home/lan/sm701 --out-json output/sm701_quality_picks.json
+  python external/sm701_quality.py --db /path/to/ai-quant/scripts/cli/stock_cache.db \
+      --sm701-dir /path/to/sm701 --out-json output/sm701_quality_picks.json
 """
 from __future__ import annotations
 

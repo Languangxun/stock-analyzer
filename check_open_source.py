@@ -209,7 +209,7 @@ def main():
         print("\n❌ 开源检查失败：发现私有资产 / 疑似密钥（请移出仓库）")
         for rel, why in bad:
             print(f"  - {rel}  [{why}]")
-        print("\n提示：模型/数据目录应放在仓库外（~/桌面/sm701、sm702），"
+        print("\n提示：模型/数据目录应放在仓库外（如桌面下的 sm701、sm702 目录），"
               "并在 .gitignore 中保持 sm70* 忽略规则。")
         return 1
     if want_hist:

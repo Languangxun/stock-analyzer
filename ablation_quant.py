@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ablation_quant.py - quant 侧「每日消融数据」接入（v7.4.2）
 
-下载 https://quant.tail6a6cc8.ts.net/downloads 的每日消融产物，并转换成
+下载 quant 数据服务（默认地址可用 --base 覆盖）的每日消融产物，并转换成
 本仓库 GUI 直接可用的 `research/ablation_gui_cache.json`（结构同
 `run_ablation()` 返回值：三档 mode_candidates / recommend / candidates）。
 
@@ -24,7 +24,7 @@ CSV 列：code,name,{档}_策略,{档}_验证年化,{档}_验证胜率,{档}_验
     python ablation_quant.py                 # 下载 + 转换
     python ablation_quant.py --offline       # 只用已下载的 latest.csv 重新转换
     python ablation_quant.py --file x.csv --no-download
-    python ablation_quant.py --base https://quant.tail6a6cc8.ts.net
+    python ablation_quant.py --base https://<quant-host>
 
 注意：quant CSV 只有**验证集**指标（年化/胜率/回撤），没有训练集明细；
 导入的候选 `train={}`，GUI 三档窗会显示训练期 "-"，推荐档按当前风险偏好

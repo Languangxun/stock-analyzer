@@ -85,7 +85,7 @@ def desktop_dir():
     OneDrive「桌面备份」开启后真实桌面在 ~/OneDrive/Desktop（中文系统
     常为 ~/OneDrive/桌面），expanduser("~") 拼 Desktop/桌面 都猜不中——
     Windows 走 SHGetFolderPathW(CSIDL_DESKTOPDIRECTORY) 取实测值，再按
-    OneDrive 环境变量/~/Desktop/~/桌面 兜底；都不可用回退 ~。结果缓存。
+    OneDrive 环境变量/标准桌面目录兜底；都不可用回退 ~。结果缓存。
     """
     cands = _DESKTOP_DIR_CACHE
     if cands:
@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.85"
+APP_VERSION = "7.5.90"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -315,7 +315,7 @@ class CFG:
     DYN_W_MIN = 0.3                     # 权重倍数下限
     DYN_W_MAX = 3.0                     # 权重倍数上限
     # ---- 多市场实时K线（v7.5.27）：quant /api/live + 本机源并行竞速，
-    # 交易时段 3 秒级快照更新实时bar（TradingView 式）；ini live_chart=0 关。
+    # 交易时段 3 秒级快照更新实时bar（行情图表式）；ini live_chart=0 关。
     LIVE_CHART = True
     # ---- 纳斯达克 23/5 交易（v7.5.34 提前准备）----
     # 官方口径：2026-12-06 21:00 ET 开新夜盘（周日 21:00 → 周五 20:00 ET；
@@ -358,8 +358,9 @@ class CFG:
     # 方向明确时覆盖原策略买卖点（激进档附打板提示）。
     # ini [predict] analog_override=0 关闭。
     ANALOG_OVERRIDE = True
-    # 消融策略选择窗：three=三档推荐窗 / all=全部组合大表。
-    # 设置→预测参数→消融策略选择；ini [predict] ablation_view=all 切全表。
+    # 消融策略选择：three=三档推荐窗 / all=全部组合大表 /
+    # auto=自动选择（不弹窗，直接应用推荐档并重分析）。
+    # 设置→预测参数→消融策略选择；ini [predict] ablation_view=all/auto。
     ABLATION_VIEW = "three"
     ANALOG_LOOKBACK = 20        # 异动事件在近 N 个交易日内视为「异动状态」
     ANALOG_PCT = 99.5           # 自身历史分位阈值（单日/5日各算）
@@ -523,20 +524,21 @@ class CFG:
     TRADE_TREND = {"cn": False, "hk": False, "us": False,
                    "futures": False, "crypto": True}
     # ---- 本地策略消融开关（v7.4.1，ini [predict] local_ablation）----
+    # v7.5.90：默认 0（消融默认走 quant 批次/导入结果，本地不跑 run_ablation）。
     # 0 = GUI 不再在本地跑 run_ablation（缓存过期/无缓存/「全部组合」重算
     #     都不跑）——只沿用旧策略或读取导入的研究消融结果
     #     （research/ablation_gui_cache.json / strategy_ablation_per_stock.json）。
-    # 适合在 quant 侧跑完消融、再拉取结果回填的场景；默认 1 保持原行为。
-    LOCAL_ABLATION = True
+    # 1 = 允许本地 run_ablation 回退/重算（可在设置→预测参数勾选）。
+    LOCAL_ABLATION = False
     # ---- quant 每日消融数据接入（v7.4.2，ini [predict] ablation_sync/url）
-    # v7.5.60：默认 quant 优先（ablation_sync=1），本地消融仅作回退：
-    # 连续失败 ablation_retries 次（默认 3）后才本地跑；成功即清零。
-    # 启动后后台同步 https://quant.tail6a6cc8.ts.net/downloads 的
+    # v7.5.60：默认 quant 优先（ablation_sync=1）；v7.5.90 起默认仅用
+    # quant/导入结果（local_ablation=0），本地消融需显式开启。
+    # 启动后后台同步 quant 数据服务的
     # public/ablation/latest.csv → research/ablation_gui_cache.json；
     # 本地文件 12h 内新鲜则跳过，失败静默（工具菜单可手动同步）。
     ABLATION_SYNC = True
     ABLATION_URL = "https://quant.tail6a6cc8.ts.net"
-    ABLATION_RETRIES = 3       # quant 连续失败次数上限，超过回退本地消融
+    ABLATION_RETRIES = 3       # quant 连续失败次数上限（仅本地消融开启时回退）
     # ---- auto 风险偏好（v7.3.1，ini [predict] risk_mode=auto）----
     # 大盘（上证）BOLL(AUTO_RISK_WINDOW, AUTO_RISK_NBDEV) 带内位置三等分
     # 动态解析风险档：下 1/3→保守、中 1/3→稳健、上 1/3→激进；恒只用最新
@@ -764,8 +766,8 @@ def _load_predict_cfg():
                                       fallback=CFG.SM701_CLOUD_URL)
                                or "").strip()
         # v7.4.1：本地消融开关（0=GUI 不跑 run_ablation，只用导入/旧策略）
-        CFG.LOCAL_ABLATION = bool(gi("local_ablation",
-                                     1 if CFG.LOCAL_ABLATION else 0, 0, 1))
+        # v7.5.90：默认 0（消融默认走 quant），缺失该键时不再回退为本地
+        CFG.LOCAL_ABLATION = bool(gi("local_ablation", 0, 0, 1))
         # v7.4.2：quant 消融数据自动同步（启动后台拉 latest.csv）
         CFG.ABLATION_RETRIES = gi("ablation_retries",
                                   getattr(CFG, "ABLATION_RETRIES", 3), 1, 10)
@@ -797,7 +799,7 @@ def _load_predict_cfg():
         CFG.US_235 = _u235 if _u235 in ("auto", "1", "0") else "auto"
         _av = cp.get("predict", "ablation_view",
                      fallback=getattr(CFG, "ABLATION_VIEW", "three"))
-        CFG.ABLATION_VIEW = _av if _av in ("three", "all") else "three"
+        CFG.ABLATION_VIEW = _av if _av in ("three", "all", "auto") else "three"
         CFG.MAX_FETCH_BARS = gi("max_fetch_bars", CFG.MAX_FETCH_BARS,
                                 100, 3000)
         # SELL 独立冷却（v6.5.1 热修③）：按档可调，缺省=买入冷却；
@@ -3760,6 +3762,558 @@ def fetch_fuyao_watchlist_anomaly(codes):
             and not (out.get("monitor") or {}).get("item") \
             and out["errors"]:
         raise RuntimeError(next(iter(out["errors"].values())))
+    return out
+
+
+# ---- v7.5.86：行情图表式盘面图表数据（热力图 / 行业强度矩阵） ----
+
+_FY_CHART_CACHE = {}          # key -> (ts, value)
+_FY_CHART_TTL = {"day": 30.0, "5d": 180.0, "20d": 180.0,
+                 "strength": 120.0, "window": 120.0}
+_FY_CHART_LOCK = threading.Lock()
+
+
+def _fy_chart_cache_get(key, ttl):
+    with _FY_CHART_LOCK:
+        ent = _FY_CHART_CACHE.get(key)
+    if ent and time.time() - ent[0] < max(0.0, float(ttl)):
+        return ent[1]
+    return None
+
+
+def _fy_chart_cache_put(key, val):
+    with _FY_CHART_LOCK:
+        _FY_CHART_CACHE[key] = (time.time(), val)
+
+
+def _thscode_to_code(thscode):
+    """'600519.SH' → 'sh600519'（仅沪深北股票；其它市场返回空串）。"""
+    s = str(thscode or "").strip().upper()
+    if "." not in s:
+        return ""
+    ticker, suf = s.split(".", 1)
+    pre = {"SH": "sh", "SZ": "sz", "BJ": "bj"}.get(suf)
+    if not pre or not ticker.isdigit():
+        return ""
+    return pre + ticker
+
+
+def _a_share_meta_map(force=False):
+    """A股代码→{name,industry,mktcap}（读本地 stocks 表，6min 缓存）。
+
+    仅沪深京 A 股（sh6/sz0/sz3/bj4/bj8），不含 ETF/指数/港美股。"""
+    now = time.time()
+    key = "meta:a"
+    if not force:
+        hit = _fy_chart_cache_get(key, 360.0)
+        if hit is not None:
+            return hit
+    try:
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT code,name,industry,mktcap FROM stocks WHERE "
+                "code LIKE 'sh6%' OR code LIKE 'sz0%' OR "
+                "(code LIKE 'sz30%' AND code NOT LIKE 'sz39%') "
+                "OR code LIKE 'bj4%' OR code LIKE 'bj8%'").fetchall()
+    except Exception:
+        rows = []
+    out = {}
+    for code, name, ind, cap in rows:
+        try:
+            capv = float(cap or 0.0)
+        except (TypeError, ValueError):
+            capv = 0.0
+        out[str(code).lower()] = {
+            "code": str(code).lower(), "name": name or str(code),
+            "industry": (ind or "").strip() or "未分类",
+            "mktcap": capv,
+        }
+    _fy_chart_cache_put(key, out)
+    return out
+
+
+def _local_market_window(n_dates=30, force=False):
+    """本地日K全市场窗口：(meta, dates, bycode)。
+
+    dates = 截至最近一个「A股全市场完整交易日」的最近 n_dates 个交易日
+    （当日覆盖 >=3000 只才算完整；盘中/当日未回填的日期不参与，避免
+    半日样本把横截面算偏）。bycode[code]={date: (close, vol)}。"""
+    n_dates = max(5, min(90, int(n_dates or 30)))
+    key = f"window:{n_dates}"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL["window"])
+        if hit is not None:
+            return hit
+    meta = _a_share_meta_map()
+    dates, bycode = [], {}
+    try:
+        with db_conn() as conn:
+            r = conn.execute("SELECT MAX(date) FROM daily_bars").fetchone()
+            maxd = str(r[0] or "") if r else ""
+            if not maxd:
+                return meta, [], {}
+            try:
+                dt = datetime.datetime.strptime(maxd[:10], "%Y-%m-%d")
+                cut = (dt - datetime.timedelta(days=150)).strftime("%Y-%m-%d")
+            except Exception:
+                cut = maxd
+            drows = conn.execute(
+                "SELECT date, COUNT(*) AS c FROM daily_bars "
+                "WHERE date>=? AND date<=? GROUP BY date ORDER BY date DESC",
+                (cut, maxd)).fetchall()
+            good = sorted(str(d) for d, c in drows if int(c or 0) >= 3000)
+            dates = good[-n_dates:]
+            if not dates:
+                return meta, [], {}
+            rows = conn.execute(
+                "SELECT code,date,close,vol FROM daily_bars "
+                "WHERE date>=? AND date<=?",
+                (dates[0], dates[-1])).fetchall()
+    except Exception:
+        log.warning("本地日K窗口读取失败", exc_info=True)
+        return meta, [], {}
+    for code, date, close, vol in rows:
+        c = str(code).lower()
+        if c not in meta:
+            continue
+        try:
+            cl = float(close or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if cl <= 0:
+            continue
+        try:
+            vv = float(vol or 0.0)
+        except (TypeError, ValueError):
+            vv = 0.0
+        bycode.setdefault(c, {})[str(date)] = (cl, vv)
+    res = (meta, dates, bycode)
+    _fy_chart_cache_put(key, res)
+    return res
+
+
+def _fetch_fuyao_all_snapshot(page=1000, workers=4):
+    """分页并行拉取全市场 A 股快照（约 5600 只 / 6 页，~1.5s）。"""
+    page = max(100, min(1000, int(page or 1000)))
+    first = _fuyao_get("/api/a-share/prices/snapshot",
+                       {"limit": str(page), "offset": "0"}, timeout=15) or {}
+    items = list(first.get("item") or [])
+    total = int(first.get("total") or len(items) or 0)
+    ts_ms = first.get("timestamp")
+    offs = list(range(len(items), total, page)) if total > len(items) else []
+    errs = []
+    if offs:
+        with ThreadPoolExecutor(
+                max_workers=max(1, min(int(workers or 4), len(offs)))) as ex:
+            futs = {
+                ex.submit(_fuyao_get, "/api/a-share/prices/snapshot",
+                          {"limit": str(page), "offset": str(off)},
+                          base=None, timeout=15): off
+                for off in offs
+            }
+            for fu, off in futs.items():
+                try:
+                    d = fu.result() or {}
+                    items.extend(d.get("item") or [])
+                except Exception as e:
+                    errs.append(f"offset{off}: {str(e)[:60]}")
+    if not items:
+        raise RuntimeError("全市场快照为空" + (f"（{'; '.join(errs)}）" if errs else ""))
+    return items, ts_ms, errs
+
+
+def _heatmap_aggregate(period, date_label, source, scope, items):
+    """把逐股涨跌聚合为行业分组 + 汇总指标（UI 热力图/摘要共用）。"""
+    sectors = {}
+    for it in items:
+        ind = it.get("industry") or "未分类"
+        g = sectors.get(ind)
+        if g is None:
+            g = sectors[ind] = {
+                "name": ind, "items": [], "count": 0, "up": 0, "down": 0,
+                "flat": 0, "mktcap": 0.0, "turnover": 0.0,
+                "sum_chg": 0.0, "cap_chg": 0.0, "has_turnover": False,
+            }
+        chg = float(it.get("chg") or 0.0)
+        cap = max(0.0, float(it.get("mktcap") or 0.0))
+        to = it.get("turnover")
+        try:
+            tov = max(0.0, float(to)) if to is not None else None
+        except (TypeError, ValueError):
+            tov = None
+        it["_cap_w"] = cap
+        g["items"].append(it)
+        g["count"] += 1
+        if chg > 0:
+            g["up"] += 1
+        elif chg < 0:
+            g["down"] += 1
+        else:
+            g["flat"] += 1
+        g["mktcap"] += cap
+        g["sum_chg"] += chg
+        g["cap_chg"] += chg * cap
+        if tov is not None:
+            g["turnover"] += tov
+            g["has_turnover"] = True
+    for g in sectors.values():
+        cnt = max(1, g["count"])
+        g["chg_eq"] = g["sum_chg"] / cnt
+        g["chg_cap"] = (g["cap_chg"] / g["mktcap"]) if g["mktcap"] > 0 \
+            else g["chg_eq"]
+        g["breadth"] = g["up"] / cnt * 100.0
+        g["items"].sort(key=lambda x: (-(x.get("mktcap") or 0.0),
+                                       -(abs(x.get("chg") or 0.0))))
+    sector_list = sorted(
+        sectors.values(),
+        key=lambda g: (-(g.get("mktcap") or 0.0), -g["count"]))
+    for i, g in enumerate(sector_list, 1):
+        g["rank"] = i
+    chgs = sorted(float(it.get("chg") or 0.0) for it in items)
+    n = len(items)
+    med = chgs[n // 2] if n else 0.0
+    if n and n % 2 == 0:
+        med = (chgs[n // 2 - 1] + chgs[n // 2]) / 2.0
+    up = sum(1 for x in chgs if x > 0)
+    down = sum(1 for x in chgs if x < 0)
+    flat = n - up - down
+    total_to = sum(g["turnover"] for g in sector_list if g.get("has_turnover"))
+    summary = {
+        "n": n, "up": up, "down": down, "flat": flat,
+        "avg": (sum(chgs) / n) if n else 0.0,
+        "median": med,
+        "turnover": total_to if total_to > 0 else None,
+        "limit_up_approx": sum(1 for x in chgs if x >= 9.8),
+        "limit_down_approx": sum(1 for x in chgs if x <= -9.8),
+    }
+    return {
+        "period": period, "date": date_label, "source": source,
+        "scope": scope, "items": items, "sectors": sector_list,
+        "summary": summary, "ts": time.time(),
+    }
+
+
+def fetch_fuyao_heatmap(period="day", codes=None, force=False):
+    """行情图表式热力图数据（period: day=实时快照 / 5d / 20d=本地日K）。
+
+    codes=None → 全市场 A 股；codes=[...] → 自选/指定 A 股（当日走 Fuyao
+    批量快照，5/20 日走本地库）。返回 {period,date,source,scope,items,
+    sectors,summary,ts}；sectors 按总市值降序，内置涨跌计数/加权涨跌。"""
+    period = period if period in ("day", "5d", "20d") else "day"
+    watch_codes = None
+    if codes is not None:
+        watch_codes = []
+        for c in codes:
+            try:
+                full = normalize_code(c)
+            except Exception:
+                continue
+            if full[:2] in ("sh", "sz", "bj") and not _is_etf(full) \
+                    and not _is_index_code(full):
+                if full not in watch_codes:
+                    watch_codes.append(full)
+    scope = "watch" if codes is not None else "all"
+    key = f"heat:{period}:{scope}:{','.join(watch_codes or [])[:400]}"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL.get(period, 60.0))
+        if hit is not None:
+            return hit
+    meta = _a_share_meta_map()
+    if period == "day":
+        if watch_codes is not None:
+            if not watch_codes:
+                raise RuntimeError("自选池没有 A 股标的，请先添加自选")
+            quotes = _fuyao_snapshot_map(watch_codes)
+            if not quotes:
+                raise RuntimeError("未获取到自选股快照（检查 Fuyao Key/网络）")
+            items = []
+            for c in watch_codes:
+                q = quotes.get(c)
+                if not q:
+                    continue
+                m = meta.get(c) or {}
+                try:
+                    px = float(q.get("price") or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px <= 0:
+                    continue
+                try:
+                    chg = float(q.get("chg"))
+                except (TypeError, ValueError):
+                    chg = 0.0
+                items.append({
+                    "code": c, "ticker": c[2:],
+                    "name": q.get("name") or m.get("name") or c,
+                    "industry": m.get("industry") or "未分类",
+                    "chg": chg, "price": px,
+                    "mktcap": float(m.get("mktcap") or 0.0),
+                    "turnover": None,
+                })
+            if not items:
+                raise RuntimeError("自选股快照为空")
+            date_label = time.strftime("%Y-%m-%d %H:%M")
+            source = "Fuyao自选快照"
+        else:
+            if not _fuyao_ready():
+                raise RuntimeError(
+                    "未配置 Fuyao API Key：设置→数据源填写（当日热力图需实时"
+                    "快照；5日/20日走本地日K，无需 Key）")
+            raw, ts_ms, errs = _fetch_fuyao_all_snapshot()
+            items = []
+            for it in raw:
+                th = str(it.get("thscode") or "").strip().upper()
+                code = _thscode_to_code(th)
+                if not code:
+                    continue
+                m = meta.get(code) or {}
+                try:
+                    px = float(it.get("last_price") or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px <= 0:
+                    continue
+                try:
+                    chg = float(it.get("price_change_ratio_pct"))
+                except (TypeError, ValueError):
+                    chg = 0.0
+                try:
+                    to = float(it.get("turnover") or 0.0)
+                except (TypeError, ValueError):
+                    to = 0.0
+                items.append({
+                    "code": code, "ticker": str(it.get("ticker") or code[2:]),
+                    "name": m.get("name") or str(it.get("ticker") or code),
+                    "industry": m.get("industry") or "未分类",
+                    "chg": chg, "price": px,
+                    "mktcap": float(m.get("mktcap") or 0.0),
+                    "turnover": to,
+                })
+            if not items:
+                raise RuntimeError("全市场快照为空")
+            try:
+                dt = datetime.datetime.fromtimestamp(
+                    float(ts_ms) / 1000.0,
+                    tz=datetime.timezone(datetime.timedelta(hours=8)))
+                date_label = dt.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                date_label = time.strftime("%Y-%m-%d %H:%M")
+            source = "Fuyao全市场快照"
+    else:
+        n = 5 if period == "5d" else 20
+        meta, dates, bycode = _local_market_window(max(30, n + 8))
+        if not dates or not bycode:
+            raise RuntimeError("本地日K为空：请先更新缓存（工具→数据工具）")
+        target = set(watch_codes) if watch_codes is not None else None
+        items = []
+        for code, dc in bycode.items():
+            if target is not None and code not in target:
+                continue
+            if dates[-1] not in dc:
+                continue                         # 库内该股数据滞后，不计入截面
+            seq = [dc[d][0] for d in dates if d in dc]
+            if len(seq) < n + 1:
+                continue
+            c1, c0 = seq[-1], seq[-1 - n]
+            if c1 <= 0 or c0 <= 0:
+                continue
+            chg = (c1 / c0 - 1.0) * 100.0
+            m = meta.get(code) or {}
+            items.append({
+                "code": code, "ticker": code[2:],
+                "name": m.get("name") or code,
+                "industry": m.get("industry") or "未分类",
+                "chg": chg, "price": c1,
+                "mktcap": float(m.get("mktcap") or 0.0),
+                "turnover": None,
+            })
+        if not items:
+            raise RuntimeError(
+                f"自选股缺少足够日K（需要 >{n} 个交易日）"
+                if target is not None else "本地日K窗口不足")
+        date_label = f"{dates[-1]}（库内完整日）"
+        source = "本地日K"
+    out = _heatmap_aggregate(period, date_label, source, scope, items)
+    _fy_chart_cache_put(key, out)
+    return out
+
+
+def fetch_industry_strength(force=False):
+    """行业强度作战矩阵数据（v7.5.86；本地全市场日K等权口径）。
+
+    返回 {date, market, industries, heat_dates}：
+    - industries 按强度降序，每项含 ret5/ret20/excess20/accel/strength/
+      breadth/count/mktcap/amount/heat(近20日横截面 z-score)/curve(归一化
+      30日走势)/stocks(按市值 Top20 成分即时统计)；
+    - 截至本地日K最近完整交易日（覆盖 >=3000 只）。"""
+    key = "strength:v1"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL["strength"])
+        if hit is not None:
+            return hit
+    meta, dates, bycode = _local_market_window(30)
+    if len(dates) < 6 or not bycode:
+        raise RuntimeError("本地日K不足：请先更新缓存（工具→数据工具）")
+    nd = len(dates)
+    dpos = {d: i for i, d in enumerate(dates)}
+    day_ret = [dict() for _ in range(nd)]     # day index -> {ind: [returns]}
+    day_mkt = [[] for _ in range(nd)]
+    day_amt = [dict() for _ in range(nd)]     # day -> {ind: amount}
+
+    # 逐股日收益 → 行业等权日收益、市场等权日收益；同时累积个股指标
+    stock_stat = {}
+    for code, dc in bycode.items():
+        m = meta.get(code) or {}
+        ind = m.get("industry") or "未分类"
+        seq = [(d, dc[d][0], dc[d][1]) for d in dates if d in dc]
+        if len(seq) < 2:
+            continue
+        prev = None
+        for d, c, v in seq:
+            if prev and prev > 0 and c > 0:
+                r = c / prev - 1.0
+                if abs(r) < 0.5:               # 剔除异常除权脏数据
+                    day_ret[dpos[d]].setdefault(ind, []).append(r)
+                    day_mkt[dpos[d]].append(r)
+            day_amt[dpos[d]][ind] = (day_amt[dpos[d]].get(ind, 0.0)
+                                     + c * max(0.0, v))
+            prev = c
+        last_d, last_c, last_v = seq[-1]
+        if last_d != dates[-1]:
+            continue                             # 成分/截面只用最新交易日样本
+        chg = (last_c / seq[-2][1] - 1.0) * 100.0 if seq[-2][1] > 0 else 0.0
+        r5 = ((last_c / seq[-6][1] - 1.0) * 100.0
+              if len(seq) >= 6 and seq[-6][1] > 0 else None)
+        r20 = ((last_c / seq[-21][1] - 1.0) * 100.0
+               if len(seq) >= 21 and seq[-21][1] > 0 else None)
+        stock_stat.setdefault(ind, []).append({
+            "code": code, "name": m.get("name") or code, "price": last_c,
+            "chg": chg, "ret5": r5, "ret20": r20,
+            "mktcap": float(m.get("mktcap") or 0.0),
+            "amount": last_c * max(0.0, last_v), "date": last_d,
+        })
+
+    # 行业等权日收益序列（None=当日无样本）
+    all_inds = sorted({(meta.get(c) or {}).get("industry") or "未分类"
+                       for c in bycode})
+    inds = [x for x in all_inds if x != "未分类"]
+    if not inds:
+        inds = all_inds
+    series = {}
+    for ind in inds:
+        arr = []
+        for i in range(nd):
+            vals = day_ret[i].get(ind) or []
+            arr.append(sum(vals) / len(vals) if vals else None)
+        series[ind] = arr
+    mkt_day = []
+    for i in range(nd):
+        vals = day_mkt[i]
+        mkt_day.append(sum(vals) / len(vals) if vals else 0.0)
+
+    def prod(arr, lo, hi):
+        p = 1.0
+        for x in arr[lo:hi]:
+            if x is not None:
+                p *= (1.0 + x)
+        return p - 1.0
+
+    def curve(arr, base=100.0, days=30):
+        out = []
+        v = float(base)
+        for x in arr[-days:]:
+            if x is not None:
+                v *= (1.0 + x)
+            out.append(v)
+        return out
+
+    r20_lo, r20_hi = max(0, nd - 20), nd
+    r5_lo, r5_hi = max(0, nd - 5), nd
+    r5p_lo, r5p_hi = max(0, nd - 10), max(0, nd - 5)
+    mkt20 = prod(mkt_day, r20_lo, r20_hi)
+    mkt5 = prod(mkt_day, r5_lo, r5_hi)
+    mkt_curve = curve(mkt_day)
+    # 每日行业收益横截面 z-score（近20日热力带用）
+    hd = min(20, nd)
+    heat_slice = day_ret[nd - hd:]
+    z_by_day = []
+    for dct in heat_slice:
+        vals = {}
+        for ind in inds:
+            xs = dct.get(ind) or []
+            if xs:
+                vals[ind] = sum(xs) / len(xs)
+        if vals:
+            mean = sum(vals.values()) / len(vals)
+            var = sum((v - mean) ** 2 for v in vals.values()) / len(vals)
+            std = math.sqrt(var)
+        else:
+            mean, std = 0.0, 0.0
+        if std > 1e-9:
+            z_by_day.append({k: max(-3.0, min(3.0, (v - mean) / std))
+                             for k, v in vals.items()})
+        else:
+            z_by_day.append({k: 0.0 for k in vals})
+
+    cap_by_ind, amt_last = {}, {}
+    for code, m in meta.items():
+        ind = m.get("industry") or "未分类"
+        cap_by_ind[ind] = cap_by_ind.get(ind, 0.0) + float(m.get("mktcap") or 0.0)
+    for ind, dct in day_amt[-1].items():
+        amt_last[ind] = dct
+    total_amt = sum(amt_last.values())
+    top3_share = None
+    if cap_by_ind:
+        top3_cap = sorted(cap_by_ind.values(), reverse=True)[:3]
+        total_cap = sum(v for k, v in cap_by_ind.items() if k != "未分类")
+        if total_cap > 0:
+            top3_share = sum(top3_cap) / total_cap * 100.0
+
+    ind_rows = []
+    for ind in inds:
+        arr = series[ind]
+        r20 = prod(arr, r20_lo, r20_hi)
+        r5 = prod(arr, r5_lo, r5_hi)
+        r5_prev = prod(arr, r5p_lo, r5p_hi)
+        excess20 = (r20 - mkt20) * 100.0
+        accel = (r5 - r5_prev) * 100.0
+        strength = max(1.0, min(99.0, 50.0 + 3.2 * excess20 + 1.6 * accel))
+        dvals = day_ret[-1].get(ind) or []
+        if dvals:
+            breadth = sum(1 for x in dvals if x > 0) / len(dvals) * 100.0
+        else:
+            breadth = None
+        heat = [z_by_day[i].get(ind) for i in range(hd)]
+        sts = sorted(stock_stat.get(ind) or [],
+                     key=lambda x: -(x.get("mktcap") or 0.0))
+        ind_rows.append({
+            "name": ind, "ret20": r20 * 100.0, "ret5": r5 * 100.0,
+            "excess20": excess20, "accel": accel, "strength": strength,
+            "breadth": breadth, "count": len(sts),
+            "mktcap": float(cap_by_ind.get(ind, 0.0)),
+            "amount": float(amt_last.get(ind, 0.0)),
+            "chg": (sum(day_ret[-1].get(ind) or []) /
+                    max(1, len(day_ret[-1].get(ind) or [])) * 100.0),
+            "heat": heat, "curve": curve(arr), "stocks": sts[:20],
+        })
+    ind_rows.sort(key=lambda x: -x["strength"])
+    for i, row in enumerate(ind_rows, 1):
+        row["rank"] = i
+    breadth_up = sum(1 for x in day_mkt[-1] if x > 0)
+    breadth_n = len(day_mkt[-1])
+    out = {
+        "date": dates[-1], "source": "本地全市场日K（行业等权）",
+        "market": {
+            "ret20": mkt20 * 100.0, "ret5": mkt5 * 100.0,
+            "breadth": (breadth_up / breadth_n * 100.0) if breadth_n else None,
+            "up": breadth_up, "n": breadth_n,
+            "top3_share": top3_share, "curve": mkt_curve,
+        },
+        "industries": ind_rows,
+        "heat_dates": dates[-hd:],
+        "ts": time.time(),
+    }
+    _fy_chart_cache_put(key, out)
     return out
 
 
@@ -7532,7 +8086,7 @@ def _tick_quote_ttl(full):
 
     A 股交易时段 2.5 秒；crypto 7×24、港/美/期各自交易时段
     （_market_live_session）同样 3 秒级——配合 quant /api/live 按需补拉
-    做到 TradingView 式实时变动K线；休市/周末保持 60 秒。
+    做到 行情图表式实时变动K线；休市/周末保持 60 秒。
     ini [predict] live_chart=0 关闭多市场实时（回 60 秒）。
     """
     mk = _market_of(full)
@@ -14291,6 +14845,55 @@ def _pick_one_from_pool(pool, key):
     return picked, note
 
 
+def pick_auto_ablation(abl, prefer=None):
+    """消融策略自动选择（v7.5.89，设置→消融策略选择=自动选择）。
+
+    不新增拟合/前视，仅从消融结果现有信息选一档：
+      1) 首选 abl["recommend"]（本地消融=训练集 Calmar 最优并按高波动股
+         规则修正；quant/研究批次=批次推荐档/当前偏好匹配档）；
+      2) recommend 缺失/无效 → prefer（默认 CFG.RISK_MODE，auto 时按
+         auto_boll_zone 解析）→ 候选池内验证年化最高（缺失用训练年化）→
+         首个可用档。
+    返回 (mode, candidate_dict) 或 (None, None)。"""
+    abl = abl if isinstance(abl, dict) else {}
+    cands = abl.get("mode_candidates") or {}
+    if not isinstance(cands, dict) or not cands:
+        return None, None
+    rec = str(abl.get("recommend") or "").strip()
+    if rec in ABLATION_MODES and cands.get(rec):
+        return rec, cands[rec]
+    pref = str(prefer if prefer is not None
+               else getattr(CFG, "RISK_MODE", "")).strip()
+    if pref == "auto":
+        try:
+            pref = auto_boll_zone().get("mode") or "稳健"
+        except Exception:
+            pref = "稳健"
+    if pref in ABLATION_MODES and cands.get(pref):
+        return pref, cands[pref]
+    best_m, best_c, best_score = None, None, None
+    for mode in ("保守", "稳健", "激进"):
+        c = cands.get(mode)
+        if not isinstance(c, dict) or not c:
+            continue
+        score = None
+        for seg in ("val", "train"):
+            m = c.get(seg)
+            if isinstance(m, dict) and m.get("ann") is not None:
+                try:
+                    score = float(m["ann"])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if best_c is None or (
+                score is not None
+                and (best_score is None or score > best_score)):
+            best_m, best_c, best_score = mode, c, score
+    if best_c is not None:
+        return best_m, best_c
+    return None, None
+
+
 def _ablation_pf(trades):
     """由逐笔收益算盈亏比。"""
     gp = sum(x for x in trades if x > 0)
@@ -19923,6 +20526,186 @@ class Chart(tk.Canvas):
         super().__init__(master, height=height, bg=BG, highlightthickness=0)
 
 
+# ---- v7.5.86：行情图表式图表 UI 纯工具（颜色 / 矩形树图 / 排序值） ----
+
+def _hex_rgb(c):
+    s = str(c or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except Exception:
+        return 128, 128, 128
+
+
+def _rgb_hex(rgb):
+    return "#%02x%02x%02x" % tuple(
+        max(0, min(255, int(round(x)))) for x in rgb)
+
+
+def _blend_hex(c1, c2, t):
+    r1, g1, b1 = _hex_rgb(c1)
+    r2, g2, b2 = _hex_rgb(c2)
+    t = max(0.0, min(1.0, float(t)))
+    return _rgb_hex((r1 + (r2 - r1) * t, g1 + (g2 - g1) * t,
+                     b1 + (b2 - b1) * t))
+
+
+def _luminance(c):
+    r, g, b = _hex_rgb(c)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def _contrast_text(bg_hex):
+    return "#0b1220" if _luminance(bg_hex) > 0.58 else "#ffffff"
+
+
+def _is_light_theme():
+    return _luminance(globals().get("BG", "#14181e")) > 0.5
+
+
+def _heat_color(chg, period="day"):
+    """涨跌幅 → 热力图填充色 + 可读文字色（红涨绿跌，随主题）。"""
+    try:
+        x = float(chg or 0.0)
+    except (TypeError, ValueError):
+        x = 0.0
+    bg = globals().get("BG", "#14181e")
+    panel = globals().get("PANEL_BG", "#171c22")
+    neutral = _blend_hex(panel, "#ffffff" if _is_light_theme() else "#000000",
+                         0.06)
+    up = globals().get("UP", "#ff5252")
+    down = globals().get("DOWN", "#26c281")
+    cap = {"day": 10.0, "5d": 18.0, "20d": 35.0}.get(period, 10.0)
+    t = (min(abs(x), cap) / cap) ** 0.72
+    base = up if x >= 0 else down
+    fill = _blend_hex(neutral, base, 0.14 + 0.86 * t)
+    return fill, _contrast_text(fill)
+
+
+def _heat_z_color(z):
+    """横截面 z-score → 热力带填充色/文字色（±2 饱和）。"""
+    try:
+        v = float(z)
+    except (TypeError, ValueError):
+        v = 0.0
+    panel = globals().get("PANEL_BG", "#171c22")
+    neutral = _blend_hex(panel, "#ffffff" if _is_light_theme() else "#000000",
+                         0.05)
+    base = globals().get("UP", "#ff5252") if v >= 0 \
+        else globals().get("DOWN", "#26c281")
+    t = (min(abs(v), 2.0) / 2.0) ** 0.75
+    fill = _blend_hex(neutral, base, 0.12 + 0.88 * t)
+    return fill, _contrast_text(fill)
+
+
+def _fmt_big(v, sign=False):
+    """市值/成交额/金额 → 万/亿/万亿短文本。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    if x >= 1e12:
+        return f"{x / 1e12:.2f}万亿"
+    if x >= 1e8:
+        s = f"{x / 1e8:.2f}亿"
+        return ("+" + s) if sign and x > 0 else s
+    if x >= 1e4:
+        s = f"{x / 1e4:.1f}万"
+        return ("+" + s) if sign and x > 0 else s
+    s = f"{x:.0f}"
+    return ("+" + s) if sign and x > 0 else s
+
+
+def _squarify(nodes, x, y, w, h):
+    """Squarified treemap 布局：nodes=[(key, value>0)] → [(key,x,y,w,h)]。
+
+    按面积降序逐行放置，行内靠近较短边切分，保证矩形尽量接近方形
+    （行情热力图观感）；面积总和=外框面积。"""
+    items = []
+    for k, v in (nodes or []):
+        try:
+            vv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if vv > 0:
+            items.append((k, vv))
+    if not items or w <= 0 or h <= 0:
+        return []
+    items.sort(key=lambda kv: -kv[1])
+    total = sum(v for _, v in items)
+    scale = (w * h) / total
+    vals = [(k, v * scale) for k, v in items]
+    out = []
+    x0, y0, w0, h0 = float(x), float(y), float(w), float(h)
+    i, n = 0, len(vals)
+
+    def worst(row, side):
+        s = sum(v for _, v in row)
+        if s <= 0 or side <= 0:
+            return float("inf")
+        mx = max(v for _, v in row)
+        mn = min(v for _, v in row)
+        return max((side * side * mx) / (s * s),
+                   (s * s) / (side * side * mn))
+
+    while i < n and w0 > 0.01 and h0 > 0.01:
+        side = min(w0, h0)
+        row = [vals[i]]
+        i += 1
+        while i < n:
+            trial = row + [vals[i]]
+            if worst(trial, side) <= worst(row, side):
+                row = trial
+                i += 1
+            else:
+                break
+        s = sum(v for _, v in row)
+        if s <= 0:
+            break
+        if w0 >= h0:
+            rw = min(w0, s / h0) if h0 > 0 else 0.0
+            yy = y0
+            for k, v in row:
+                hh = (v / rw) if rw > 0 else 0.0
+                out.append((k, x0, yy, rw, hh))
+                yy += hh
+            x0 += rw
+            w0 -= rw
+        else:
+            rh = min(h0, s / w0) if w0 > 0 else 0.0
+            xx = x0
+            for k, v in row:
+                ww = (v / rh) if rh > 0 else 0.0
+                out.append((k, xx, y0, ww, rh))
+                xx += ww
+            y0 += rh
+            h0 -= rh
+    return out
+
+
+def _ui_sort_val(v):
+    """表格列排序键：数字/百分比/亿·万单位统一成数值，文本按字典序。"""
+    if v is None:
+        return (2, "", 0.0)
+    s = str(v).strip()
+    if s in ("", "-", "—", "--", "N/A"):
+        return (2, "", 0.0)
+    t = s.replace(",", "").replace("%", "").replace("+", "")
+    t = t.replace("↑", "").replace("↓", "")
+    mult = 1.0
+    for suf, m in (("万亿", 1e12), ("亿", 1e8), ("万", 1e4)):
+        if t.endswith(suf):
+            t = t[:-len(suf)]
+            mult = m
+            break
+    t = t.replace("手", "").replace("只", "").replace("日", "").strip()
+    try:
+        return (0, "", float(t) * mult)
+    except ValueError:
+        return (1, s, 0.0)
+
+
 # ================= AI 客户端（OpenAI 兼容：DeepSeek/智谱/opencode 等） =================
 
 AI_SYSTEM_PROMPT = (
@@ -22208,6 +22991,699 @@ def market_limit_stats(ttl=300):
     return v
 
 
+# ---- v7.5.87：Fuyao 新数据 AI Agent 工具（热力图/行业强度/涨停情绪/
+# 热股雷达/龙虎榜/自选异动）。统一紧凑输出 + 短缓存，避免一轮内重复请求
+# 与 token 膨胀；未配置 Fuyao Key 时返回明确不可用提示（可回退本地口径）。 ----
+_AI_FY_CACHE = {}
+_AI_FY_LOCK = threading.Lock()
+
+
+def _ai_fy_cached(key, ttl, fn):
+    now = time.time()
+    with _AI_FY_LOCK:
+        hit = _AI_FY_CACHE.get(key)
+        if hit and now - hit[0] < max(1.0, float(ttl)):
+            return hit[1]
+    val = fn()
+    with _AI_FY_LOCK:
+        _AI_FY_CACHE[key] = (time.time(), val)
+        if len(_AI_FY_CACHE) > 64:
+            cut = time.time() - 900
+            for k in list(_AI_FY_CACHE):
+                if _AI_FY_CACHE[k][0] < cut:
+                    _AI_FY_CACHE.pop(k, None)
+    return val
+
+
+def _ai_r(v, nd=2):
+    try:
+        f = float(v)
+        return round(f, nd) if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ai_fy_unavailable():
+    return ("未配置 Fuyao API Key（设置→数据源填写 fuyao_api_key 或环境变量 "
+            "FUYAO_API_KEY），该数据不可用；不要编造，可改用 get_market_overview "
+            "或 get_market_heatmap(period=5d/20d) 等本地数据。")
+
+
+def _ai_fy_limit_brief(lo, limit=12, pool="all"):
+    lo = lo or {}
+    st = lo.get("stats") or {}
+    exact = st.get("exact_boards") or []
+    try:
+        max_board = max((int(x.get("board_num") or 0) for x in exact),
+                        default=0)
+    except Exception:
+        max_board = 0
+    seal = st.get("seal_rate")
+    boards = []
+    for b in st.get("page_boards") or []:
+        pr = b.get("promotion_rate")
+        boards.append({
+            "level": b.get("board_level"),
+            "count": b.get("stock_count"),
+            "promotion_pct": (_ai_r(float(pr) * 100, 1)
+                              if pr is not None else None),
+        })
+    out = {
+        "trade_date": lo.get("trade_date") or st.get("trade_date"),
+        "limit_up": st.get("limit_up_stock_count"),
+        "broken": st.get("open_stock_count"),
+        "touched_limit_up": st.get("touched_limit_up_stock_count"),
+        "seal_rate_pct": (_ai_r(float(seal) * 100, 1)
+                          if seal is not None else None),
+        "max_board": max_board,
+        "promotion": boards,
+    }
+    if pool in ("all", "up"):
+        rows = []
+        for it in ((lo.get("up") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "board": (it.get("continue_day_text")
+                          or it.get("continue_day_cnt")),
+                "time": it.get("limit_up_time"),
+                "seal_money_yi": _ai_r(
+                    float(it.get("seal_money") or 0) / 1e8, 2),
+                "open_times": it.get("open_times"),
+                "reason": str(it.get("limit_up_reason") or "")[:60],
+            })
+        out["up"] = rows
+        out["up_count"] = len(((lo.get("up") or {}).get("item") or []))
+    if pool in ("all", "break"):
+        rows = []
+        for it in ((lo.get("break") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "chg_pct": _ai_r(it.get("price_change_ratio_pct")),
+                "open_times": it.get("open_times"),
+                "first_seal": it.get("first_seal_time"),
+                "last_seal": it.get("last_seal_time"),
+                "turnover_yi": _ai_r(
+                    float(it.get("turnover") or 0) / 1e8, 2),
+                "turnover_pct": _ai_r(it.get("turnover_ratio_pct")),
+            })
+        out["break"] = rows
+    if pool in ("all", "down"):
+        rows = []
+        for it in ((lo.get("down") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "chg_pct": _ai_r(it.get("price_change_ratio_pct")),
+                "first_limit": it.get("first_limit_time"),
+                "last_limit": it.get("last_limit_time"),
+                "turnover_pct": _ai_r(it.get("turnover_ratio_pct")),
+            })
+        out["down"] = rows
+    if pool in ("all", "ladder"):
+        days = sorted(((lo.get("ladder") or {}).get("item") or []),
+                      key=lambda x: str(x.get("date") or ""), reverse=True)
+        ladder = []
+        for day in days[:3]:
+            bd = {}
+            for key, label in (("two_board", "2板"), ("three_board", "3板"),
+                               ("four_board", "4板"), ("five_board", "5板"),
+                               ("six_board", "6板"),
+                               ("seven_over", "7板+")):
+                arr = (day.get("boards") or {}).get(key) or []
+                if not arr:
+                    continue
+                bd[label] = {
+                    "count": len(arr),
+                    "names": [str(x.get("name") or x.get("ticker") or "")
+                              for x in arr[:10]],
+                }
+            if bd:
+                ladder.append({"date": day.get("date"), "boards": bd})
+        out["ladder"] = ladder
+    return out
+
+
+def _ai_fy_hot_rows(data, key, n):
+    rows = []
+    for it in ((data.get(key) or {}).get("item") or [])[:n]:
+        th = str(it.get("thscode") or "").upper()
+        rows.append({
+            "rank": it.get("rank"),
+            "code": it.get("ticker")
+            or (_fuyao_code_from_thscode(th) or "")[2:],
+            "name": it.get("name"),
+            "heat": it.get("heat"),
+            "rank_change": it.get("rank_change"),
+            "trend": it.get("rank_trend"),
+        })
+    return rows
+
+
+def _ai_tool_market_heatmap(ctx, args):
+    """全市场/自选热力图：行业涨跌聚合 + 摘要 + 行业/个股明细。"""
+    period = str(args.get("period") or "day").lower()
+    if period not in ("day", "5d", "20d"):
+        period = "day"
+    scope = str(args.get("scope") or "all").lower()
+    if scope not in ("all", "watch"):
+        scope = "all"
+    codes = None
+    if scope == "watch":
+        get_w = (ctx or {}).get("watchlist")
+        codes = []
+        if callable(get_w):
+            try:
+                codes = list(get_w() or [])
+            except Exception:
+                codes = []
+        if not codes:
+            return _ai_tool_json({
+                "available": False,
+                "note": "自选池为空：请先在左侧自选池添加 A 股，或用 scope=all。"})
+    if period == "day" and not _fuyao_ready():
+        return _ai_tool_json({
+            "available": False,
+            "note": "当日热力图需 Fuyao API Key（设置→数据源）；无 Key 可用 "
+                    "period=5d/20d 走本地全市场日K，或 get_industry_strength。"})
+    try:
+        data = fetch_fuyao_heatmap(period, codes=codes)
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"热力图获取失败: {str(e)[:160]}"})
+    summ = data.get("summary") or {}
+    out = {
+        "period": data.get("period"), "date": data.get("date"),
+        "source": data.get("source"), "scope": data.get("scope"),
+        "summary": {
+            "n": summ.get("n"), "up": summ.get("up"),
+            "down": summ.get("down"), "flat": summ.get("flat"),
+            "avg_pct": _ai_r(summ.get("avg")),
+            "median_pct": _ai_r(summ.get("median")),
+            "turnover_yi": (_ai_r(float(summ.get("turnover") or 0) / 1e8, 1)
+                            if summ.get("turnover") is not None else None),
+            "limit_up_approx": summ.get("limit_up_approx"),
+            "limit_down_approx": summ.get("limit_down_approx"),
+        },
+    }
+
+    def _stk(x):
+        return {
+            "code": x.get("ticker") or x.get("code"),
+            "name": x.get("name"),
+            "price": _ai_r(x.get("price")),
+            "chg_pct": _ai_r(x.get("chg")),
+            "mktcap_yi": _ai_r(float(x.get("mktcap") or 0) / 1e8, 1),
+        }
+
+    def _sec(g, detail=False):
+        o = {
+            "name": g.get("name"), "rank_by_mktcap": g.get("rank"),
+            "count": g.get("count"),
+            "chg_cap_pct": _ai_r(g.get("chg_cap")),
+            "chg_eq_pct": _ai_r(g.get("chg_eq")),
+            "breadth_pct": _ai_r(g.get("breadth"), 1),
+            "up": g.get("up"), "down": g.get("down"),
+            "mktcap_yi": _ai_r(float(g.get("mktcap") or 0) / 1e8, 0),
+        }
+        if detail:
+            its = g.get("items") or []
+            o["top_by_cap"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: -(x.get("mktcap") or 0))[:8]]
+            o["top_gainers"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: -(x.get("chg") or 0))[:5]]
+            o["top_losers"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: (x.get("chg") or 0))[:5]]
+        return o
+
+    sectors = data.get("sectors") or []
+    if scope == "watch":
+        top = _ai_tool_int(args.get("top"), 20, 1, 50)
+        items = sorted(data.get("items") or [],
+                       key=lambda x: -(x.get("chg") or 0))
+        out["items"] = [dict(_stk(x), industry=x.get("industry"))
+                        for x in items[:top]]
+    else:
+        top = _ai_tool_int(args.get("top"), 10, 1, 30)
+        ranked = sorted(sectors, key=lambda g: -(g.get("chg_cap") or 0))
+        out["sectors_strong"] = [_sec(g) for g in ranked[:top]]
+        out["sectors_weak"] = [
+            _sec(g) for g in sorted(
+                sectors, key=lambda g: (g.get("chg_cap") or 0))[:top]]
+        sect_arg = str(args.get("sector") or "").strip()
+        if sect_arg:
+            s_l = sect_arg.lower()
+            matches = [g for g in sectors
+                       if s_l in str(g.get("name") or "").lower()]
+            if not matches:
+                out["sector_note"] = (
+                    f"未找到行业「{sect_arg}」；可参考 sectors_strong/"
+                    "sectors_weak 中的行业名称重试")
+            else:
+                out["sector_detail"] = [
+                    _sec(g, detail=True) for g in matches[:2]]
+        else:
+            out["sectors_by_cap_top"] = [
+                _sec(g) for g in sectors[:min(8, len(sectors))]]
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    try:
+        ind_cur = ((_a_share_meta_map().get(cur) or {}).get("industry")
+                   if cur else "")
+    except Exception:
+        ind_cur = ""
+    if ind_cur:
+        hit = next((g for g in sectors if g.get("name") == ind_cur), None)
+        if hit:
+            out["current_industry"] = _sec(hit)
+    return _ai_tool_json(out)
+
+
+def _ai_tool_industry_strength(ctx, args):
+    """行业强度矩阵（本地全市场日K等权）：强势/弱势行业 + 选中行业明细。"""
+    top = _ai_tool_int(args.get("top"), 10, 1, 30)
+    try:
+        data = fetch_industry_strength()
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"行业强度获取失败: {str(e)[:160]}"})
+    mkt = data.get("market") or {}
+    inds = data.get("industries") or []
+
+    def _stk(s):
+        return {
+            "code": s.get("code"), "name": s.get("name"),
+            "price": _ai_r(s.get("price")),
+            "chg_pct": _ai_r(s.get("chg")),
+            "ret5_pct": _ai_r(s.get("ret5")),
+            "ret20_pct": _ai_r(s.get("ret20")),
+            "mktcap_yi": _ai_r(float(s.get("mktcap") or 0) / 1e8, 1),
+        }
+
+    def _ind(row, detail=False):
+        o = {
+            "name": row.get("name"), "rank": row.get("rank"),
+            "strength": _ai_r(row.get("strength"), 1),
+            "chg_pct": _ai_r(row.get("chg")),
+            "ret5_pct": _ai_r(row.get("ret5")),
+            "ret20_pct": _ai_r(row.get("ret20")),
+            "excess20_pp": _ai_r(row.get("excess20")),
+            "accel_pp": _ai_r(row.get("accel")),
+            "breadth_pct": _ai_r(row.get("breadth"), 1),
+            "count": row.get("count"),
+            "mktcap_yi": _ai_r(float(row.get("mktcap") or 0) / 1e8, 0),
+        }
+        heat = row.get("heat") or []
+        hv = next((x for x in reversed(heat) if x is not None), None)
+        o["heat_z_latest"] = _ai_r(hv)
+        if detail:
+            cv = [x for x in (row.get("curve") or []) if x is not None]
+            if len(cv) >= 2 and cv[0]:
+                o["curve_ret_pct"] = _ai_r((cv[-1] / cv[0] - 1) * 100)
+            o["heat_5d"] = [_ai_r(x) for x in heat[-5:]]
+            o["stocks_top_by_cap"] = [
+                _stk(s) for s in (row.get("stocks") or [])[:12]]
+        return o
+
+    out = {
+        "date": data.get("date"), "source": data.get("source"),
+        "market": {
+            "ret5_pct": _ai_r(mkt.get("ret5")),
+            "ret20_pct": _ai_r(mkt.get("ret20")),
+            "breadth_pct": _ai_r(mkt.get("breadth"), 1),
+            "up": mkt.get("up"), "n": mkt.get("n"),
+            "top3_share_pct": _ai_r(mkt.get("top3_share"), 1),
+        },
+        "industries_strong": [_ind(x) for x in inds[:top]],
+        "industries_weak": [_ind(x) for x in list(reversed(inds))[:min(top, 10)]],
+    }
+    ind_arg = str(args.get("industry") or "").strip()
+    if ind_arg:
+        s_l = ind_arg.lower()
+        matches = [x for x in inds
+                   if s_l in str(x.get("name") or "").lower()]
+        if matches:
+            out["industry_detail"] = [
+                _ind(x, detail=True) for x in matches[:2]]
+        else:
+            out["industry_note"] = (
+                f"未找到行业「{ind_arg}」；可参考 industries_strong/"
+                "industries_weak 中的行业名称重试")
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    try:
+        ind_cur = ((_a_share_meta_map().get(cur) or {}).get("industry")
+                   if cur else "")
+    except Exception:
+        ind_cur = ""
+    if ind_cur:
+        hit = next((x for x in inds if x.get("name") == ind_cur), None)
+        if hit:
+            out["current_industry"] = _ind(hit)
+    return _ai_tool_json(out)
+
+
+def _ai_tool_limit_overview(ctx, args):
+    """Fuyao 涨停情绪：统计/晋级率/涨停池/炸板池/跌停池/连板天梯。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    pool = str(args.get("pool") or "all").lower()
+    if pool not in ("all", "up", "break", "down", "ladder"):
+        pool = "all"
+    limit = _ai_tool_int(args.get("limit"), 12, 1, 50)
+    try:
+        lo = _ai_fy_cached("limit_overview", 45,
+                           lambda: fetch_fuyao_limit_overview(True))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"涨停情绪获取失败: {str(e)[:160]}"})
+    out = _ai_fy_limit_brief(lo, limit=limit, pool=pool)
+    errs = [f"{k}={lo.get(k + '_err')}" for k in
+            ("up", "break", "down", "ladder") if lo.get(k + "_err")]
+    if errs:
+        out["partial_errors"] = errs
+    return _ai_tool_json(out)
+
+
+def _ai_tool_hot_radar(ctx, args):
+    """Fuyao 热股雷达：热股榜 + 飙升榜 + 可选个股近20日排名走势。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    period = str(args.get("period") or "day").lower()
+    period = "hour" if period in ("hour", "1h", "小时", "小时榜") else "day"
+    limit = _ai_tool_int(args.get("limit"), 15, 1, 50)
+    try:
+        data = _ai_fy_cached(
+            f"hot:{period}", 45,
+            lambda: fetch_fuyao_hot_radar(period, 50))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"热股榜获取失败: {str(e)[:160]}"})
+    out = {
+        "period": data.get("period"),
+        "hot": _ai_fy_hot_rows(data, "hot", limit),
+        "skyrocket": _ai_fy_hot_rows(data, "skyrocket", limit),
+    }
+    code = str(args.get("code") or "").strip()
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    full = ""
+    if code:
+        try:
+            full = normalize_code(code)
+        except Exception:
+            full = ""
+    elif cur:
+        full = cur
+    th = _fuyao_thscode(full) if full else None
+    if code and not th:
+        out["trend_note"] = "热榜排名走势仅支持沪深京 A 股代码"
+    elif th:
+        try:
+            tr = _ai_fy_cached(
+                f"hot_trend:{th}", 120,
+                lambda: fetch_fuyao_hot_rank_trend(th, 20))
+            if tr.get("error"):
+                out["trend_error"] = str(tr.get("error"))[:120]
+            else:
+                items = [x for x in (tr.get("item") or [])
+                         if x.get("rank") is not None]
+                out["trend"] = {
+                    "code": full,
+                    "latest_rank": (items[-1].get("rank")
+                                    if items else None),
+                    "recent": [{"date": str(x.get("date") or "")[5:],
+                                "rank": x.get("rank")}
+                               for x in items[-10:]],
+                }
+        except Exception as e:
+            out["trend_error"] = str(e)[:120]
+    return _ai_tool_json(out)
+
+
+def _ai_tool_dragon_tiger(ctx, args):
+    """Fuyao 龙虎榜（全部/机构/游资榜），可按 code 查单股上榜记录。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    bt = str(args.get("board_type") or "all").strip().lower()
+    bt = {"all": "all", "全部": "all", "org": "org", "机构": "org",
+          "机构榜": "org", "hot_money": "hot_money", "游资": "hot_money",
+          "游资榜": "hot_money"}.get(bt, "all")
+    limit = _ai_tool_int(args.get("limit"), 15, 1, 30)
+    try:
+        data = _ai_fy_cached(
+            f"dragon:{bt}", 60,
+            lambda: fetch_fuyao_dragon_tiger(bt))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"龙虎榜获取失败: {str(e)[:160]}"})
+    out = {
+        "trade_date": data.get("trade_date"), "board_type": bt,
+        "count": data.get("count"), "stock_count": data.get("stock_count"),
+    }
+    code = str(args.get("code") or "").strip()
+    th_filter = None
+    if code:
+        try:
+            th_filter = _fuyao_thscode(normalize_code(code))
+        except Exception:
+            th_filter = None
+    if bt == "hot_money":
+        rows = []
+        for it in (data.get("hot_money_items") or [])[:limit]:
+            rows.append({
+                "name": it.get("name"),
+                "buying_yi": _ai_r(float(it.get("buying") or 0) / 1e8, 2),
+                "stocks": [
+                    f"{r.get('name')}({r.get('ticker')})"
+                    for r in (it.get("rows") or [])[:10]],
+            })
+        out["hot_money"] = rows
+        if th_filter:
+            hit = []
+            for it in (data.get("hot_money_items") or []):
+                for r in (it.get("rows") or []):
+                    if str(r.get("thscode") or "").upper() == th_filter:
+                        hit.append({
+                            "hot_money": it.get("name"),
+                            "stock": r.get("name"),
+                            "net_buy_yi": _ai_r(
+                                float(r.get("net_value") or 0) / 1e8, 2),
+                            "hot_money_net_yi": _ai_r(
+                                float(r.get("hot_money_item_net_value")
+                                      or r.get("hot_money_net_value") or 0)
+                                / 1e8, 2),
+                        })
+            out["code_matches"] = hit
+    else:
+        items = data.get("stock_items") or []
+        if th_filter:
+            items = [x for x in items
+                     if str(x.get("thscode") or "").upper() == th_filter]
+        rows = []
+        for it in items[:limit]:
+            chg = it.get("change")
+            nr = it.get("net_rate")
+            orr = it.get("org_net_rate")
+            row = {
+                "code": it.get("ticker"), "name": it.get("name"),
+                "chg_pct": (_ai_r(float(chg) * 100)
+                            if chg is not None else None),
+                "net_buy_yi": _ai_r(
+                    float(it.get("net_value") or 0) / 1e8, 2),
+                "net_rate_pct": (_ai_r(float(nr) * 100)
+                                 if nr is not None else None),
+                "org_net_yi": (_ai_r(
+                    float(it.get("org_net_value") or 0) / 1e8, 2)
+                    if it.get("org_net_value") is not None else None),
+                "hot_money_net_yi": (_ai_r(
+                    float(it.get("hot_money_net_value") or 0) / 1e8, 2)
+                    if it.get("hot_money_net_value") is not None else None),
+                "range_days": it.get("range_days"),
+                "reason": str(it.get("limit_reason") or "")[:60],
+                "concepts": [
+                    str(c.get("name")) for c in (it.get("concept_list") or [])
+                    if isinstance(c, dict) and c.get("name")][:4],
+            }
+            if bt == "org":
+                row["org_net_rate_pct"] = (
+                    _ai_r(float(orr) * 100) if orr is not None else None)
+                row["org_buy_num"] = it.get("org_buy_num")
+                row["org_sell_num"] = it.get("org_sell_num")
+            rows.append(row)
+        out["stocks"] = rows
+        if th_filter and not rows:
+            out["note"] = f"该榜单中未找到 {code}"
+    return _ai_tool_json(out)
+
+
+def _ai_tool_watchlist_anomaly(ctx, args):
+    """Fuyao 自选股异动监控：行情快照 + 当日异动原因 + 严重异动名单。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    raw = args.get("codes")
+    if isinstance(raw, str):
+        parts = [x.strip() for x in
+                 re.split(r"[,，\s;；]+", raw) if x.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        parts = []
+    source = "指定代码"
+    if not parts:
+        get_w = (ctx or {}).get("watchlist")
+        if callable(get_w):
+            try:
+                parts = [str(x) for x in (get_w() or [])]
+            except Exception:
+                parts = []
+        source = "自选池"
+        if not parts:
+            cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+            if cur and _fuyao_thscode(cur):
+                parts = [cur]
+                source = "当前标的（自选池为空）"
+    codes = []
+    for c in parts:
+        try:
+            full = normalize_code(c)
+        except Exception:
+            continue
+        if not _fuyao_thscode(full):
+            continue
+        try:
+            if _is_etf(full):
+                continue
+        except Exception:
+            pass
+        if full not in codes:
+            codes.append(full)
+    if not codes:
+        return _ai_tool_json({
+            "available": False,
+            "note": "没有可用的 A 股代码（自选池为空、指定代码非沪深京 A 股或均为 ETF）。"})
+    limit = _ai_tool_int(args.get("limit"), 30, 1, 80)
+    only = bool(args.get("only_anomaly"))
+    try:
+        data = _ai_fy_cached(
+            "watch_anom:" + ",".join(codes[:80]), 20,
+            lambda: fetch_fuyao_watchlist_anomaly(codes))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"自选异动获取失败: {str(e)[:160]}"})
+    quotes = data.get("quotes") or {}
+    by_th = {}
+    for it in (data.get("anomalies") or []):
+        th = str(it.get("thscode") or "").upper()
+        if not th:
+            continue
+        rec = by_th.setdefault(th, {"tags": [], "content": [],
+                                    "keywords": []})
+        tg = it.get("tag_name")
+        if tg and tg not in rec["tags"]:
+            rec["tags"].append(tg)
+        ct = it.get("analysis_content")
+        if ct and ct not in rec["content"]:
+            rec["content"].append(ct)
+        for k in (it.get("keyword_list") or []):
+            if k and k not in rec["keywords"]:
+                rec["keywords"].append(k)
+    rows = []
+    n_anom = 0
+    for c in codes[:limit]:
+        q = quotes.get(c) or quotes.get(c[2:]) or {}
+        th = (_fuyao_thscode(c) or "").upper()
+        rec = by_th.get(th) or {}
+        has = bool(rec.get("tags") or rec.get("content")
+                   or rec.get("keywords"))
+        if has:
+            n_anom += 1
+        if only and not has:
+            continue
+        row = {
+            "code": c, "name": q.get("name") or "",
+            "price": _ai_r(q.get("price")), "chg_pct": _ai_r(q.get("chg")),
+        }
+        if has:
+            row["anomaly"] = {
+                "tags": rec["tags"],
+                "content": rec["content"][:3],
+                "keywords": rec["keywords"][:6],
+            }
+        rows.append(row)
+    mon = ((data.get("monitor") or {}).get("item") or [])
+    mon_rows = []
+    for it in mon[:15]:
+        th = str(it.get("thscode") or "").upper()
+        code = _fuyao_code_from_thscode(th) or th
+
+        def _ds(ms):
+            try:
+                return (_fuyao_dt(ms).strftime("%Y-%m-%d")
+                        if ms else "-")
+            except Exception:
+                return "-"
+        mon_rows.append({
+            "code": code, "name": it.get("name"),
+            "label": it.get("monitor_label"),
+            "start": _ds(it.get("start_date_ms")),
+            "end": _ds(it.get("end_date_ms")),
+        })
+    out = {
+        "source": source, "n_codes": len(codes),
+        "n_with_anomaly": n_anom, "quotes": rows,
+        "monitor": mon_rows, "monitor_total": len(mon),
+    }
+    if data.get("errors"):
+        out["errors"] = data["errors"]
+    return _ai_tool_json(out)
+
+
+def _ai_fy_panorama():
+    """Fuyao 盘面摘要（供 get_market_overview 一次拿到情绪/热股/行业）。"""
+    out = {}
+    try:
+        lo = _ai_fy_cached("limit_overview", 45,
+                           lambda: fetch_fuyao_limit_overview(True))
+        out["limit"] = _ai_fy_limit_brief(lo, limit=5, pool="up")
+    except Exception as e:
+        out["limit_error"] = str(e)[:100]
+    try:
+        hot = _ai_fy_cached(
+            "hot:day", 45, lambda: fetch_fuyao_hot_radar("day", 50))
+        out["hot_top"] = _ai_fy_hot_rows(hot, "hot", 8)
+        out["skyrocket_top"] = _ai_fy_hot_rows(hot, "skyrocket", 5)
+    except Exception as e:
+        out["hot_error"] = str(e)[:100]
+    try:
+        st = fetch_industry_strength()
+        inds = st.get("industries") or []
+        out["industries_top"] = [
+            {"name": x.get("name"), "rank": x.get("rank"),
+             "strength": _ai_r(x.get("strength"), 1),
+             "chg_pct": _ai_r(x.get("chg")),
+             "ret5_pct": _ai_r(x.get("ret5")),
+             "ret20_pct": _ai_r(x.get("ret20")),
+             "excess20_pp": _ai_r(x.get("excess20")),
+             "accel_pp": _ai_r(x.get("accel")),
+             "breadth_pct": _ai_r(x.get("breadth"), 1)}
+            for x in inds[:5]]
+        out["industries_bottom"] = [
+            {"name": x.get("name"), "rank": x.get("rank"),
+             "strength": _ai_r(x.get("strength"), 1),
+             "ret5_pct": _ai_r(x.get("ret5")),
+             "excess20_pp": _ai_r(x.get("excess20"))}
+            for x in list(reversed(inds))[:3]]
+    except Exception as e:
+        out["industry_error"] = str(e)[:100]
+    return out
+
+
 def _ai_tool_market_overview(ctx, args):
     """Market panorama: breadth + limit stats + sector leaders/laggards + indices."""
     res = (ctx or {}).get("res") or {}
@@ -22227,6 +23703,16 @@ def _ai_tool_market_overview(ctx, args):
         st = market_limit_stats()
         if st:
             out["limit"] = st
+        if _fuyao_ready():
+            try:
+                out["fuyao_panorama"] = _ai_fy_panorama()
+                out["fuyao_note"] = (
+                    "Fuyao 盘面摘要；明细按需调用 get_limit_overview / "
+                    "get_hot_radar / get_dragon_tiger / "
+                    "get_watchlist_anomaly / get_industry_strength / "
+                    "get_market_heatmap")
+            except Exception as e:
+                out["fuyao_error"] = str(e)[:120]
     try:
         out["indices"] = market_index_rows(mk)
     except Exception as e:
@@ -22547,6 +24033,12 @@ _AI_TOOL_FUNCS = {
     "open_stock": _ai_tool_open_stock,
     "get_order_book": _ai_tool_order_book,
     "get_market_overview": _ai_tool_market_overview,
+    "get_market_heatmap": _ai_tool_market_heatmap,
+    "get_industry_strength": _ai_tool_industry_strength,
+    "get_limit_overview": _ai_tool_limit_overview,
+    "get_hot_radar": _ai_tool_hot_radar,
+    "get_dragon_tiger": _ai_tool_dragon_tiger,
+    "get_watchlist_anomaly": _ai_tool_watchlist_anomaly,
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
     "get_indicators": _ai_tool_indicators,
@@ -22597,9 +24089,106 @@ def ai_tool_specs():
         {"type": "function", "function": {
             "name": "get_market_overview",
             "description": "获取大盘全景：涨跌家数、涨停/跌停家数（A股本地库近似）、"
-                           "行业板块涨幅前/后三、主要指数涨跌与市场简报。"
-                           "判断市场情绪、风险偏好、板块轮动时调用。",
+                           "行业板块涨幅前/后三、主要指数涨跌与市场简报；配置 "
+                           "Fuyao Key 时还附 Fuyao 盘面摘要（涨停情绪/热股榜/"
+                           "行业强度）。判断市场情绪、风险偏好、板块轮动时调用；"
+                           "需要涨停池/龙虎榜/热榜走势/异动/行业明细/热力图时"
+                           "再调对应专用工具。",
             "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": "get_market_heatmap",
+            "description": "获取全市场/自选热力图数据：涨跌家数/平均/中位/"
+                           "成交额/涨跌停近似，行业涨跌聚合（市值加权与等权、"
+                           "广度、市值）与强弱行业榜，可指定行业看 Top 成分与"
+                           "涨跌幅前列，并附当前标的所属行业。period=day 走 "
+                           "Fuyao 全市场实时快照（需 Key），5d/20d 走本地全"
+                           "市场日K；判断赚钱效应、行业热度和风格轮动时调用。",
+            "parameters": {"type": "object", "properties": {
+                "period": {"type": "string", "enum": ["day", "5d", "20d"],
+                           "description": "周期：day=当日实时 / 5d / 20d",
+                           "default": "day"},
+                "scope": {"type": "string", "enum": ["all", "watch"],
+                          "description": "all=全市场，watch=左侧自选池 A 股",
+                          "default": "all"},
+                "sector": {"type": "string",
+                           "description": "可选行业名称（支持子串匹配），返回"
+                                          "该行业 Top 市值/涨幅/跌幅成分"},
+                "top": {"type": "integer", "description": "各榜单条数，1-30",
+                        "default": 10}}}}},
+        {"type": "function", "function": {
+            "name": "get_industry_strength",
+            "description": "获取行业强度矩阵（本地全市场完整日K等权口径）："
+                           "全市场5/20日收益与广度、强势/弱势行业榜（强度分、"
+                           "20日超额、5日强度变化、宽度、成交/市值），可指定"
+                           " industry 查看近30日相对曲线、近5日横截面热度与"
+                           "Top20 成分股；自动附当前标的行业排名。判断板块"
+                           "轮动、选强势行业与风格时调用。",
+            "parameters": {"type": "object", "properties": {
+                "industry": {"type": "string",
+                             "description": "可选行业名称（子串匹配）看明细"},
+                "top": {"type": "integer", "description": "强弱榜条数，1-30",
+                        "default": 10}}}}},
+        {"type": "function", "function": {
+            "name": "get_limit_overview",
+            "description": "获取 A 股涨停情绪（Fuyao，需配置 Key；休市日自动"
+                           "回补最近交易日）：涨停/开板/触及/封板率/最高连板/"
+                           "晋级率，涨停池（连板/时间/封单/原因）、炸板池、"
+                           "跌停池、近3日连板天梯。判断短线情绪、打板环境、"
+                           "连板生态时调用；可按 pool 只取所需池子省 token。",
+            "parameters": {"type": "object", "properties": {
+                "pool": {"type": "string",
+                         "enum": ["all", "up", "break", "down", "ladder"],
+                         "description": "池子：all/up=涨停/break=炸板/"
+                                        "down=跌停/ladder=连板天梯",
+                         "default": "all"},
+                "limit": {"type": "integer",
+                          "description": "各池条数，1-50", "default": 12}}}}},
+        {"type": "function", "function": {
+            "name": "get_hot_radar",
+            "description": "获取 A 股热股雷达（Fuyao，需配置 Key）：热股榜"
+                           "与飙升榜（排名/热度/排名变动），并可查单只 A 股"
+                           "近20日热榜排名走势（未传 code 时默认当前标的）。"
+                           "判断市场关注度、题材人气与异动热度时调用。",
+            "parameters": {"type": "object", "properties": {
+                "period": {"type": "string", "enum": ["day", "hour"],
+                           "description": "day=24小时榜，hour=小时榜",
+                           "default": "day"},
+                "limit": {"type": "integer", "description": "榜单条数，1-50",
+                          "default": 15},
+                "code": {"type": "string",
+                         "description": "可选 A 股代码，查其近20日热榜走势"}}}}},
+        {"type": "function", "function": {
+            "name": "get_dragon_tiger",
+            "description": "获取 A 股龙虎榜（Fuyao，需配置 Key；最近交易日）："
+                           "全部/机构榜/游资榜，含涨跌幅、净买入额与净占比、"
+                           "机构净买、游资净买、上榜原因/概念、区间天数；游资榜"
+                           "按游资聚合关联股票。可传 code 查单股上榜记录。判断"
+                           "主力资金、机构/游资偏好时调用。",
+            "parameters": {"type": "object", "properties": {
+                "board_type": {"type": "string",
+                               "enum": ["all", "org", "hot_money"],
+                               "description": "all=全部/org=机构榜/"
+                                              "hot_money=游资榜",
+                               "default": "all"},
+                "code": {"type": "string",
+                         "description": "可选代码，仅返回该股上榜记录"},
+                "limit": {"type": "integer", "description": "条数，1-30",
+                          "default": 15}}}}},
+        {"type": "function", "function": {
+            "name": "get_watchlist_anomaly",
+            "description": "获取自选 A 股异动监控（Fuyao，需配置 Key）：自选"
+                           "池（或指定 codes）行情快照 + 当日异动标签/解读/"
+                           "关键词 + 当前严重异动/重点监控名单。判断自选股"
+                           "突发异动、监管监控风险时调用；自选池为空时回退"
+                           "当前 A 股标的。",
+            "parameters": {"type": "object", "properties": {
+                "codes": {"type": "string",
+                          "description": "可选代码串（逗号/空格分隔），留空=自选池"},
+                "only_anomaly": {"type": "boolean",
+                                 "description": "只返回有异动的股票",
+                                 "default": False},
+                "limit": {"type": "integer",
+                          "description": "最多返回股票数，1-80", "default": 30}}}}},
         {"type": "function", "function": {
             "name": "get_kline",
             "description": "获取任意股票/ETF日K线（默认当前标的，可用 code "
@@ -24445,7 +26034,7 @@ class App:
             self._rt_names.append("盘口")
             self._build_order_book_panel(ob)
 
-            # K线数据表格侧栏（v7.5.28 TradingView 式数据窗）
+            # K线数据表格侧栏（v7.5.28 行情图表式数据窗）
             dt = tk.Frame(self._rt_content, bg=PANEL_BG)
             self._rt_panels["数据表格"] = dt
             self._rt_names.append("数据表格")
@@ -24511,7 +26100,7 @@ class App:
             self.watch_list = ttk.Treeview(
                 self._wf_content, show="tree headings", selectmode="browse",
                 style="Watch.Treeview", columns=("name", "px", "chg"))
-            # v7.5.28 TradingView 式多列行情表：代码 | 名称 | 现价 | 涨跌%
+            # v7.5.28 行情图表式多列行情表：代码 | 名称 | 现价 | 涨跌%
             self.watch_list.heading("name", text="名称")
             self.watch_list.heading("px", text="现价")
             self.watch_list.heading("chg", text="涨跌%")
@@ -24559,7 +26148,11 @@ class App:
         left = tk.Frame(body, bg=DARK_BG)
         left.pack(side="left", fill="both", expand=True)
         self._w_left = left
-        # v7.5.35 分屏标签页：标签条 + pane 容器（TradingView 式）
+        self._center_view = "chart"       # chart=图表标签 / tools=工具标签（v7.5.86）
+        self._tools_host = None
+        self._tools_win = None
+        self._tools_nb = None
+        # v7.5.35 分屏标签页：标签条 + pane 容器（图表式）
         self._tab_bar = tk.Frame(left, bg=DARK_BG)
         self._tab_bar.pack(fill="x", pady=(0, 2))
         self._chart_host = tk.Frame(left, bg=DARK_BG)
@@ -24572,7 +26165,7 @@ class App:
         self.cv_main = Chart(_pf0, self.PANEL_H["main"])
         self.cv_vol = Chart(_pf0, self.PANEL_H["vol"])
         self.cv_ind = Chart(_pf0, self.PANEL_H["ind"])
-        # v7.5.29：分隔条拖拽调高 + 双击折叠副图（类 TradingView）
+        # v7.5.29：分隔条拖拽调高 + 双击折叠副图（类行情图表）
         # 行布局：0主图 / 1分隔条 / 2成交量 / 3分隔条 / 4指标副图
         _ph = (getattr(self, "settings", {}) or {}).get("panel_h") \
             or [self.PANEL_H["main"], self.PANEL_H["vol"],
@@ -24630,7 +26223,7 @@ class App:
             cv.bind("<B1-Motion>", self._drag_move)
             cv.bind("<ButtonRelease-1>", self._drag_end)
             cv.bind("<Double-Button-1>", self._drag_reset)
-            # v7.5.28 TradingView 式键盘手势：←/→平移、↑/↓(或+/-)缩放、
+            # v7.5.28 行情图表式键盘手势：←/→平移、↑/↓(或+/-)缩放、
             # Home 回最新；点击图表即获得焦点
             cv.configure(takefocus=1)
             cv.bind("<Left>", lambda e: self._key_pan(-5))
@@ -26132,6 +27725,8 @@ class App:
 
         agent = AIAgent(res, brief, full, on_lines,
                         account=self._plugin_account,
+                        on_watchlist=lambda: list(
+                            self._watchlists.get("cn") or []),
                         on_open=lambda code: self._safe_after(
                             0, lambda c=code: self._ai_switch_stock(c)))
         agent.set_opts(thinking=self._ai_think_var.get(),
@@ -27783,7 +29378,7 @@ class App:
     # ---------- quant 每日消融数据同步（v7.4.2） ----------
 
     def _ensure_quant_cache_for(self, res, full0):
-        """local_ablation=0 时：缓存缺失/超过 30 天 → 自动从 quant 拉取。
+        """缓存缺失/超过 30 天 → 自动从 quant 拉取（默认 quant 模式）。
         返回 True 表示已触发同步或已安排重试，调用方先返回即可。"""
         fails = int(getattr(self, "_quant_sync_fails", 0))
         retries = int(getattr(CFG, "ABLATION_RETRIES", 3))
@@ -27997,11 +29592,13 @@ class App:
         def done(abl, err):
             self._auto_abl_busy = False
             picked = None
+            picked_mode = ""
             if not err and abl:
-                rec = abl.get("recommend") or "稳健"
-                picked = (abl.get("mode_candidates") or {}).get(rec)
+                picked_mode, picked = pick_auto_ablation(abl)
                 if picked:
                     # 落库即清理：save_strategy 覆盖同键并顺带清除全库过期缓存
+                    picked = dict(picked)
+                    picked.pop("_stale", None)
                     save_strategy(full, picked)
                     self._last_ablation = abl
                     self._last_ablation_for = full
@@ -28017,6 +29614,7 @@ class App:
                 return          # 已切换股票：新策略已落库，不重分析
             self.progress_var.set(
                 f"新一轮消融完成，已自动换用推荐档 "
+                f"{picked_mode or picked.get('mode', '')}·"
                 f"{picked.get('label', '?')}（旧策略缓存已清理），重新分析中...")
             self._run_bg(lambda: analyze(full, self._progress, quick=True,
                                          defer_signals=True),
@@ -28037,9 +29635,10 @@ class App:
         if _is_index_code(res.get("full_code") or ""):
             # v7.5.63：指数不在 quant 个股消融批次内，本地消融完成后直接
             # 应用推荐档（避免停在三档弹窗/“未消融”标签）。
-            rec = abl.get("recommend") or "稳健"
-            picked = (abl.get("mode_candidates") or {}).get(rec)
+            rec, picked = pick_auto_ablation(abl)
+            picked = dict(picked) if picked else None
             if picked:
+                picked.pop("_stale", None)
                 save_strategy(res["full_code"], picked)
                 self.progress_var.set(
                     f"指数策略：已自动应用消融推荐档 {rec}·"
@@ -28051,11 +29650,49 @@ class App:
                 return
         self._show_strategy_result(res, abl)
 
+    def _apply_auto_ablation(self, res, abl):
+        """消融自动选择（ABLATION_VIEW=auto）：不弹窗，应用推荐档并重分析。"""
+        full = res.get("full_code") or ""
+        mode, c = pick_auto_ablation(abl)
+        if not (full and isinstance(c, dict) and c.get("algo")):
+            self.progress_var.set(
+                "消融自动选择失败：无可用候选档，沿用默认多维·稳健")
+            return False
+        picked = dict(c)
+        picked.pop("_stale", None)
+        algo = picked.get("algo") or "composite"
+        mode = picked.get("mode") or mode or "稳健"
+        picked.update({
+            "mode": mode,
+            "params": picked.get("params")
+            or dict(CFG.RISK_PARAMS.get(mode, CFG.RISK_PARAMS["稳健"])),
+            "label": picked.get("label")
+            or f"{ALGO_LABEL.get(algo, algo)}·{mode}",
+            "ts": time.time(),
+        })
+        save_strategy(full, picked)
+        self._last_ablation = abl
+        self._last_ablation_for = full
+        log.info("消融自动选择 %s: %s·%s", full, mode,
+                 picked.get("label", ""))
+        self.progress_var.set(
+            f"消融自动选择：已应用 {mode}·{picked.get('label', '?')}，"
+            "重新分析中…")
+        self._run_bg(
+            lambda: analyze(full, self._progress, quick=True,
+                            defer_signals=True),
+            self._done_load)
+        return True
+
     def _show_strategy_result(self, res, abl):
         """按设置展示消融结果（v6.5.1，设置→预测参数→消融策略选择）：
-        三档推荐窗 / 全部组合大表。设成全表时走 _rerun_strategy 复用
-        研究全量候选直读 + 本地重算兜底链路。"""
-        if getattr(CFG, "ABLATION_VIEW", "three") == "all":
+        三档推荐窗 / 全部组合大表 / 自动选择（v7.5.89，免弹窗直接应用）。
+        设成全表时走 _rerun_strategy 复用研究全量候选直读 + 本地重算兜底链路。"""
+        _view = getattr(CFG, "ABLATION_VIEW", "three")
+        if _view == "auto":
+            self._apply_auto_ablation(res, abl)
+            return
+        if _view == "all":
             # v7.4.2：quant/外部导入结果只有三档候选时直接展示；本地全量
             # 消融/研究全量文件仍走 _rerun_strategy 的全量候选链路。
             if (abl or {}).get("source") == "quant":
@@ -28896,7 +30533,7 @@ class App:
         if res.get("has_live") and changed:
             live = res["disp_rows"][-1]
             live["close"] = q["price"]
-            # v7.5.27：用快照的真实时段 OHLC/量更新实时bar（TradingView 式
+            # v7.5.27：用快照的真实时段 OHLC/量更新实时bar（行情图表式
             # 蜡烛+量柱同步变动），不再只增量 max/min 现价
             if q.get("open") and q["open"] > 0:
                 live["open"] = q["open"]
@@ -28947,7 +30584,7 @@ class App:
                   background=DARK_BG, foreground=TITLE_TXT,
                   font=("Microsoft YaHei", 10, "bold")).pack(
                       anchor="w", padx=10, pady=(10, 2))
-        ttk.Label(win, text="绑定后该市场所有标的用此策略出买卖点"
+        ttk.Label(parent, text="绑定后该市场所有标的用此策略出买卖点"
                   "（优先于 sm701 直出）；A股用 设置→外部策略 的全局启用。",
                   background=DARK_BG, foreground=AXIS_TXT,
                   font=("Microsoft YaHei", 8), wraplength=700,
@@ -30212,7 +31849,7 @@ class App:
             bits.append(f"DIF:{dif:.3f} DEA:{dea:.3f} MACD:{mh:.3f}")
         self.hover_var.set("  ".join(bits))
 
-    # ---- v7.5.35 分屏标签页（TradingView 式）----
+    # ---- v7.5.35 分屏标签页（行情图表式）----
     # 每个 pane 独立持有图表状态（res/view/画线/分时/canvas），事件与
     # 渲染经 _pane_ctx 进入对应 pane 上下文；活动 pane 的状态即 self 活
     # 属性，切入后台 pane 时先同步活动 pane 再交换，退出时还原。
@@ -30513,8 +32150,9 @@ class App:
         bar = self._tab_bar
         for ch in bar.winfo_children():
             ch.destroy()
+        in_tools = getattr(self, "_center_view", "chart") == "tools"
         for i, tab in enumerate(self.tabs):
-            active = i == self.tab_idx
+            active = (not in_tools) and i == self.tab_idx
             box = tk.Frame(bar, bg=ACCENT if active else BTN_BG)
             box.pack(side="left", padx=(0, 3), pady=2)
             p0 = tab["panes"][0] if tab["panes"] else {}
@@ -30537,6 +32175,16 @@ class App:
         tk.Button(bar, text="+", bg=BTN_BG, fg=FG_MAIN, relief="flat",
                   bd=0, padx=8, pady=2, font=("Consolas", 10, "bold"),
                   command=self._new_tab).pack(side="left", padx=4)
+        # v7.5.86：工具页作为主界面标签页（与图表布局标签并列，不再弹独立窗）
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y",
+                                                   padx=(2, 4))
+        tbox = tk.Frame(bar, bg=ACCENT if in_tools else BTN_BG)
+        tbox.pack(side="left", padx=(0, 3), pady=2)
+        tb = tk.Label(tbox, text="工具", bg=ACCENT if in_tools else BTN_BG,
+                      fg="#0b1220" if in_tools else FG_MAIN, padx=10, pady=2,
+                      font=("Microsoft YaHei", 8, "bold" if in_tools else "normal"))
+        tb.pack(side="left")
+        tb.bind("<Button-1>", lambda e: self.open_tools())
 
     def _bind_tip(self, w, text):
         """悬停提示（v7.5.36 热修）：600ms 延迟显示、4s 自动消失、
@@ -30763,6 +32411,10 @@ class App:
         self._save_ini()
 
     def _switch_tab(self, i):
+        if getattr(self, "_center_view", "chart") != "chart":
+            self._show_center_view("chart")
+            if i == self.tab_idx:
+                return
         if i == self.tab_idx:
             return
         self._pane_active().update(
@@ -30788,7 +32440,7 @@ class App:
                 self._cv_owner.pop(cv[1], None)
             p["_pane_frame"].destroy()
         self.pane_idx = min(self.pane_idx, n - 1)
-        # v7.5.37：空 pane 默认填自选前 N 只（TradingView 布局习惯）
+        # v7.5.37：空 pane 默认填自选前 N 只（行情图表布局习惯）
         wl = list(self.watchlist or [])
         if n >= 2 and wl:
             for i, p in enumerate(tab["panes"]):
@@ -31089,7 +32741,7 @@ class App:
             except Exception:
                 old_n = 60
             n = max(20, min(250, old_n + step))
-            # v7.5.28 TradingView 式光标锚定缩放：鼠标下的K线保持原位，
+            # v7.5.28 行情图表式光标锚定缩放：鼠标下的K线保持原位，
             # 不再固定右边缘（旧版缩放时视野右端不动，左端伸缩）
             sg_ = (getattr(self, "scales", None) or {}).get("main")
             v = getattr(self, "view", None) or {}
@@ -33317,7 +34969,7 @@ class App:
                            font=("Consolas", 7), fill=AXIS_TXT)
         self._finish_panel(cv, g, "ind", lo, hi, v["dates"], fmt=cfg["fmt"])
 
-    # ---------- K线数据表格（v7.5.28 TradingView 式数据窗） ----------
+    # ---------- K线数据表格（v7.5.28 行情图表式数据窗） ----------
 
     def _build_data_table_panel(self, parent):
         cols = ("date", "open", "high", "low", "close", "chg", "vol")
@@ -34754,6 +36406,14 @@ class App:
             "可用工具：get_kline（日K，可传 code 看成分股）、get_indicators"
             "（指标序列，可传 code）、get_prediction（预测分位/多日）、"
             "get_similar_samples（相似样本）、get_market（大盘/闸门）、"
+            "get_market_overview（大盘全景，含 Fuyao 情绪/热股/行业摘要）、"
+            "get_market_heatmap（热力图：全市场/自选、day/5d/20d、行业强弱与"
+            "指定行业成分）、get_industry_strength（行业强度矩阵：超额/强度"
+            "变化/宽度/成分，自动附本股行业）、get_limit_overview"
+            "（涨停情绪：封板率/晋级率/涨停炸板跌停池/连板天梯）、"
+            "get_hot_radar（热股榜/飙升榜/个股近20日热榜走势）、"
+            "get_dragon_tiger（龙虎榜：全部/机构/游资，可按 code 查单股）、"
+            "get_watchlist_anomaly（自选股异动解读+严重异动监控名单）、"
             "get_chips_action（筹码/评分/信号/回测）、get_fundamentals（财报）、"
             "get_intraday（当日/最近交易日分时或分钟K，可传 code/interval"
             "=1m/5m/15m/30m/60m）、get_strategy"
@@ -34766,7 +36426,14 @@ class App:
             "（提交/更新主图画线）。至少获取日K、指标、预测与资讯后再给最终结论；"
             "分析ETF时先取成分股；涉及外部环境（全球市场/黄金原油/美股港股/"
             "地缘政治/特朗普/关税/美联储）时先调用 get_external_env，不要臆测；"
-            "看成分股盘中走势用 get_intraday(code=...)。侧边栏已自动加载当前标的"
+            "看成分股盘中走势用 get_intraday(code=...)。"
+            "A股短线/情绪/板块轮动分析：涨停家数与连板生态先看 get_limit_overview"
+            "（或 get_market_overview 的 fuyao_panorama），个股所属行业强弱看 "
+            "get_industry_strength（可传 industry 看成分），市场赚钱效应/风格看 "
+            "get_market_heatmap，人气题材看 get_hot_radar，主力资金看 "
+            "get_dragon_tiger（关注股可传 code），自选突发异动/监控风险看 "
+            "get_watchlist_anomaly；这些 Fuyao 工具未配 Key 会返回不可用提示，"
+            "不要编造数据，改用本地口径工具即可。侧边栏已自动加载当前标的"
             "分时（ETF 还自动加载成分股表），可直接引用；需要更细数据再调用工具。"
             "分析支撑压力/趋势时先调用 get_user_drawings 参考用户已有画线；"
             "最终回答前必须调用 draw_lines 提交画线（若工具不可用，再输出 "
@@ -34943,7 +36610,116 @@ class App:
                          720)
         self._build_fundamentals_tab(win)
 
-    # ---------- Fuyao 最佳实践盘面标签页（v7.5.83） ----------
+    # ---------- Fuyao 最佳实践盘面标签页（v7.5.83 / v7.5.86 图表与交互优化） ----------
+
+    def _open_code_in_main(self, code, win=None):
+        """从表格/图表打开主界面分析该代码（工具窗只降下、不销毁）。"""
+        try:
+            full = normalize_code(code)
+        except Exception:
+            return
+        self.code_var.set(full)
+        if win is not None and win is not self.root:
+            try:
+                win.lower()
+            except Exception:
+                pass
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+        self.run()
+
+    def _pill_group(self, parent, var, options, command=None, compact=False):
+        """行情图表式分段按钮组（绑定 StringVar，选中高亮）。"""
+        btns = {}
+
+        def sync(*_a):
+            for val, b in btns.items():
+                try:
+                    on = var.get() == val
+                    b.configure(
+                        bg=(ACCENT if on else BTN_BG),
+                        fg=("#0b1220" if on else BTN_FG),
+                        activebackground=(ACCENT if on else BTN_HOVER),
+                        activeforeground=("#0b1220" if on else FG_MAIN))
+                except Exception:
+                    pass
+
+        for label, val in options:
+            b = tk.Button(
+                parent, text=label, relief="flat", bd=0,
+                padx=(6 if compact else 9), pady=2,
+                bg=BTN_BG, fg=BTN_FG, activebackground=BTN_HOVER,
+                activeforeground=FG_MAIN, cursor="hand2",
+                font=("Microsoft YaHei", 9),
+                command=(lambda v=val: (var.set(v), sync(),
+                                        command and command(v))))
+            b.pack(side="left", padx=1)
+            btns[val] = b
+        try:
+            var.trace_add("write", sync)
+        except Exception:
+            pass
+        sync()
+        return btns
+
+    def _tv_fill(self, tv, rows, mapping=None, sort_state=None,
+                 colkeys=None, base_heads=None, aux_map=None):
+        """统一填充 Treeview：支持排序 + 选中映射 + 列头箭头。
+
+        rows: [(values, code, tags[, aux])]；sort_state={"col":key,"rev":bool}；
+        base_heads: {col_key: 基础标题}（自动追加 ▲/▼）。"""
+        colkeys = list(colkeys or tv["columns"])
+        res = list(rows or [])
+        if sort_state and sort_state.get("col") in colkeys:
+            idx = colkeys.index(sort_state["col"])
+            try:
+                res.sort(
+                    key=lambda r: _ui_sort_val(
+                        r[0][idx] if idx < len(r[0]) else None),
+                    reverse=bool(sort_state.get("rev")))
+            except Exception:
+                pass
+        if base_heads:
+            for c, t in base_heads.items():
+                mark = ""
+                if sort_state and sort_state.get("col") == c:
+                    mark = " ▼" if sort_state.get("rev") else " ▲"
+                try:
+                    tv.heading(c, text=str(t) + mark)
+                except Exception:
+                    pass
+        tv.delete(*tv.get_children())
+        if mapping is not None:
+            mapping.clear()
+        if aux_map is not None:
+            aux_map.clear()
+        for r in res:
+            vals, code, tags = r[0], r[1], r[2]
+            aux = r[3] if len(r) > 3 else None
+            iid = tv.insert("", "end", values=vals, tags=tags or ())
+            if mapping is not None and code:
+                mapping[iid] = code
+            if aux_map is not None and aux is not None:
+                aux_map[iid] = aux
+        return res
+
+    def _tv_sort_bind(self, tv, state, render):
+        """列头点击排序：state['sort']={col, rev}，调用 render() 重绘。"""
+        for col in tv["columns"]:
+            def _cmd(c=col):
+                st = state.get("sort")
+                if st and st.get("col") == c:
+                    state["sort"] = {"col": c, "rev": not st.get("rev")}
+                else:
+                    state["sort"] = {"col": c, "rev": False}
+                render()
+            try:
+                tv.heading(col, command=_cmd)
+            except Exception:
+                pass
 
     def _fy_table(self, parent, specs, height=12):
         """通用 ttk.Treeview 表格（列定义 [(key,title,width,anchor)]；带纵/横滚动）。"""
@@ -34951,7 +36727,8 @@ class App:
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         tv = ttk.Treeview(frame, columns=[x[0] for x in specs],
-                          show="headings", height=height)
+                          show="headings", height=height,
+                          selectmode="browse")
         vs = ttk.Scrollbar(frame, orient="vertical", command=tv.yview)
         hs = ttk.Scrollbar(frame, orient="horizontal", command=tv.xview)
         tv.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -34973,47 +36750,36 @@ class App:
             if not sel:
                 return
             code = mapping.get(sel[0])
-            if not code:
-                return
-            try:
-                full = normalize_code(code)
-            except Exception:
-                return
-            self.code_var.set(full)
-            if win is not None and win is not self.root:
-                try:
-                    win.lower()
-                except Exception:
-                    pass
-            try:
-                self.root.lift()
-                self.root.focus_force()
-            except Exception:
-                pass
-            self.run()
+            if code:
+                self._open_code_in_main(code, win)
         tv.bind("<Double-Button-1>", _dbl)
 
     def _fy_not_ready_msg(self):
         return "未配置 Fuyao API Key：设置→数据源填写并保存（或环境变量 FUYAO_API_KEY）"
 
     def _build_fuyao_best_tabs(self, nb, win):
-        """Fuyao 最佳实践 4 个盘面标签页（右侧栏面板内；懒加载）。
+        """Fuyao 最佳实践盘面标签页（右侧栏面板内；懒加载）。
 
-        v7.5.84：从工具窗迁移到主界面右侧栏「Fuyao盘面」面板。
-        `win` 传 self.root（双击行直接主界面分析，不再 lowering 独立窗口）。"""
+        v7.5.84：从工具窗迁移到主界面右侧栏；v7.5.86：新增「热力图」标签页
+        （行情图表式矩形树图，可点「大图」在工具窗大图标签页打开），
+        其余 4 页交互逻辑同步优化（排序/筛选/排名走势图/状态保持）。"""
         tabs = {}
-        f = ttk.Frame(nb, padding=8)
+        f = ttk.Frame(nb, padding=6)
         nb.add(f, text=" 涨停情绪 ")
         tabs[str(f)] = self._build_fy_limit_tab(f, win)
-        f = ttk.Frame(nb, padding=8)
+        f = ttk.Frame(nb, padding=6)
         nb.add(f, text=" 热股雷达 ")
         tabs[str(f)] = self._build_fy_hot_tab(f, win)
-        f = ttk.Frame(nb, padding=8)
+        f = ttk.Frame(nb, padding=6)
         nb.add(f, text=" 龙虎榜 ")
         tabs[str(f)] = self._build_fy_dragon_tab(f, win)
-        f = ttk.Frame(nb, padding=8)
+        f = ttk.Frame(nb, padding=6)
         nb.add(f, text=" 异动监控 ")
         tabs[str(f)] = self._build_fy_anomaly_tab(f, win)
+        f = ttk.Frame(nb, padding=4)
+        nb.add(f, text=" 热力图 ")
+        tabs[str(f)] = self._build_heatmap_page(
+            f, win, compact=True, allow_big=True)
         self._fy_tab_refresh = tabs
 
         def _on_change(_e=None):
@@ -35026,7 +36792,7 @@ class App:
         nb.bind("<<NotebookTabChanged>>", _on_change)
 
     def _build_fuyao_sidebar_panel(self, parent):
-        """右侧栏「Fuyao盘面」：4 个最佳实践子标签页（懒加载 + 手动刷新）。"""
+        """右侧栏「Fuyao盘面」：最佳实践子标签页（懒加载 + 手动刷新）。"""
         nb = ttk.Notebook(parent)
         nb.pack(fill="both", expand=True)
         self._fy_side_nb = nb
@@ -35034,47 +36800,61 @@ class App:
 
     def _build_fy_limit_tab(self, parent, win):
         top = ttk.Frame(parent)
-        top.pack(fill="x", pady=(0, 4))
+        top.pack(fill="x", pady=(0, 3))
         ttk.Label(top, text="视图").pack(side="left")
         view_var = tk.StringVar(value="涨停池")
-        cb = ttk.Combobox(top, textvariable=view_var, width=10,
+        cb = ttk.Combobox(top, textvariable=view_var, width=9,
                           state="readonly",
                           values=("涨停池", "炸板池", "跌停池", "连板天梯"))
-        cb.pack(side="left", padx=(4, 10))
-        ttk.Button(top, text="刷新", command=lambda: refresh(True)
-                   ).pack(side="left")
-        status_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
-        ttk.Label(top, textvariable=status_var, foreground=AXIS_TXT
-                  ).pack(side="left", padx=(10, 0))
+        cb.pack(side="left", padx=(4, 8))
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: refresh(force=True)).pack(side="left")
+        stat_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
+        stat_lbl = ttk.Label(parent, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=560,
+                             justify="left")
+        stat_lbl.pack(fill="x")
         sum_var = tk.StringVar(value="")
-        ttk.Label(parent, textvariable=sum_var, foreground=FG_MAIN,
-                  wraplength=660, justify="left").pack(fill="x", pady=(0, 4))
-        specs = [("a", "代码", 74, "w"), ("b", "名称", 96, "w"),
-                 ("c", "连板", 66, "e"), ("d", "时间", 78, "center"),
-                 ("e", "封单", 86, "e"), ("f", "开板", 52, "center"),
-                 ("g", "原因", 240, "w")]
-        frame, tv = self._fy_table(parent, specs, height=16)
+        sum_lbl = ttk.Label(parent, textvariable=sum_var, foreground=FG_MAIN,
+                            wraplength=560, justify="left")
+        sum_lbl.pack(fill="x", pady=(2, 3))
+        specs = [("a", "代码", 64, "w"), ("b", "名称", 88, "w"),
+                 ("c", "连板", 58, "e"), ("d", "时间", 66, "center"),
+                 ("e", "封单", 78, "e"), ("f", "开板", 44, "center"),
+                 ("g", "原因", 220, "w")]
+        frame, tv = self._fy_table(parent, specs, height=15)
         frame.pack(fill="both", expand=True)
         row_codes = {}
         self._fy_bind_open(tv, win, row_codes)
-        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0}
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "sort": None}
+
+        def _fit_wrap(_e=None):
+            try:
+                w = max(260, parent.winfo_width() - 16)
+                sum_lbl.configure(wraplength=w)
+                stat_lbl.configure(wraplength=w)
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
+
         vcols = {
-            "涨停池": [("代码", 74, "w"), ("名称", 96, "w"),
-                        ("连板", 66, "e"), ("涨停时间", 78, "center"),
-                        ("封单额", 86, "e"), ("开板", 52, "center"),
-                        ("涨停原因", 240, "w")],
-            "炸板池": [("代码", 74, "w"), ("名称", 96, "w"),
-                        ("涨幅%", 66, "e"), ("开板次数", 78, "center"),
-                        ("首封", 86, "center"), ("末封", 52, "center"),
-                        ("换手% / 成交额", 240, "w")],
-            "跌停池": [("代码", 74, "w"), ("名称", 96, "w"),
-                        ("跌幅%", 66, "e"), ("最后跌停", 78, "center"),
-                        ("换手%", 86, "e"), ("首次跌停", 52, "center"),
-                        ("", 240, "w")],
-            "连板天梯": [("日期", 76, "center"), ("2板", 100, "w"),
-                          ("3板", 100, "w"), ("4板", 100, "w"),
-                          ("5板", 100, "w"), ("6板", 100, "w"),
-                          ("7板+", 100, "w")],
+            "涨停池": [("代码", 64, "w"), ("名称", 88, "w"),
+                        ("连板", 58, "e"), ("涨停时间", 66, "center"),
+                        ("封单额", 78, "e"), ("开板", 44, "center"),
+                        ("涨停原因", 220, "w")],
+            "炸板池": [("代码", 64, "w"), ("名称", 88, "w"),
+                        ("涨幅%", 58, "e"), ("开板次数", 66, "center"),
+                        ("首封", 72, "center"), ("末封", 60, "center"),
+                        ("换手% / 成交额", 220, "w")],
+            "跌停池": [("代码", 64, "w"), ("名称", 88, "w"),
+                        ("跌幅%", 58, "e"), ("最后跌停", 66, "center"),
+                        ("换手%", 78, "e"), ("首次跌停", 60, "center"),
+                        ("", 220, "w")],
+            "连板天梯": [("日期", 70, "center"), ("2板", 96, "w"),
+                          ("3板", 96, "w"), ("4板", 96, "w"),
+                          ("5板", 96, "w"), ("6板", 96, "w"),
+                          ("7板+", 96, "w")],
         }
 
         def _pb_text(level, pg):
@@ -35084,22 +36864,27 @@ class App:
             if cnt is None:
                 return "-"
             try:
-                tips = f"{int(cnt)}只(晋{float(pr) * 100:.0f}%)" \
-                    if pr is not None else f"{int(cnt)}只"
+                tips = (f"{int(cnt)}只(晋{float(pr) * 100:.0f}%)"
+                        if pr is not None else f"{int(cnt)}只")
             except (TypeError, ValueError):
                 tips = f"{cnt}只"
             return tips
 
         def render():
             d = state["data"] or {}
-            tv.delete(*tv.get_children())
-            row_codes.clear()
             v = view_var.get()
-            for idx, (title, width, anchor) in enumerate(vcols.get(
-                    v, vcols["涨停池"])):
-                k = chr(ord("a") + idx)
-                tv.heading(k, text=title)
-                tv.column(k, width=width, anchor=anchor, stretch=False)
+            cols = vcols.get(v, vcols["涨停池"])
+            colkeys = [chr(ord("a") + i) for i in range(len(cols))]
+            base_heads, widths = {}, {}
+            for i, (title, width, anchor) in enumerate(cols):
+                k = colkeys[i]
+                base_heads[k] = title
+                widths[k] = (width, anchor)
+            for k, (width, anchor) in widths.items():
+                try:
+                    tv.column(k, width=width, anchor=anchor, stretch=False)
+                except Exception:
+                    pass
             st = d.get("stats") or {}
             seal = st.get("seal_rate")
             try:
@@ -35127,11 +36912,10 @@ class App:
                 f"4板 {_pb_text('four', pg)} · "
                 f"5板+ {_pb_text('five_plus', pg)}"
             )
+            rows = []
 
             def add(vals, code="", tag=()):
-                iid = tv.insert("", "end", values=vals, tags=tag)
-                if code:
-                    row_codes[iid] = code
+                rows.append((tuple(vals), code, tag))
 
             if v == "涨停池":
                 for it in ((d.get("up") or {}).get("item") or []):
@@ -35144,8 +36928,7 @@ class App:
                          _fuyao_fmt_money(it.get("seal_money")),
                          "-" if it.get("open_times") is None
                          else str(it.get("open_times")),
-                         it.get("limit_up_reason") or "-"), code,
-                        ("up",))
+                         it.get("limit_up_reason") or "-"), code, ("up",))
             elif v == "炸板池":
                 for it in ((d.get("break") or {}).get("item") or []):
                     th = str(it.get("thscode") or "")
@@ -35189,26 +36972,29 @@ class App:
                          _b("three_board"), _b("four_board"),
                          _b("five_board"), _b("six_board"),
                          _b("seven_over")))
-            if not tv.get_children():
-                tv.insert("", "end", values=("暂无数据",) + ("",) * 6,
-                          tags=("dim",))
+            real_n = len(rows)
+            if not rows:
+                add(("暂无数据",) + ("",) * (len(cols) - 1), tag=("dim",))
+            self._tv_fill(tv, rows, row_codes, state.get("sort"), colkeys,
+                          base_heads)
             errs = [f"{k}={d.get(k + '_err')}" for k in
                     ("up", "break", "down", "ladder")
                     if d.get(k + "_err")]
-            status_var.set(
-                ("加载完成 · " + time.strftime("%H:%M:%S")
-                 + ((" · 部分失败 " + "; ".join(errs)) if errs else "")))
+            stat_var.set(
+                f"视图 {v} · {real_n} 条 · 更新 {time.strftime('%H:%M:%S')}"
+                + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
 
-        def refresh(auto=False):
+        def refresh(auto=False, force=False):
             if state["busy"]:
                 return
-            if auto and state["loaded"] and time.time() - state["ts"] < 60:
+            if auto and not force and state["loaded"] \
+                    and time.time() - state["ts"] < 60:
                 return
             if not _fuyao_ready():
-                status_var.set(self._fy_not_ready_msg())
+                stat_var.set(self._fy_not_ready_msg())
                 return
             state["busy"] = True
-            status_var.set("加载中…")
+            stat_var.set("加载中…")
 
             def done(data, err):
                 state["busy"] = False
@@ -35218,56 +37004,157 @@ class App:
                 except Exception:
                     return
                 if err:
-                    status_var.set(f"加载失败: {str(err)[:160]}")
+                    stat_var.set(f"加载失败: {str(err)[:160]}")
+                    if not state["loaded"]:
+                        _draw_error()
                     return
                 state.update(data=data, loaded=True, ts=time.time())
                 render()
+
+            def _draw_error():
+                try:
+                    tv.delete(*tv.get_children())
+                    tv.insert("", "end",
+                              values=("加载失败，见上方状态/日志",)
+                              + ("",) * (len(vcols[view_var.get()]) - 1),
+                              tags=("dim",))
+                except Exception:
+                    pass
             self._run_bg(fetch_fuyao_limit_overview, done)
 
-        cb.bind("<<ComboboxSelected>>", lambda e: render())
+        def _view_changed(_e=None):
+            state["sort"] = None
+            if state["loaded"]:
+                render()
+
+        cb.bind("<<ComboboxSelected>>", _view_changed)
+        self._tv_sort_bind(tv, state, render)
         return refresh
 
     def _build_fy_hot_tab(self, parent, win):
         top = ttk.Frame(parent)
-        top.pack(fill="x", pady=(0, 4))
+        top.pack(fill="x", pady=(0, 3))
         ttk.Label(top, text="周期").pack(side="left")
         per_var = tk.StringVar(value="24小时榜")
         cb = ttk.Combobox(top, textvariable=per_var, width=9,
                           state="readonly", values=("24小时榜", "小时榜"))
-        cb.pack(side="left", padx=(4, 10))
-        ttk.Button(top, text="刷新", command=lambda: refresh(True)
-                   ).pack(side="left")
-        status_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
-        ttk.Label(top, textvariable=status_var, foreground=AXIS_TXT
-                  ).pack(side="left", padx=(10, 0))
+        cb.pack(side="left", padx=(4, 8))
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: refresh(force=True)).pack(side="left")
+        stat_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
+        stat_lbl = ttk.Label(parent, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=560,
+                             justify="left")
+        stat_lbl.pack(fill="x", pady=(0, 2))
         body = ttk.Frame(parent)
         body.pack(fill="both", expand=True)
-        lf_hot = ttk.LabelFrame(body, text="热股榜", padding=4)
-        lf_hot.pack(side="left", fill="both", expand=True, padx=(0, 4))
-        lf_sky = ttk.LabelFrame(body, text="飙升榜", padding=4)
+        lf_hot = ttk.LabelFrame(body, text="热股榜", padding=3)
+        lf_hot.pack(side="left", fill="both", expand=True, padx=(0, 3))
+        lf_sky = ttk.LabelFrame(body, text="飙升榜", padding=3)
         lf_sky.pack(side="left", fill="both", expand=True)
-        specs = [("rank", "排名", 42, "center"),
-                 ("ticker", "代码", 62, "w"), ("name", "名称", 74, "w"),
-                 ("heat", "热度", 68, "e"), ("chg", "排名变动", 52, "center")]
-        fh, tv_hot = self._fy_table(lf_hot, specs, height=15)
+        specs = [("rank", "排", 30, "center"), ("ticker", "代码", 54, "w"),
+                 ("name", "名称", 68, "w"), ("heat", "热度", 56, "e"),
+                 ("chg", "变动", 42, "center")]
+        heads = {k: t for k, t, _w, _a in specs}
+        fh, tv_hot = self._fy_table(lf_hot, specs, height=13)
         fh.pack(fill="both", expand=True)
-        fs, tv_sky = self._fy_table(lf_sky, specs, height=15)
+        fs, tv_sky = self._fy_table(lf_sky, specs, height=13)
         fs.pack(fill="both", expand=True)
         hot_map, sky_map = {}, {}
         hot_th, sky_th = {}, {}
         self._fy_bind_open(tv_hot, win, hot_map)
         self._fy_bind_open(tv_sky, win, sky_map)
+        trend_box = ttk.LabelFrame(parent, text=" 选中股 · 近20日热榜排名走势 ",
+                                   padding=3)
+        trend_box.pack(fill="x", pady=(4, 0))
+        trend_cv = tk.Canvas(trend_box, height=62, bg=BG,
+                             highlightthickness=0, bd=0)
+        trend_cv.pack(fill="x")
         trend_var = tk.StringVar(
             value="选中榜单股票查看近20日热榜排名走势（双击行分析）")
-        ttk.Label(parent, textvariable=trend_var, foreground=AXIS_TXT,
-                  wraplength=660, justify="left").pack(fill="x", pady=(4, 0))
-        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0}
-        trend_gen = [0]
+        trend_lbl = ttk.Label(trend_box, textvariable=trend_var,
+                              foreground=AXIS_TXT, wraplength=540,
+                              justify="left")
+        trend_lbl.pack(fill="x", pady=(1, 0))
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "sort_hot": None, "sort_sky": None, "trends": {},
+                 "sel_th": "", "sel_name": "", "trend": None,
+                 "trend_gen": 0, "sel_job": None}
 
-        def _fill(tv, mapping, thmap, items):
-            tv.delete(*tv.get_children())
-            mapping.clear()
-            thmap.clear()
+        def _fit_wrap(_e=None):
+            try:
+                w = max(260, parent.winfo_width() - 16)
+                stat_lbl.configure(wraplength=w)
+                trend_lbl.configure(wraplength=w)
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
+
+        def _draw_trend():
+            try:
+                trend_cv.delete("all")
+                W = max(trend_cv.winfo_width(), 200)
+                H = max(trend_cv.winfo_height(), 56)
+            except Exception:
+                return
+            t = state.get("trend") or {}
+            items = [x for x in (t.get("items") or t.get("item") or [])
+                     if x.get("rank") is not None]
+            if not items:
+                trend_cv.create_text(
+                    W / 2, H / 2, text="暂无排名走势数据",
+                    fill=AXIS_TXT, font=("Microsoft YaHei", 9))
+                return
+            L, R, T, B = 30, 38, 10, 14
+            ranks = [float(x.get("rank") or 0) for x in items]
+            rmax = max(max(ranks), 2.0)
+            n = len(items)
+
+            def xs(i):
+                return L + (W - L - R) * (0.5 if n == 1 else i / (n - 1))
+
+            def ys(v):
+                return T + (v - 1.0) / max(rmax - 1.0, 1.0) * (H - T - B)
+
+            for k in range(3):
+                yy = T + (H - T - B) * k / 2
+                trend_cv.create_line(L, yy, W - R, yy,
+                                     fill=GRID_C, dash=(2, 3))
+            for v in (1, int(rmax)):
+                trend_cv.create_text(L - 4, ys(v), text=str(v),
+                                     anchor="e", fill=AXIS_TXT,
+                                     font=("Consolas", 7))
+            pts = []
+            for i, it in enumerate(items):
+                pts.extend((xs(i), ys(float(it.get("rank")))))
+            if len(pts) >= 4:
+                trend_cv.create_line(*pts, fill=ACCENT, width=2,
+                                     smooth=True, splinesteps=8)
+            for i, it in enumerate(items):
+                try:
+                    xx, yy = xs(i), ys(float(it.get("rank")))
+                except Exception:
+                    continue
+                trend_cv.create_oval(xx - 2, yy - 2, xx + 2, yy + 2,
+                                     fill=ACCENT, outline="")
+            last = items[-1]
+            trend_cv.create_text(
+                W - R + 4, ys(float(last.get("rank"))),
+                text=f"#{last.get('rank')}", anchor="w",
+                fill=TITLE_TXT, font=("Consolas", 8, "bold"))
+            trend_cv.create_text(
+                L, 4, text=f"{t.get('name') or t.get('thscode') or ''}",
+                anchor="nw", fill=TITLE_TXT,
+                font=("Microsoft YaHei", 8, "bold"))
+            first = str(items[0].get("date") or "")[5:]
+            lastd = str(last.get("date") or "")[5:]
+            trend_cv.create_text(L, H - 2, text=first, anchor="sw",
+                                 fill=AXIS_TXT, font=("Consolas", 7))
+            trend_cv.create_text(W - R, H - 2, text=lastd, anchor="se",
+                                 fill=AXIS_TXT, font=("Consolas", 7))
+
+        def _fill(tv, mapping, thmap, items, sort_state):
+            rows = []
             for it in items or []:
                 th = str(it.get("thscode") or "").upper()
                 code = _fuyao_code_from_thscode(th) or th
@@ -35286,79 +37173,129 @@ class App:
                     chg = "—"
                 tag = ("up",) if (rcn or 0) > 0 else (
                     ("down",) if (rcn or 0) < 0 else ())
-                iid = tv.insert("", "end", values=(
-                    it.get("rank") if it.get("rank") is not None else "-",
-                    it.get("ticker") or code, it.get("name") or "",
-                    it.get("heat") or "-", chg), tags=tag)
-                mapping[iid] = code or th
-                if th:
-                    thmap[iid] = th
+                rows.append(((it.get("rank")
+                              if it.get("rank") is not None else "-",
+                              it.get("ticker") or code[2:],
+                              it.get("name") or "",
+                              it.get("heat") or "-", chg),
+                             code, tag, th))
+            self._tv_fill(tv, rows, mapping, sort_state, None, heads,
+                          aux_map=thmap)
+            if state["sel_th"]:
+                for iid, th in thmap.items():
+                    if th == state["sel_th"]:
+                        try:
+                            tv.selection_set(iid)
+                            tv.see(iid)
+                        except Exception:
+                            pass
+                        break
 
         def render():
             d = state["data"] or {}
-            _fill(tv_hot, hot_map, hot_th,
-                  (d.get("hot") or {}).get("item") or [])
+            _fill(tv_hot, hot_map, hot_th, (d.get("hot") or {}).get("item"),
+                  state["sort_hot"])
             _fill(tv_sky, sky_map, sky_th,
-                  (d.get("skyrocket") or {}).get("item") or [])
+                  (d.get("skyrocket") or {}).get("item"), state["sort_sky"])
             errs = [f"{k}={d.get(k + '_err')}" for k in
                     ("hot", "skyrocket") if d.get(k + "_err")]
             per = "24小时榜" if d.get("period") == "day" else "小时榜"
-            status_var.set(
-                f"{per} · 加载完成 {time.strftime('%H:%M:%S')}"
+            nh = len((d.get("hot") or {}).get("item") or [])
+            ns = len((d.get("skyrocket") or {}).get("item") or [])
+            stat_var.set(
+                f"{per} · 热股 {nh} / 飙升 {ns} · 更新 {time.strftime('%H:%M:%S')}"
                 + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
+            _draw_trend()
 
-        def _trend_from(tv, thmap):
+        def _trend_from(tv, thmap, nm_map):
             sel = tv.selection()
-            if not sel:
+            th = thmap.get(sel[0]) if sel else None
+            if not th or th == state["sel_th"]:
                 return
-            th = thmap.get(sel[0])
-            if not th:
-                return
-            trend_gen[0] += 1
-            g = trend_gen[0]
-            trend_var.set(f"查询 {th} 近20日热榜排名走势…")
-
-            def done(res, err):
-                if g != trend_gen[0]:
-                    return
+            state["sel_th"] = th
+            state["sel_name"] = nm_map.get(th) or th
+            other = tv_sky if tv is tv_hot else tv_hot
+            try:
+                if other.selection():
+                    other.selection_remove(*other.selection())
+            except Exception:
+                pass
+            if state.get("sel_job"):
                 try:
-                    if not win.winfo_exists():
-                        return
+                    self.root.after_cancel(state["sel_job"])
                 except Exception:
-                    return
-                if err or not res:
-                    trend_var.set(f"排名走势获取失败: {str(err)[:120]}")
-                    return
-                if res.get("error"):
-                    trend_var.set("排名走势获取失败: "
-                                  + str(res.get("error"))[:120])
-                    return
-                items = res.get("item") or []
-                if not items:
-                    trend_var.set(f"{res.get('thscode') or th} "
-                                  "近20日无热榜排名记录")
-                    return
-                parts = [f"{str(x.get('date') or '')[5:]}:{x.get('rank')}"
-                         for x in items[-14:]]
-                trend_var.set(
-                    f"{res.get('thscode') or th} 近20日热榜排名（日期:名次） "
-                    + "  ".join(parts))
-            self._run_bg(lambda: fetch_fuyao_hot_rank_trend(th, 20), done)
+                    pass
+            state["trend_gen"] += 1
+            g = state["trend_gen"]
 
-        tv_hot.bind("<<TreeviewSelect>>", lambda e: _trend_from(tv_hot, hot_th))
-        tv_sky.bind("<<TreeviewSelect>>", lambda e: _trend_from(tv_sky, sky_th))
+            def _go():
+                state["sel_job"] = None
+                if g != state["trend_gen"]:
+                    return
+                cached = state["trends"].get(th)
+                if cached is not None:
+                    state["trend"] = {"thscode": th, "item": cached,
+                                      "name": state["sel_name"]}
+                    trend_var.set(
+                        f"{state['sel_name']}（{th}）近20日热榜排名："
+                        f"最新 #{cached[-1].get('rank') if cached else '-'}"
+                        if cached else
+                        f"{state['sel_name']}（{th}）近20日无热榜排名记录")
+                    _draw_trend()
+                    return
+                trend_var.set(f"查询 {th} 近20日热榜排名走势…")
 
-        def refresh(auto=False):
+                def done(res, err):
+                    if g != state["trend_gen"]:
+                        return
+                    try:
+                        if not win.winfo_exists():
+                            return
+                    except Exception:
+                        return
+                    if err or not res or res.get("error"):
+                        trend_var.set("排名走势获取失败: "
+                                      + str(err or (res or {}).get("error"))[:120])
+                        return
+                    items = res.get("item") or []
+                    state["trends"][th] = items
+                    state["trend"] = {"thscode": th, "item": items,
+                                      "name": state["sel_name"]}
+                    if not items:
+                        trend_var.set(f"{th} 近20日无热榜排名记录")
+                    else:
+                        parts = [f"{str(x.get('date') or '')[5:]}:{x.get('rank')}"
+                                 for x in items[-7:]]
+                        trend_var.set(
+                            f"{state['sel_name']}（{th}）近20日排名 "
+                            f"最新 #{items[-1].get('rank')} · "
+                            + "  ".join(parts))
+                    _draw_trend()
+                self._run_bg(lambda: fetch_fuyao_hot_rank_trend(th, 20), done)
+
+            state["sel_job"] = self.root.after(130, _go)
+
+        def _nm_map(d):
+            out = {}
+            for key in ("hot", "skyrocket"):
+                for it in ((d.get(key) or {}).get("item") or []):
+                    th = str(it.get("thscode") or "").upper()
+                    if th:
+                        out[th] = it.get("name") or ""
+            return out
+
+        def refresh(auto=False, force=False):
             if state["busy"]:
                 return
-            if auto and state["loaded"] and time.time() - state["ts"] < 60:
+            if auto and not force and state["loaded"] \
+                    and time.time() - state["ts"] < 60:
                 return
             if not _fuyao_ready():
-                status_var.set(self._fy_not_ready_msg())
+                stat_var.set(self._fy_not_ready_msg())
                 return
             per = "hour" if per_var.get() == "小时榜" else "day"
             state["busy"] = True
-            status_var.set("加载中…")
+            stat_var.set("加载中…")
 
             def done(data, err):
                 state["busy"] = False
@@ -35368,60 +37305,95 @@ class App:
                 except Exception:
                     return
                 if err:
-                    status_var.set(f"加载失败: {str(err)[:160]}")
+                    stat_var.set(f"加载失败: {str(err)[:160]}")
                     return
                 state.update(data=data, loaded=True, ts=time.time())
+                state["_names"] = _nm_map(data)
                 render()
+
             self._run_bg(lambda: fetch_fuyao_hot_radar(per, 30), done)
 
-        cb.bind("<<ComboboxSelected>>", lambda e: refresh(True))
+        def _period_changed(_e=None):
+            state["sort_hot"] = state["sort_sky"] = None
+            refresh(force=True)
+
+        def _bind_hot(_e=None):
+            _trend_from(tv_hot, hot_th, state.get("_names") or {})
+
+        def _bind_sky(_e=None):
+            _trend_from(tv_sky, sky_th, state.get("_names") or {})
+
+        def _sort_hot(_e=None):
+            state["sort_hot"] = {"col": "a", "rev": False}
+
+        cb.bind("<<ComboboxSelected>>", _period_changed)
+        tv_hot.bind("<<TreeviewSelect>>", _bind_hot)
+        tv_sky.bind("<<TreeviewSelect>>", _bind_sky)
+        self._tv_sort_bind(tv_hot, state, lambda: render())
+        # 独立排序状态：拦截列头命令改写到 sort_hot/sort_sky
+        def _bind_sort(tv, key):
+            for col in tv["columns"]:
+                def _cmd(c=col):
+                    st = state.get(key)
+                    if st and st.get("col") == c:
+                        state[key] = {"col": c, "rev": not st.get("rev")}
+                    else:
+                        state[key] = {"col": c, "rev": False}
+                    render()
+                tv.heading(col, command=_cmd)
+        _bind_sort(tv_hot, "sort_hot")
+        _bind_sort(tv_sky, "sort_sky")
+        trend_cv.bind("<Configure>", lambda e: _draw_trend())
         return refresh
 
     def _build_fy_dragon_tab(self, parent, win):
         top = ttk.Frame(parent)
-        top.pack(fill="x", pady=(0, 4))
+        top.pack(fill="x", pady=(0, 3))
         ttk.Label(top, text="榜单").pack(side="left")
         bt_var = tk.StringVar(value="全部")
         cb = ttk.Combobox(top, textvariable=bt_var, width=8,
                           state="readonly", values=("全部", "机构榜", "游资榜"))
-        cb.pack(side="left", padx=(4, 10))
-        ttk.Button(top, text="刷新", command=lambda: refresh(True)
-                   ).pack(side="left")
-        status_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
-        ttk.Label(top, textvariable=status_var, foreground=AXIS_TXT
-                  ).pack(side="left", padx=(10, 0))
+        cb.pack(side="left", padx=(4, 8))
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: refresh(force=True)).pack(side="left")
+        stat_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
+        stat_lbl = ttk.Label(parent, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=560,
+                             justify="left")
+        stat_lbl.pack(fill="x", pady=(0, 2))
         body = ttk.Frame(parent)
         body.pack(fill="both", expand=True)
-        specs_s = [("ticker", "代码", 64, "w"), ("name", "名称", 78, "w"),
-                   ("chg", "涨跌%", 56, "e"),
-                   ("net", "净买入", 78, "e"),
-                   ("rate", "净占比", 54, "e"),
-                   ("org", "机构净买", 78, "e"),
-                   ("hm", "游资净买", 78, "e"),
-                   ("days", "区间", 44, "center"),
-                   ("reason", "上榜原因 / 概念", 210, "w")]
-        frame_s, tv_s = self._fy_table(body, specs_s, height=16)
-        specs_h = [("name", "游资", 96, "w"),
-                   ("buy", "净买入", 88, "e"),
-                   ("stocks", "关联股票", 430, "w")]
-        frame_h, tv_h = self._fy_table(body, specs_h, height=16)
+        specs_s = [("a", "代码", 50, "w"), ("b", "名称", 62, "w"),
+                   ("c", "涨跌%", 48, "e"), ("d", "净买入", 62, "e"),
+                   ("e", "净占比", 44, "e"), ("f", "机构净买", 62, "e"),
+                   ("g", "游资净买", 62, "e"), ("h", "区间", 34, "center"),
+                   ("i", "上榜原因 / 概念", 150, "w")]
+        frame_s, tv_s = self._fy_table(body, specs_s, height=15)
+        specs_h = [("a", "游资", 82, "w"), ("b", "净买入", 78, "e"),
+                   ("c", "关联股票", 360, "w")]
+        frame_h, tv_h = self._fy_table(body, specs_h, height=15)
         code_map = {}
         self._fy_bind_open(tv_s, win, code_map)
-        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0}
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "sort": None}
+
+        def _fit_wrap(_e=None):
+            try:
+                stat_lbl.configure(wraplength=max(260, parent.winfo_width() - 16))
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
 
         def show_stock(is_stock):
-            if is_stock:
-                try:
+            try:
+                if is_stock:
                     frame_h.pack_forget()
-                except Exception:
-                    pass
-                frame_s.pack(fill="both", expand=True)
-            else:
-                try:
+                    frame_s.pack(fill="both", expand=True)
+                else:
                     frame_s.pack_forget()
-                except Exception:
-                    pass
-                frame_h.pack(fill="both", expand=True)
+                    frame_h.pack(fill="both", expand=True)
+            except Exception:
+                pass
 
         def _pct(v, mult=True):
             if v is None:
@@ -35435,29 +37407,31 @@ class App:
         def render():
             d = state["data"] or {}
             bt = d.get("board_type") or "all"
-            tv_s.delete(*tv_s.get_children())
-            tv_h.delete(*tv_h.get_children())
-            code_map.clear()
+            base_s = {k: t for k, t, _w, _a in specs_s}
+            base_h = {k: t for k, t, _w, _a in specs_h}
             if bt == "hot_money":
                 show_stock(False)
                 items = d.get("hot_money_items") or []
+                rows = []
                 for it in items:
-                    rows = it.get("rows") or []
+                    rec = it.get("rows") or []
                     names = "、".join(
                         f"{r.get('name') or r.get('ticker') or ''}"
-                        f"({r.get('ticker') or ''})" for r in rows[:12])
-                    if len(rows) > 12:
-                        names += f" …+{len(rows) - 12}"
-                    tv_h.insert("", "end", values=(
-                        it.get("name") or "-",
-                        _fuyao_fmt_money(it.get("buying")), names or "-"))
-                if not items:
-                    tv_h.insert("", "end", values=("暂无数据", "", ""),
-                                tags=("dim",))
+                        f"({r.get('ticker') or ''})" for r in rec[:12])
+                    if len(rec) > 12:
+                        names += f" …+{len(rec) - 12}"
+                    rows.append(((it.get("name") or "-",
+                                  _fuyao_fmt_money(it.get("buying")),
+                                  names or "-"), "", ()))
+                if not rows:
+                    rows.append((("暂无数据", "", ""), "", ("dim",)))
+                self._tv_fill(tv_h, rows, None, state.get("sort"),
+                              ["a", "b", "c"], base_h)
                 cnt = f"{len(items)} 游资 / {d.get('stock_count', '-')} 股"
             else:
                 show_stock(True)
                 items = d.get("stock_items") or []
+                rows = []
                 for it in items:
                     th = str(it.get("thscode") or "")
                     code = _fuyao_code_from_thscode(th) or th
@@ -35478,36 +37452,40 @@ class App:
                     if cl:
                         reasons.append("概念:" + ",".join(cl[:4]))
                     rd = it.get("range_days")
-                    iid = tv_s.insert("", "end", values=(
-                        it.get("ticker") or code, it.get("name") or "",
-                        _pct(chg),
-                        _fuyao_fmt_money(it.get("net_value")),
-                        _pct(it.get("net_rate")),
-                        _fuyao_fmt_money(it.get("org_net_value")),
-                        _fuyao_fmt_money(it.get("hot_money_net_value")),
-                        f"{rd}日" if rd else "-",
-                        "；".join(reasons) or "-"), tags=tag)
-                    code_map[iid] = code or th
-                if not items:
-                    tv_s.insert("", "end", values=("暂无数据",) + ("",) * 8,
-                                tags=("dim",))
+                    rows.append(((it.get("ticker") or code[2:],
+                                  it.get("name") or "",
+                                  _pct(chg),
+                                  _fuyao_fmt_money(it.get("net_value")),
+                                  _pct(it.get("net_rate")),
+                                  _fuyao_fmt_money(it.get("org_net_value")),
+                                  _fuyao_fmt_money(
+                                      it.get("hot_money_net_value")),
+                                  f"{rd}日" if rd else "-",
+                                  "；".join(reasons) or "-"),
+                                 code, tag))
+                if not rows:
+                    rows.append((("暂无数据",) + ("",) * 8, "", ("dim",)))
+                self._tv_fill(tv_s, rows, code_map, state.get("sort"),
+                              ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+                              base_s)
                 cnt = f"股票 {d.get('stock_count', '-')} 只"
-            status_var.set(
+            stat_var.set(
                 f"{d.get('trade_date') or '-'} · {bt_var.get()} · {cnt}"
-                f" · 记录 {d.get('count', '-')} · {time.strftime('%H:%M:%S')}")
+                f" · 记录 {d.get('count', '-')} · 更新 {time.strftime('%H:%M:%S')}")
 
-        def refresh(auto=False):
+        def refresh(auto=False, force=False):
             if state["busy"]:
                 return
-            if auto and state["loaded"] and time.time() - state["ts"] < 60:
+            if auto and not force and state["loaded"] \
+                    and time.time() - state["ts"] < 60:
                 return
             if not _fuyao_ready():
-                status_var.set(self._fy_not_ready_msg())
+                stat_var.set(self._fy_not_ready_msg())
                 return
             bt = {"全部": "all", "机构榜": "org",
                   "游资榜": "hot_money"}.get(bt_var.get(), "all")
             state["busy"] = True
-            status_var.set("加载中…")
+            stat_var.set("加载中…")
 
             def done(data, err):
                 state["busy"] = False
@@ -35517,42 +37495,70 @@ class App:
                 except Exception:
                     return
                 if err:
-                    status_var.set(f"加载失败: {str(err)[:160]}")
+                    stat_var.set(f"加载失败: {str(err)[:160]}")
                     return
                 state.update(data=data, loaded=True, ts=time.time())
                 render()
+
             self._run_bg(lambda: fetch_fuyao_dragon_tiger(bt), done)
 
-        cb.bind("<<ComboboxSelected>>", lambda e: refresh(True))
+        def _board_changed(_e=None):
+            state["sort"] = None
+            refresh(force=True)
+
+        cb.bind("<<ComboboxSelected>>", _board_changed)
+        self._tv_sort_bind(tv_s, state, render)
+        for _col in tv_h["columns"]:
+            def _cmdh(c=_col):
+                st = state.get("sort")
+                if st and st.get("col") == c:
+                    state["sort"] = {"col": c, "rev": not st.get("rev")}
+                else:
+                    state["sort"] = {"col": c, "rev": False}
+                render()
+            tv_h.heading(_col, command=_cmdh)
         return refresh
 
     def _build_fy_anomaly_tab(self, parent, win):
         top = ttk.Frame(parent)
-        top.pack(fill="x", pady=(0, 4))
-        ttk.Button(top, text="刷新", command=lambda: refresh(True)
-                   ).pack(side="left")
-        status_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
-        ttk.Label(top, textvariable=status_var, foreground=AXIS_TXT
-                  ).pack(side="left", padx=(10, 0))
-        specs_w = [("code", "代码", 64, "w"), ("name", "名称", 78, "w"),
-                   ("px", "现价", 56, "e"), ("chg", "涨跌%", 56, "e"),
-                   ("tag", "异动标签", 92, "w"),
-                   ("content", "异动解读", 260, "w"),
-                   ("kw", "关键词", 120, "w")]
-        frame_w, tv_w = self._fy_table(parent, specs_w, height=11)
+        top.pack(fill="x", pady=(0, 3))
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: refresh(force=True)).pack(side="left")
+        only_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="仅看有异动",
+                        variable=only_var, command=lambda: _rerender()
+                        ).pack(side="left", padx=(6, 4))
+        stat_var = tk.StringVar(value="首次打开自动加载 · 数据源 Fuyao")
+        stat_lbl = ttk.Label(top, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=360,
+                             justify="left")
+        stat_lbl.pack(side="left", padx=(4, 0), fill="x", expand=True)
+        specs_w = [("a", "代码", 48, "w"), ("b", "名称", 58, "w"),
+                   ("c", "现价", 48, "e"), ("d", "涨跌%", 52, "e"),
+                   ("e", "异动标签", 80, "w"),
+                   ("f", "异动解读", 170, "w"), ("g", "关键词", 80, "w")]
+        frame_w, tv_w = self._fy_table(parent, specs_w, height=10)
         frame_w.pack(fill="both", expand=True)
         ttk.Label(parent, text="当前严重异动 / 重点监控",
-                  foreground=TITLE_TXT).pack(anchor="w", pady=(6, 2))
-        specs_m = [("code", "代码", 70, "w"), ("name", "名称", 92, "w"),
-                   ("label", "类型", 92, "w"),
-                   ("start", "开始", 80, "center"),
-                   ("end", "结束", 80, "center")]
-        frame_m, tv_m = self._fy_table(parent, specs_m, height=5)
+                  foreground=TITLE_TXT).pack(anchor="w", pady=(4, 2))
+        specs_m = [("a", "代码", 58, "w"), ("b", "名称", 76, "w"),
+                   ("c", "类型", 84, "w"), ("d", "开始", 68, "center"),
+                   ("e", "结束", 68, "center")]
+        frame_m, tv_m = self._fy_table(parent, specs_m, height=4)
         frame_m.pack(fill="x")
         wmap, mmap = {}, {}
         self._fy_bind_open(tv_w, win, wmap)
         self._fy_bind_open(tv_m, win, mmap)
         state = {"data": None, "busy": False, "loaded": False, "ts": 0.0}
+        sw = {"sort": None}
+        sm = {"sort": None}
+
+        def _fit_wrap(_e=None):
+            try:
+                stat_lbl.configure(wraplength=max(180, parent.winfo_width() - 110))
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
 
         def _dstr(ms):
             try:
@@ -35583,13 +37589,16 @@ class App:
                     if k and k not in rec["kw"]:
                         rec["kw"].append(k)
             codes = list(self._watchlists.get("cn") or [])
-            tv_w.delete(*tv_w.get_children())
-            wmap.clear()
+            rows_w = []
             for c in codes:
                 s = str(c).strip().lower()
-                th = _fuyao_thscode(s) or ""
+                th = (_fuyao_thscode(s) or "").upper()
                 q = quotes.get(s) or quotes.get(c) or {}
-                rec = by_th.get(th.upper()) or {}
+                rec = by_th.get(th) or {}
+                has_anom = bool(rec.get("tags") or rec.get("content")
+                                or rec.get("kw"))
+                if only_var.get() and not has_anom:
+                    continue
                 px = q.get("price")
                 try:
                     pxn = float(px) if px is not None else 0.0
@@ -35615,49 +37624,60 @@ class App:
                 kw = "、".join(rec.get("kw") or []) or "-"
                 disp = s[2:] if len(s) == 8 and s[:2] in (
                     "sh", "sz", "bj") else s
-                iid = tv_w.insert("", "end", values=(
-                    disp, q.get("name") or "-",
-                    f"{pxn:.2f}" if pxn > 0 else "-",
-                    f"{chgn:+.2f}%" if (pxn > 0 or chg is not None) else "-",
-                    tags, content, kw), tags=tag)
-                wmap[iid] = th or s
+                rows_w.append(((disp, q.get("name") or "-",
+                                f"{pxn:.2f}" if pxn > 0 else "-",
+                                f"{chgn:+.2f}%" if (pxn > 0 or chg is not None)
+                                else "-", tags, content, kw),
+                               th or s, tag))
+            if not rows_w:
+                rows_w.append((("暂无自选股/符合条件记录",) + ("",) * 6,
+                               "", ("dim",)))
+            self._tv_fill(tv_w, rows_w, wmap, sw.get("sort"),
+                          ["a", "b", "c", "d", "e", "f", "g"],
+                          {k: t for k, t, _w, _a in specs_w})
             mon = (d.get("monitor") or {}).get("item") or []
-            tv_m.delete(*tv_m.get_children())
-            mmap.clear()
+            rows_m = []
             for it in mon:
                 th = str(it.get("thscode") or "").upper()
                 code = _fuyao_code_from_thscode(th) or ""
-                disp = code[2:] if len(code) == 8 else (th.split(".")[0]
-                                                        if th else "-")
-                iid = tv_m.insert("", "end", values=(
-                    disp or "-", it.get("name") or "-",
-                    it.get("monitor_label") or "-",
-                    _dstr(it.get("start_date_ms")),
-                    _dstr(it.get("end_date_ms"))))
-                if code:
-                    mmap[iid] = code
+                disp = code[2:] if len(code) == 8 else (
+                    th.split(".")[0] if th else "-")
+                rows_m.append(((disp or "-", it.get("name") or "-",
+                                it.get("monitor_label") or "-",
+                                _dstr(it.get("start_date_ms")),
+                                _dstr(it.get("end_date_ms"))),
+                               code or th, ()))
+            if not rows_m:
+                rows_m.append((("暂无记录",) + ("",) * 4, "", ("dim",)))
+            self._tv_fill(tv_m, rows_m, mmap, sm.get("sort"),
+                          ["a", "b", "c", "d", "e"],
+                          {k: t for k, t, _w, _a in specs_m})
             errs = [f"{k}={v}" for k, v in
                     (d.get("errors") or {}).items()]
-            status_var.set(
+            stat_var.set(
                 f"自选A股 {len(codes)} 只 · 异动 {len(by_th)} 只"
-                f" · 严重异动/监控 {len(mon)} 条 · "
-                + time.strftime("%H:%M:%S")
+                f" · 监控 {len(mon)} 条 · {time.strftime('%H:%M:%S')}"
                 + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
 
-        def refresh(auto=False):
+        def _rerender():
+            if state["loaded"]:
+                render()
+
+        def refresh(auto=False, force=False):
             if state["busy"]:
                 return
-            if auto and state["loaded"] and time.time() - state["ts"] < 60:
+            if auto and not force and state["loaded"] \
+                    and time.time() - state["ts"] < 60:
                 return
             if not _fuyao_ready():
-                status_var.set(self._fy_not_ready_msg())
+                stat_var.set(self._fy_not_ready_msg()[:120])
                 return
             codes = list(self._watchlists.get("cn") or [])
             if not codes:
-                status_var.set("自选池（A股）为空：请先在左侧添加自选股后刷新")
+                stat_var.set("自选池（A股）为空：请先在左侧添加自选股后刷新")
                 return
             state["busy"] = True
-            status_var.set("加载中…")
+            stat_var.set("加载中…")
 
             def done(data, err):
                 state["busy"] = False
@@ -35667,42 +37687,1693 @@ class App:
                 except Exception:
                     return
                 if err:
-                    status_var.set(f"加载失败: {str(err)[:160]}")
+                    stat_var.set(f"加载失败: {str(err)[:140]}")
                     return
                 state.update(data=data, loaded=True, ts=time.time())
                 render()
+
             self._run_bg(lambda: fetch_fuyao_watchlist_anomaly(codes), done)
+
+        self._tv_sort_bind(tv_w, sw, render)
+        self._tv_sort_bind(tv_m, sm, render)
+        return refresh
+
+    # ---------- v7.5.86：行情图表式大图标签页（热力图 / 行业强度 / 多股同屏） ----------
+
+    def _build_heatmap_page(self, parent, win, compact=False, allow_big=False):
+        """行情图表式矩形树图热力图（右侧栏紧凑版 / 工具窗大图标签页共用）。
+
+        周期：当日=Fuyao 全市场实时快照（或缺省时 5/20 本地日K）；5日/20日=
+        本地全市场日K完整截面。行业外层矩形按总市值，内层个股按市值，
+        红涨绿跌；单击行业名下钻、双击个股切主界面分析。"""
+        period_var = tk.StringVar(value="day")
+        scope_var = tk.StringVar(value="all")
+        status_var = tk.StringVar(value="当日走 Fuyao 实时快照 · 5/20日走本地日K")
+        hover_var = tk.StringVar(
+            value="悬停查看明细 · 单击行业名下钻 · 双击个股主界面分析")
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "key": None, "focus": None, "tiles": {}, "gen": 0,
+                 "resize_job": None}
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 3))
+        if compact:
+            ttk.Label(top, text="周期").pack(side="left")
+        self._pill_group(top, period_var,
+                         (("当日", "day"), ("5日", "5d"), ("20日", "20d")),
+                         lambda v: load(False), compact=compact)
+        ttk.Separator(top, orient="vertical").pack(side="left", fill="y",
+                                                   padx=(4 if compact else 6))
+        if compact:
+            ttk.Label(top, text="范围").pack(side="left")
+        self._pill_group(top, scope_var,
+                         (("全市场", "all"), ("自选", "watch")),
+                         lambda v: load(False), compact=compact)
+        ttk.Button(top, text="刷新", width=4,
+                   command=lambda: load(True)).pack(side="left", padx=(6, 1))
+        if allow_big:
+            ttk.Button(top, text="大图", width=4,
+                       command=lambda: self._open_tools_chart("热力图")
+                       ).pack(side="left", padx=1)
+        stat_lbl = ttk.Label(parent, textvariable=status_var,
+                             foreground=AXIS_TXT,
+                             wraplength=(520 if compact else 900),
+                             justify="left")
+        stat_lbl.pack(fill="x")
+        cards = {}
+        if not compact:
+            cf = tk.Frame(parent, bg=PANEL_BG)
+            cf.pack(fill="x", pady=(3, 3))
+            for key, title in (("ud", "上涨 / 下跌"), ("avg", "平均涨跌"),
+                               ("med", "中位涨跌"), ("amt", "成交额"),
+                               ("n", "样本")):
+                cell = tk.Frame(cf, bg=PANEL_BG)
+                cell.pack(side="left", fill="x", expand=True, padx=(0, 1))
+                tk.Label(cell, text=title, bg=PANEL_BG, fg=AXIS_TXT,
+                         font=("Microsoft YaHei", 8), anchor="w").pack(
+                             fill="x", padx=8, pady=(3, 0))
+                vv = tk.Label(cell, text="-", bg=PANEL_BG, fg=FG_MAIN,
+                              font=("Consolas", 12, "bold"), anchor="w")
+                vv.pack(fill="x", padx=8, pady=(0, 3))
+                cards[key] = vv
+        leg_row = tk.Frame(parent, bg=BG)
+        leg_row.pack(fill="x", pady=(1, 2))
+        hint_lbl = tk.Label(
+            leg_row,
+            text=("红涨绿跌 · 面积=市值 · 单击行业名下钻 · 双击个股分析"
+                  if not compact else
+                  "红涨绿跌 · 单击行业名下钻 · 双击个股分析"),
+            bg=BG, fg=AXIS_TXT, font=("Microsoft YaHei", 8), anchor="w")
+        hint_lbl.pack(side="left", fill="x", expand=True, padx=2)
+        back_btn = ttk.Button(leg_row, text="← 全部行业", width=10,
+                              command=lambda: _set_focus(None))
+        leg_cv = tk.Canvas(leg_row, width=226, height=14, bg=BG,
+                           highlightthickness=0, bd=0)
+        leg_cv.pack(side="right")
+        cv = tk.Canvas(parent, bg=BG, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        foot = tk.Label(parent, textvariable=hover_var, bg=DARK_BG,
+                        fg=TITLE_TXT, anchor="w", font=("Consolas", 8),
+                        padx=4, pady=2)
+        foot.pack(fill="x")
+
+        def _fit_wrap(_e=None):
+            try:
+                stat_lbl.configure(wraplength=max(260, parent.winfo_width() - 20))
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
+
+        def _draw_legend(period):
+            try:
+                leg_cv.delete("all")
+            except Exception:
+                return
+            cap = {"day": 10.0, "5d": 18.0, "20d": 35.0}.get(period, 10.0)
+            x0, x1, y0, y1 = 30, 196, 2, 12
+            n = 42
+            for i in range(n):
+                chg = (i / (n - 1) * 2.0 - 1.0) * cap
+                col, _ = _heat_color(chg, period)
+                leg_cv.create_rectangle(
+                    x0 + i * (x1 - x0) / n, y0,
+                    x0 + (i + 1) * (x1 - x0) / n + 0.6, y1,
+                    fill=col, outline="")
+            leg_cv.create_text(26, 7, text=f"-{int(cap)}%", anchor="e",
+                               fill=DOWN, font=("Consolas", 7))
+            leg_cv.create_text(200, 7, text=f"+{int(cap)}%", anchor="w",
+                               fill=UP, font=("Consolas", 7))
+
+        def _update_cards(d):
+            if compact or not cards:
+                return
+            sm = (d or {}).get("summary") or {}
+            up_n = int(sm.get("up") or 0)
+            dn_n = int(sm.get("down") or 0)
+            cards["ud"].configure(text=f"{up_n} / {dn_n}", fg=UP)
+            try:
+                avg = float(sm.get("avg") or 0.0)
+            except (TypeError, ValueError):
+                avg = 0.0
+            try:
+                med = float(sm.get("median") or 0.0)
+            except (TypeError, ValueError):
+                med = 0.0
+            cards["avg"].configure(text=f"{avg:+.2f}%",
+                                   fg=(UP if avg >= 0 else DOWN))
+            cards["med"].configure(text=f"{med:+.2f}%",
+                                   fg=(UP if med >= 0 else DOWN))
+            amt = sm.get("turnover")
+            cards["amt"].configure(text=(_fmt_big(amt) if amt else "—"))
+            cards["n"].configure(text=f"{int(sm.get('n') or 0)} 只")
+
+        def _show_msg(msg):
+            state["tiles"] = {}
+            try:
+                cv.delete("all")
+                W = max(cv.winfo_width(), 200)
+                H = max(cv.winfo_height(), 160)
+            except Exception:
+                return
+            cv.create_text(W / 2, H / 2, text=msg, fill=AXIS_TXT,
+                           width=max(160, W - 30), justify="center",
+                           font=("Microsoft YaHei", 10))
+
+        def _sync_back():
+            try:
+                if state.get("focus"):
+                    back_btn.pack(side="left", padx=(0, 4),
+                                  before=hint_lbl)
+                else:
+                    back_btn.pack_forget()
+            except Exception:
+                pass
+
+        def _set_focus(name):
+            state["focus"] = name
+            _sync_back()
+            hover_var.set("悬停查看明细 · 单击行业名下钻 · 双击个股主界面分析"
+                          if not name else
+                          f"已下钻：{name} · 单击 ← 全部行业 返回")
+            _draw()
+
+        def _pick(x, y):
+            try:
+                ids = cv.find_overlapping(x, y, x, y)
+            except Exception:
+                return None
+            for iid in reversed(ids):
+                meta = state["tiles"].get(iid)
+                if meta:
+                    return meta
+            return None
+
+        def _draw_sector(sec, x, y, w, h, is_focus, period):
+            if w < 1 or h < 1:
+                return
+            try:
+                chg_cap = float(sec.get("chg_cap") or 0.0)
+            except (TypeError, ValueError):
+                chg_cap = 0.0
+            fill0, _tcol0 = _heat_color(chg_cap, period)
+            try:
+                outer = cv.create_rectangle(x, y, x + w, y + h, fill=fill0,
+                                            outline=BG, width=1)
+                smeta = {"kind": "sector", "name": sec["name"], "sec": sec}
+                state["tiles"][outer] = smeta
+            except Exception:
+                return
+            hdr_h = 0.0
+            min_header = 24 if is_focus else 20
+            if w >= 42 and h >= min_header:
+                hdr_h = 15.0 if compact else 17.0
+                fillh = _blend_hex(
+                    fill0,
+                    "#000000" if not _is_light_theme() else "#ffffff", 0.22)
+                try:
+                    rid = cv.create_rectangle(x, y, x + w, y + hdr_h,
+                                              fill=fillh, outline=BG)
+                    state["tiles"][rid] = smeta
+                    maxc = max(2, int((w - 8) / (9.0 if compact else 12.0)))
+                    label = f"{sec['name']} · {chg_cap:+.1f}%"
+                    txt = label if len(label) <= maxc else (
+                        sec["name"][:max(1, maxc - 1)] + "…")
+                    tid = cv.create_text(
+                        x + 4, y + hdr_h / 2, text=txt, anchor="w",
+                        fill=_contrast_text(fillh),
+                        font=("Microsoft YaHei", 7 if compact else 8,
+                              "bold"))
+                    state["tiles"][tid] = smeta
+                except Exception:
+                    pass
+            if hdr_h <= 0 and w < 30:
+                return
+            ix = x + 1
+            iy = y + (hdr_h + 1 if hdr_h else 1)
+            iw = w - 2
+            ih = h - (hdr_h + 2 if hdr_h else 2)
+            if iw < 2 or ih < 2:
+                return
+            stocks = sec.get("items") or []
+            max_n = 25 if is_focus else (5 if compact else 10)
+            sel = stocks[:max_n]
+            if not sel:
+                return
+            if iw * ih < 40 and not is_focus:
+                return
+            nodes = []
+            for s in sel:
+                try:
+                    wgt = float(s.get("mktcap") or 0.0)
+                except (TypeError, ValueError):
+                    wgt = 0.0
+                nodes.append((s, max(wgt, 1.0)))
+            rects = _squarify(nodes, ix, iy, iw, ih)
+            for s, sx, sy, sw, sh in rects:
+                if sw < 1 or sh < 1:
+                    continue
+                try:
+                    chg = float(s.get("chg") or 0.0)
+                except (TypeError, ValueError):
+                    chg = 0.0
+                col, tcol = _heat_color(chg, period)
+                try:
+                    rid = cv.create_rectangle(sx, sy, sx + sw, sy + sh,
+                                              fill=col, outline=BG, width=1)
+                    state["tiles"][rid] = {
+                        "kind": "stock", "code": s["code"],
+                        "name": s.get("name") or s["code"], "chg": chg,
+                        "price": float(s.get("price") or 0.0),
+                        "mktcap": float(s.get("mktcap") or 0.0),
+                        "turnover": s.get("turnover"),
+                        "industry": s.get("industry") or sec["name"],
+                        "sector": sec["name"]}
+                except Exception:
+                    continue
+                if sw >= 26 and sh >= 15:
+                    fsize = 7 if (compact or sw < 68) else 8
+                    nchar = max(1, int((sw - 4) / (fsize + 0.8)))
+                    nm = str(s.get("name") or s["code"])
+                    if len(nm) > nchar:
+                        nm = nm[:max(1, nchar - 1)] + "…"
+                    chgtxt = f"{chg:+.1f}%"
+                    try:
+                        if sh >= 32 and sw >= 44:
+                            cv.create_text(sx + sw / 2, sy + sh / 2 - 6,
+                                           text=nm, fill=tcol,
+                                           font=("Microsoft YaHei", fsize,
+                                                 "bold"))
+                            cv.create_text(sx + sw / 2, sy + sh / 2 + 7,
+                                           text=chgtxt, fill=tcol,
+                                           font=("Consolas",
+                                                 max(7, fsize - 1), "bold"))
+                        elif sw >= 70 and sh >= 18:
+                            label = nm + " " + chgtxt
+                            if len(label) > nchar + 7:
+                                label = nm
+                            cv.create_text(sx + sw / 2, sy + sh / 2,
+                                           text=label, fill=tcol,
+                                           font=("Microsoft YaHei", fsize,
+                                                 "bold"))
+                        else:
+                            cv.create_text(sx + sw / 2, sy + sh / 2,
+                                           text=nm, fill=tcol,
+                                           font=("Microsoft YaHei", fsize))
+                    except Exception:
+                        pass
+
+        def _draw():
+            try:
+                if not cv.winfo_exists():
+                    return
+            except Exception:
+                return
+            W = max(cv.winfo_width(), 220)
+            H = max(cv.winfo_height(), 160)
+            state["tiles"] = {}
+            try:
+                cv.delete("all")
+            except Exception:
+                return
+            res = state.get("data")
+            if not res:
+                msg = ("加载中…" if state["busy"] else
+                       "选择周期/范围加载 · 当日全市场需配置 Fuyao Key")
+                cv.create_text(W / 2, H / 2, text=msg, fill=AXIS_TXT,
+                               width=max(160, W - 30), justify="center",
+                               font=("Microsoft YaHei", 10))
+                return
+            period = res.get("period") or "day"
+            sectors = res.get("sectors") or []
+            focus = state.get("focus")
+            names = {g.get("name") for g in sectors}
+            if focus and focus not in names:
+                state["focus"] = focus = None
+                _sync_back()
+            pad = 3
+            if focus:
+                sec = next((g for g in sectors if g.get("name") == focus),
+                           None)
+                if sec:
+                    _draw_sector(sec, pad, pad, W - 2 * pad, H - 2 * pad,
+                                 True, period)
+                    return
+            nodes = []
+            for g in sectors:
+                try:
+                    cap = float(g.get("mktcap") or 0.0)
+                except (TypeError, ValueError):
+                    cap = 0.0
+                if cap <= 0:
+                    cap = max(1.0, float(g.get("count") or 1)) * 1e9
+                nodes.append((g.get("name"), cap))
+            rects = _squarify(nodes, pad, pad, W - 2 * pad, H - 2 * pad)
+            sec_map = {g.get("name"): g for g in sectors}
+            for name, rx, ry, rw, rh in rects:
+                sec = sec_map.get(name)
+                if sec and rw > 0.5 and rh > 0.5:
+                    _draw_sector(sec, rx, ry, rw, rh, False, period)
+
+        def _motion(e):
+            meta = _pick(e.x, e.y)
+            try:
+                cv.configure(cursor="hand2" if meta else "")
+            except Exception:
+                pass
+            if not meta:
+                hover_var.set("悬停查看明细 · 单击行业名下钻 · 双击个股主界面分析")
+                return
+            if meta["kind"] == "stock":
+                to = meta.get("turnover")
+                txt = (f"{meta['name']}({meta['code']})  {meta['chg']:+.2f}%  "
+                       f"价 {meta['price']:.2f}  市值 {_fmt_big(meta['mktcap'])}"
+                       f"  行业 {meta['sector']}")
+                if to is not None:
+                    txt += f"  成交额 {_fmt_big(to)}"
+                hover_var.set(txt)
+            else:
+                sec = meta.get("sec") or {}
+                hover_var.set(
+                    f"行业 {meta['name']} · {sec.get('count', 0)}只 · 等权 "
+                    f"{float(sec.get('chg_eq') or 0):+.2f}% / 市值加权 "
+                    f"{float(sec.get('chg_cap') or 0):+.2f}% · 涨"
+                    f"{sec.get('up', 0)}/跌{sec.get('down', 0)} · 总市值 "
+                    f"{_fmt_big(sec.get('mktcap'))} · 单击下钻")
+
+        def _click(e):
+            meta = _pick(e.x, e.y)
+            if meta and meta.get("kind") == "sector":
+                _set_focus(meta.get("name"))
+
+        def _dbl(e):
+            meta = _pick(e.x, e.y)
+            if meta and meta.get("kind") == "stock":
+                self._open_code_in_main(meta.get("code"), win)
+
+        def _leave(_e=None):
+            try:
+                cv.configure(cursor="")
+            except Exception:
+                pass
+            hover_var.set("悬停查看明细 · 单击行业名下钻 · 双击个股主界面分析")
+
+        def _schedule(_e=None):
+            job = state.get("resize_job")
+            if job:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+            state["resize_job"] = self.root.after(
+                80, lambda: (state.__setitem__("resize_job", None), _draw()))
+
+        cv.bind("<Configure>", _schedule)
+        cv.bind("<Motion>", _motion)
+        cv.bind("<Leave>", _leave)
+        cv.bind("<Button-1>", _click)
+        cv.bind("<Double-Button-1>", _dbl)
+
+        def load(force=False):
+            period = period_var.get()
+            scope = scope_var.get()
+            key = (period, scope)
+            ttl = 30.0 if period == "day" else 120.0
+            if not force and state["loaded"] and state["key"] == key \
+                    and time.time() - state["ts"] < ttl:
+                return
+            codes = list(self._watchlists.get("cn") or []) \
+                if scope == "watch" else None
+            if period == "day" and not _fuyao_ready():
+                msg = self._fy_not_ready_msg()
+                status_var.set(msg)
+                if not state["loaded"] or state["key"] != key:
+                    state["data"] = None
+                    _show_msg("未配置 Fuyao API Key\n当日热力图需实时快照；5日/20日走本地日K（无需 Key）")
+                return
+            if scope == "watch" and not codes:
+                status_var.set("自选池（A股）为空：先在左侧添加自选股")
+                if not state["loaded"] or state["key"] != key:
+                    state["data"] = None
+                    _show_msg("自选池（A股）为空\n请先在主界面左侧添加自选股")
+                return
+            state["gen"] += 1
+            g = state["gen"]
+            state["busy"] = True
+            status_var.set("加载中…")
+
+            def done(res, err):
+                if g != state["gen"]:
+                    return
+                state["busy"] = False
+                try:
+                    if not cv.winfo_exists():
+                        return
+                    if win is not None and win is not self.root \
+                            and not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if err:
+                    status_var.set(f"加载失败: {str(err)[:160]}")
+                    if not state["loaded"] or state["key"] != key:
+                        state["data"] = None
+                        _show_msg(f"加载失败\n{str(err)[:140]}")
+                    return
+                state.update(data=res, loaded=True, ts=time.time(), key=key)
+                sm = res.get("summary") or {}
+                tag = "自选" if res.get("scope") == "watch" else "全市场"
+                status_var.set(
+                    f"{tag} · {res.get('date')} · {res.get('source')} · "
+                    f"{sm.get('n', 0)}只 · 涨{sm.get('up', 0)}/跌"
+                    f"{sm.get('down', 0)} · 更新 {time.strftime('%H:%M:%S')}")
+                _update_cards(res)
+                _draw_legend(res.get("period") or "day")
+                _sync_back()
+                _draw()
+
+            self._run_bg(
+                lambda: fetch_fuyao_heatmap(period, codes, force=force),
+                done)
+
+        def _scope_changed(*_a):
+            state["focus"] = None
+            _sync_back()
+
+        def refresh(auto=False):
+            load(False)
+
+        _scope_changed()
+        return refresh
+
+    def _build_strength_page(self, parent, win):
+        """行业强度作战矩阵（Fuyao 最佳实践 09）：气泡散点 + 20日热力带
+        + 行业相对走势 + 成分股明细，全本地全市场日K等权口径。"""
+        heads_det = {"a": "代码", "b": "名称", "c": "涨跌%", "d": "5日%",
+                     "e": "20日%", "f": "市值"}
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "sel": None, "bubbles": [], "tree_rows": [],
+                 "heat_geom": None, "jobs": {}, "gen": 0, "sort": None}
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 2))
+        tk.Label(top, text="行业强度作战矩阵", bg=DARK_BG, fg=TITLE_TXT,
+                 font=("Microsoft YaHei", 12, "bold")).pack(side="left")
+        ttk.Label(top, text="20日相对等权基准超额（%）× 5日强度变化（pp）"
+                            " · 气泡=行业总市值 · 热力带=横截面 z-score",
+                  foreground=AXIS_TXT).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="刷新", width=5,
+                   command=lambda: load(True)).pack(side="right")
+        stat_var = tk.StringVar(
+            value="首次打开自动加载 · 本地全市场日K（行业等权）")
+        stat_lbl = ttk.Label(parent, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=900,
+                             justify="left")
+        stat_lbl.pack(fill="x")
+        cards = {}
+        cf = tk.Frame(parent, bg=PANEL_BG)
+        cf.pack(fill="x", pady=(3, 4))
+        for key, title in (("strong", "强势行业"), ("rising", "上升行业"),
+                           ("breadth", "市场宽度"), ("top3", "Top3 市值占比")):
+            cell = tk.Frame(cf, bg=PANEL_BG)
+            cell.pack(side="left", fill="x", expand=True, padx=(0, 1))
+            tk.Label(cell, text=title, bg=PANEL_BG, fg=AXIS_TXT,
+                     font=("Microsoft YaHei", 8), anchor="w").pack(
+                         fill="x", padx=8, pady=(3, 0))
+            vv = tk.Label(cell, text="-", bg=PANEL_BG, fg=FG_MAIN,
+                          font=("Consolas", 12, "bold"), anchor="w")
+            vv.pack(fill="x", padx=8, pady=(0, 3))
+            cards[key] = vv
+        heat_frame = tk.Frame(parent, bg=PANEL_BG)
+        heat_frame.pack(side="bottom", fill="x", pady=(5, 0))
+        hh = tk.Frame(heat_frame, bg=PANEL_BG)
+        hh.pack(fill="x")
+        tk.Label(hh, text="近20交易日行业强度热力带（z-score · 点击行联动）",
+                 bg=PANEL_BG, fg=TITLE_TXT,
+                 font=("Microsoft YaHei", 9, "bold")).pack(side="left",
+                                                            padx=4, pady=2)
+        heat_cv = tk.Canvas(heat_frame, height=188, bg=BG,
+                            highlightthickness=0, bd=0)
+        heat_cv.pack(fill="x", expand=True)
+        body = tk.Frame(parent, bg=BG)
+        body.pack(fill="both", expand=True)
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        left = tk.Frame(body, bg=BG)
+        left.grid(row=0, column=0, sticky="nsew")
+        bub_cv = tk.Canvas(left, bg=BG, highlightthickness=0, bd=0)
+        bub_cv.pack(fill="both", expand=True)
+        hover_var = tk.StringVar(
+            value="悬停气泡看行业指标 · 点击选择 → 热力带/右侧成分联动 · 双击成分股分析")
+        tk.Label(left, textvariable=hover_var, bg=DARK_BG, fg=TITLE_TXT,
+                 anchor="w", font=("Consolas", 8), padx=4, pady=2).pack(
+                     fill="x")
+        right = tk.Frame(body, bg=PANEL_BG, width=356)
+        right.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        right.grid_propagate(False)
+        right.grid_rowconfigure(5, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+        sel_title = tk.Label(right, text="—", bg=PANEL_BG, fg=TITLE_TXT,
+                             font=("Microsoft YaHei", 12, "bold"),
+                             anchor="w")
+        sel_title.grid(row=0, column=0, sticky="ew", padx=8, pady=(5, 0))
+        sel_desc = tk.Label(
+            right, text="选择行业查看强度、相对走势与成分股（非指数贡献）",
+            bg=PANEL_BG, fg=AXIS_TXT, font=("Microsoft YaHei", 8),
+            anchor="w", justify="left", wraplength=336)
+        sel_desc.grid(row=1, column=0, sticky="ew", padx=8, pady=(1, 2))
+        spark_cv = tk.Canvas(right, height=104, bg=PANEL_BG,
+                             highlightthickness=0, bd=0)
+        spark_cv.grid(row=2, column=0, sticky="ew", padx=4, pady=(2, 2))
+        tk.Label(right, text="当前成分股（按市值；仅今日涨跌，非指数贡献）",
+                 bg=PANEL_BG, fg=TITLE_TXT,
+                 font=("Microsoft YaHei", 8), anchor="w").grid(
+                     row=3, column=0, sticky="ew", padx=8, pady=(2, 1))
+        det_frame, det_tv = self._fy_table(
+            right, [("a", "代码", 48, "w"), ("b", "名称", 60, "w"),
+                    ("c", "涨跌%", 50, "e"), ("d", "5日%", 48, "e"),
+                    ("e", "20日%", 52, "e"), ("f", "市值", 62, "e")],
+            height=9)
+        det_frame.grid(row=5, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        det_map = {}
+        self._fy_bind_open(det_tv, win, det_map)
+
+        def _fit_wrap(_e=None):
+            try:
+                stat_lbl.configure(wraplength=max(300, parent.winfo_width() - 20))
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
+
+        def _fp(v):
+            if v is None:
+                return "-"
+            try:
+                return f"{float(v):+.1f}%"
+            except (TypeError, ValueError):
+                return "-"
+
+        def _find_ind(name):
+            for it in (state.get("data") or {}).get("industries") or []:
+                if it.get("name") == name:
+                    return it
+            return None
+
+        def _draw_spark(row):
+            try:
+                spark_cv.delete("all")
+                W = max(spark_cv.winfo_width(), 260)
+                H = max(spark_cv.winfo_height(), 96)
+            except Exception:
+                return
+            if not row:
+                spark_cv.create_text(W / 2, H / 2, text="选择行业查看相对走势",
+                                     fill=AXIS_TXT, font=("Microsoft YaHei", 9))
+                return
+            a = [float(x) for x in (row.get("curve") or []) if x is not None]
+            b = [float(x) for x in
+                 ((state.get("data") or {}).get("market") or {}).get("curve")
+                 or [] if x is not None]
+            if len(a) < 2:
+                spark_cv.create_text(W / 2, H / 2, text="数据不足",
+                                     fill=AXIS_TXT, font=("Microsoft YaHei", 9))
+                return
+            L, R, T, B = 34, 8, 16, 14
+            n = max(len(a), len(b))
+            lo = min(min(a), min(b) if b else min(a))
+            hi = max(max(a), max(b) if b else max(a))
+            pad = max((hi - lo) * 0.08, 0.5)
+            lo, hi = lo - pad, hi + pad
+
+            def xs(i):
+                return L + (W - L - R) * (i / max(n - 1, 1))
+
+            def ys(v):
+                return T + (hi - v) / max(hi - lo, 1e-6) * (H - T - B)
+
+            for k in range(3):
+                v = lo + (hi - lo) * k / 2
+                yy = ys(v)
+                spark_cv.create_line(L, yy, W - R, yy, fill=GRID_C,
+                                     dash=(2, 3))
+                spark_cv.create_text(L - 3, yy, text=f"{v:.1f}", anchor="e",
+                                     fill=AXIS_TXT, font=("Consolas", 7))
+            if len(b) >= 2:
+                pts = []
+                for i, v in enumerate(b):
+                    pts.extend((xs(i), ys(v)))
+                spark_cv.create_line(*pts, fill=AXIS_TXT, width=1, dash=(4, 2))
+            pts = []
+            for i, v in enumerate(a):
+                pts.extend((xs(i), ys(v)))
+            col = UP if a[-1] >= (b[-1] if b else a[0]) else DOWN
+            spark_cv.create_line(*pts, fill=col, width=2, joinstyle="round")
+            spark_cv.create_oval(xs(len(a) - 1) - 2, ys(a[-1]) - 2,
+                                 xs(len(a) - 1) + 2, ys(a[-1]) + 2,
+                                 fill=col, outline="")
+            spark_cv.create_text(L, 2, text=f"行业 {row.get('name', '')} "
+                                 f"(归一化 100)",
+                                 anchor="nw", fill=col,
+                                 font=("Microsoft YaHei", 7, "bold"))
+            if b:
+                spark_cv.create_text(W - R, 2, text=f"基准 {b[-1]:.1f}",
+                                     anchor="ne", fill=AXIS_TXT,
+                                     font=("Consolas", 7))
+            spark_cv.create_text(W - R, H - 2,
+                                 text=f"末值 {a[-1]:.1f}",
+                                 anchor="se", fill=TITLE_TXT,
+                                 font=("Consolas", 7))
+
+        def _select(name, redraw=True):
+            state["sel"] = name
+            row = _find_ind(name)
+            if not row:
+                return
+            sel_title.configure(text=f"{row.get('name')} · #{row.get('rank', '-')}")
+            breadth = row.get("breadth")
+            try:
+                bt = f"{float(breadth):.0f}%"
+            except (TypeError, ValueError):
+                bt = "-"
+            sel_desc.configure(text=(
+                f"强度 {row.get('strength', 0):.1f} · 20日 {_fp(row.get('ret20'))}"
+                f"（超额 {float(row.get('excess20') or 0):+.1f}pp）· 5日 "
+                f"{_fp(row.get('ret5'))}（变化 {float(row.get('accel') or 0):+.1f}pp）"
+                f" · 宽度 {bt} · {row.get('count', 0)}只"))
+            _draw_spark(row)
+            rows = []
+            for s in row.get("stocks") or []:
+                try:
+                    chg = float(s.get("chg") or 0.0)
+                except (TypeError, ValueError):
+                    chg = 0.0
+                tag = ("up",) if chg > 0 else (("down",) if chg < 0 else ())
+                code = str(s.get("code") or "")
+                rows.append(((code[2:] if len(code) == 8 else code,
+                              s.get("name") or "", f"{chg:+.2f}%",
+                              _fp(s.get("ret5")), _fp(s.get("ret20")),
+                              _fmt_big(s.get("mktcap"))), code, tag))
+            if not rows:
+                rows.append((("暂无成分股数据", "", "", "", "", ""), "",
+                             ("dim",)))
+            self._tv_fill(det_tv, rows, det_map, state.get("sort"),
+                          ["a", "b", "c", "d", "e", "f"], heads_det)
+            if redraw:
+                _draw_bubble()
+                _draw_heat()
+
+        def _draw_bubble():
+            try:
+                if not bub_cv.winfo_exists():
+                    return
+                bub_cv.delete("all")
+                W = max(bub_cv.winfo_width(), 320)
+                H = max(bub_cv.winfo_height(), 220)
+            except Exception:
+                return
+            state.setdefault("_bubble_boxes", []).clear()
+            state["bubbles"] = []
+            d = state.get("data")
+            if not d:
+                bub_cv.create_text(W / 2, H / 2,
+                                   text="加载中…" if state["busy"] else "点击刷新加载",
+                                   fill=AXIS_TXT, font=("Microsoft YaHei", 10))
+                return
+            inds = [x for x in (d.get("industries") or [])
+                    if x.get("name") != "未分类"]
+            if not inds:
+                bub_cv.create_text(W / 2, H / 2, text="暂无行业数据",
+                                   fill=AXIS_TXT, font=("Microsoft YaHei", 10))
+                return
+            L, R, T, B = 54, 16, 22, 28
+            pw, ph = max(20, W - L - R), max(20, H - T - B)
+
+            def fv(x, k):
+                try:
+                    return float(x.get(k) or 0.0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            xmax = max(5.0, max(abs(fv(x, "excess20")) for x in inds) * 1.18)
+            ymax = max(5.0, max(abs(fv(x, "accel")) for x in inds) * 1.18)
+
+            def X(v):
+                return L + (v + xmax) / (2 * xmax) * pw
+
+            def Y(v):
+                return T + (ymax - v) / (2 * ymax) * ph
+
+            for k in (-1.0, -0.5, 0.0, 0.5, 1.0):
+                xx = X(k * xmax)
+                yy = Y(k * ymax)
+                col = GUIDE_C if abs(k) < 1e-9 else GRID_C
+                bub_cv.create_line(xx, T, xx, T + ph, fill=col,
+                                   dash=(2, 3) if abs(k) > 1e-9 else ())
+                bub_cv.create_line(L, yy, L + pw, yy, fill=col,
+                                   dash=(2, 3) if abs(k) > 1e-9 else ())
+                if abs(k) > 1e-9:
+                    bub_cv.create_text(xx, T + ph + 4,
+                                       text=f"{k * xmax:+.0f}%", anchor="n",
+                                       fill=AXIS_TXT, font=("Consolas", 7))
+                    bub_cv.create_text(L - 4, yy, text=f"{k * ymax:+.0f}",
+                                       anchor="e", fill=AXIS_TXT,
+                                       font=("Consolas", 7))
+            bub_cv.create_text(L + pw / 2, H - 3,
+                               text="20日相对等权基准超额（%）",
+                               anchor="s", fill=AXIS_TXT,
+                               font=("Microsoft YaHei", 8))
+            bub_cv.create_text(4, 4, text="5日强度变化（pp）", anchor="nw",
+                               fill=AXIS_TXT, font=("Microsoft YaHei", 8))
+            maxcap = max((fv(x, "mktcap") for x in inds), default=0.0)
+            sel = state.get("sel")
+            for it in sorted(inds, key=lambda x: fv(x, "strength")):
+                xv, yv = fv(it, "excess20"), fv(it, "accel")
+                cap = max(fv(it, "mktcap"), 0.0)
+                r = (4.0 + 15.0 * math.sqrt(cap / maxcap)
+                     if maxcap > 0 else 6.0)
+                r = max(4.0, min(19.0, r))
+                xx, yy = X(xv), Y(yv)
+                if xv > 0 and yv >= 0:
+                    col = UP
+                elif xv <= 0 and yv >= 0:
+                    col = ACCENT
+                elif xv > 0 and yv < 0:
+                    col = DOWN
+                else:
+                    col = AXIS_TXT
+                is_sel = it.get("name") == sel
+                bub_cv.create_oval(xx - r, yy - r, xx + r, yy + r,
+                                   fill=col,
+                                   outline=(TITLE_TXT if is_sel else ""),
+                                   width=(2 if is_sel else 1))
+                state["bubbles"].append((xx, yy, r, it))
+                if (int(it.get("rank") or 99) <= 10 or is_sel or r >= 11):
+                    label = str(it.get("name") or "")[:8]
+                    tw = len(label) * 8 + 6
+                    tx = xx + r + 3
+                    if tx + tw > W - R:
+                        tx = xx - r - 3
+                        anchor = "e"
+                    else:
+                        anchor = "w"
+                    # 标签防重叠：与已放标签相交时跳过（选中项强制显示）
+                    lbx = tx - (tw if anchor == "e" else 0)
+                    box = (lbx, yy - 7, lbx + tw, yy + 7)
+                    placed = state.setdefault("_bubble_boxes", [])
+                    if not is_sel and any(
+                            not (box[2] < b[0] or box[0] > b[2]
+                                 or box[3] < b[1] or box[1] > b[3])
+                            for b in placed):
+                        continue
+                    placed.append(box)
+                    if is_sel:
+                        bub_cv.create_rectangle(
+                            lbx - 2, yy - 8, lbx + tw + 2, yy + 8,
+                            fill=PANEL_BG, outline=ACCENT)
+                    bub_cv.create_text(tx, yy, text=label, anchor=anchor,
+                                       fill=(TITLE_TXT if is_sel else AXIS_TXT),
+                                       font=("Microsoft YaHei", 8,
+                                             "bold" if is_sel else "normal"))
+            bub_cv.create_text(L + pw - 2, T + 2, text="主线延续", anchor="ne",
+                               fill=UP, font=("Microsoft YaHei", 8, "bold"))
+            bub_cv.create_text(L + 2, T + 2, text="弱势修复", anchor="nw",
+                               fill=ACCENT,
+                               font=("Microsoft YaHei", 8, "bold"))
+            bub_cv.create_text(L + pw - 2, T + ph - 2, text="高位退潮",
+                               anchor="se", fill=DOWN,
+                               font=("Microsoft YaHei", 8, "bold"))
+            bub_cv.create_text(L + 2, T + ph - 2, text="同步走弱",
+                               anchor="sw", fill=AXIS_TXT,
+                               font=("Microsoft YaHei", 8, "bold"))
+
+        def _heat_geom():
+            try:
+                W = max(heat_cv.winfo_width(), 320)
+                H = max(heat_cv.winfo_height(), 100)
+            except Exception:
+                W, H = 600, 188
+            d = state.get("data") or {}
+            inds = [x for x in (d.get("industries") or [])
+                    if x.get("name") != "未分类"]
+            top = inds[:16]
+            sel = state.get("sel")
+            if sel and sel not in {x.get("name") for x in top}:
+                extra = [x for x in inds if x.get("name") == sel][:1]
+                top = top + extra
+            L, R, T, B = 96, 6, 16, 4
+            return W, H, L, R, T, B, top, d
+
+        def _draw_heat():
+            try:
+                if not heat_cv.winfo_exists():
+                    return
+                heat_cv.delete("all")
+            except Exception:
+                return
+            W, H, L, R, T, B, top, d = _heat_geom()
+            state["heat_geom"] = None
+            if not d or not top:
+                heat_cv.create_text(W / 2, H / 2,
+                                    text="加载后显示近20日行业热力带",
+                                    fill=AXIS_TXT,
+                                    font=("Microsoft YaHei", 9))
+                return
+            dates = d.get("heat_dates") or []
+            nd = len(dates) or 20
+            N = len(top)
+            cw = max(1.0, (W - L - R) / max(1, nd))
+            rh = max(1.0, (H - T - B) / max(1, N))
+            for j, dstr in enumerate(dates):
+                if j == 0 or j == nd - 1 or j % 5 == 0:
+                    heat_cv.create_text(L + (j + 0.5) * cw, T - 2,
+                                        text=str(dstr)[5:], anchor="s",
+                                        fill=AXIS_TXT,
+                                        font=("Consolas", 7))
+            sel = state.get("sel")
+            for i, it in enumerate(top):
+                y = T + i * rh
+                is_sel = it.get("name") == sel
+                heat_cv.create_text(L - 4, y + rh / 2,
+                                    text=str(it.get("name"))[:9],
+                                    anchor="e",
+                                    fill=(TITLE_TXT if is_sel else AXIS_TXT),
+                                    font=("Microsoft YaHei", 7,
+                                          "bold" if is_sel else "normal"))
+                zs = it.get("heat") or []
+                for j in range(nd):
+                    z = zs[j] if j < len(zs) else None
+                    x = L + j * cw
+                    if z is None:
+                        fill, tcol, txt = BG, AXIS_TXT, ""
+                    else:
+                        fill, tcol = _heat_z_color(z)
+                        txt = (f"{z:+.1f}" if (cw >= 25 and rh >= 12)
+                               else "")
+                    try:
+                        heat_cv.create_rectangle(
+                            x + 0.5, y + 0.5, x + cw - 0.5, y + rh - 0.5,
+                            fill=fill, outline=BG)
+                    except Exception:
+                        continue
+                    if txt:
+                        heat_cv.create_text(x + cw / 2, y + rh / 2,
+                                            text=txt, fill=tcol,
+                                            font=("Consolas", 7))
+                if is_sel:
+                    heat_cv.create_rectangle(L, y, L + nd * cw, y + rh,
+                                             outline=ACCENT, width=2)
+            state["heat_geom"] = {"T": T, "B": B, "L": L, "R": R, "N": N,
+                                  "nd": nd, "cw": cw, "rh": rh,
+                                  "rows": top}
+
+        def _bubble_motion(e):
+            best, bd = None, 1e9
+            for xx, yy, r, it in state.get("bubbles") or []:
+                dd = math.hypot(e.x - xx, e.y - yy)
+                if dd <= r + 3 and dd < bd:
+                    best, bd = it, dd
+            if not best:
+                hover_var.set("悬停气泡看行业指标 · 点击选择 → 热力带/右侧成分联动 · 双击成分股分析")
+                return
+            try:
+                btxt = (f"{float(best.get('breadth')):.0f}%"
+                        if best.get("breadth") is not None else "-")
+            except (TypeError, ValueError):
+                btxt = "-"
+            hover_var.set(
+                f"{best.get('name')} · 强度 {float(best.get('strength') or 0):.1f}"
+                f" · 20日 {_fp(best.get('ret20'))}（超额 "
+                f"{float(best.get('excess20') or 0):+.1f}pp）· 5日变化 "
+                f"{float(best.get('accel') or 0):+.1f}pp · 宽度 {btxt} · "
+                f"市值 {_fmt_big(best.get('mktcap'))}")
+
+        def _bubble_click(e):
+            best, bd = None, 1e9
+            for xx, yy, r, it in state.get("bubbles") or []:
+                dd = math.hypot(e.x - xx, e.y - yy)
+                if dd <= r + 4 and dd < bd:
+                    best, bd = it, dd
+            if best:
+                _select(best.get("name"))
+
+        def _bubble_leave(_e=None):
+            hover_var.set("悬停气泡看行业指标 · 点击选择 → 热力带/右侧成分联动 · 双击成分股分析")
+
+        def _heat_click(e):
+            g = state.get("heat_geom")
+            if not g:
+                return
+            if not (g["L"] <= e.x <= g["L"] + g["nd"] * g["cw"]):
+                return
+            i = int((e.y - g["T"]) / max(g["rh"], 1e-6))
+            if 0 <= i < len(g["rows"]):
+                _select(g["rows"][i].get("name"))
+
+        def _schedule(key, fn):
+            jobs = state["jobs"]
+            old = jobs.get(key)
+            if old:
+                try:
+                    self.root.after_cancel(old)
+                except Exception:
+                    pass
+
+            def run():
+                jobs.pop(key, None)
+                fn()
+            jobs[key] = self.root.after(80, run)
+
+        def _refresh_detail_only():
+            _select(state.get("sel"), redraw=False)
+
+        self._tv_sort_bind(det_tv, state, _refresh_detail_only)
+        bub_cv.bind("<Motion>", _bubble_motion)
+        bub_cv.bind("<Leave>", _bubble_leave)
+        bub_cv.bind("<Button-1>", _bubble_click)
+        bub_cv.bind("<Configure>", lambda e: _schedule("bubble", _draw_bubble))
+        heat_cv.bind("<Configure>", lambda e: _schedule("heat", _draw_heat))
+        heat_cv.bind("<Button-1>", _heat_click)
+
+        def load(force=False):
+            if state["busy"]:
+                return
+            if not force and state["loaded"] \
+                    and time.time() - state["ts"] < 120.0:
+                return
+            state["busy"] = True
+            state["gen"] += 1
+            g = state["gen"]
+            stat_var.set("加载中…（本地全市场日K 30 个交易日）")
+
+            def done(data, err):
+                if g != state["gen"]:
+                    return
+                state["busy"] = False
+                try:
+                    if not win.winfo_exists():
+                        return
+                    if not bub_cv.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if err:
+                    stat_var.set(f"加载失败: {str(err)[:160]}")
+                    if not state["loaded"]:
+                        _draw_bubble()
+                        _draw_heat()
+                    return
+                state.update(data=data, loaded=True, ts=time.time())
+                inds = data.get("industries") or []
+                strong = sum(1 for x in inds
+                             if float(x.get("excess20") or 0) > 0)
+                rising = sum(1 for x in inds
+                             if float(x.get("accel") or 0) > 0)
+                mkt = data.get("market") or {}
+                cards["strong"].configure(text=f"{strong} / {len(inds)}")
+                cards["rising"].configure(text=str(rising), fg=UP)
+                br = mkt.get("breadth")
+                cards["breadth"].configure(
+                    text=(f"{float(br):.1f}%" if br is not None else "—"))
+                t3 = mkt.get("top3_share")
+                cards["top3"].configure(
+                    text=(f"{float(t3):.1f}%" if t3 is not None else "—"))
+                stat_var.set(
+                    f"数据截至 {data.get('date')} · {data.get('source')} · "
+                    f"{len(inds)} 个行业 · 样本 {mkt.get('n', 0)} 只 · "
+                    f"更新 {time.strftime('%H:%M:%S')} · 非投资建议")
+                names = {x.get("name") for x in inds}
+                if state.get("sel") not in names:
+                    state["sel"] = inds[0].get("name") if inds else None
+                if state.get("sel"):
+                    _select(state["sel"])
+                else:
+                    _draw_bubble()
+                    _draw_heat()
+
+            self._run_bg(lambda: fetch_industry_strength(force=force), done)
+
+        def refresh(auto=False):
+            load(False)
 
         return refresh
 
-    def open_tools(self):
-        res_ok = bool(self.res)
-        # 非模态（v6.5.2 热修①）：工具窗与主窗口可同时用；旧窗先销毁防堆叠
+    def _build_multichart_page(self, parent, win):
+        """行情软件式多股同屏大图标签页。
+
+        1/2/4 屏自选A股日K + MA5/20 + 成交量；滚轮缩放、悬停十字光标/
+        OHLC读数、单击选中、双击或「主图打开」切主界面分析。"""
+        state = {"data": None, "busy": False, "loaded": False, "ts": 0.0,
+                 "count": 4, "offset": 0, "zoom": 60, "sel": 0,
+                 "geom": [], "gen": 0, "resize_job": None, "key": None}
+        count_var = tk.StringVar(value="4")
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 2))
+        tk.Label(top, text="多股同屏对比", bg=DARK_BG,
+                 fg=TITLE_TXT, font=("Microsoft YaHei", 12, "bold")).pack(
+                     side="left")
+        ttk.Label(top, text="数量").pack(side="left", padx=(8, 0))
+        self._pill_group(top, count_var,
+                         (("1大图", "1"), ("2屏", "2"), ("4屏", "4")),
+                         lambda v: _set_count(v))
+        ttk.Button(top, text="◀", width=2,
+                   command=lambda: _page(-1)).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="▶", width=2,
+                   command=lambda: _page(1)).pack(side="left", padx=1)
+        ttk.Button(top, text="主图打开",
+                   command=lambda: _open_selected()).pack(side="left",
+                                                           padx=(6, 0))
+        ttk.Button(top, text="刷新", width=4,
+                   command=lambda: load(True)).pack(side="left", padx=(4, 0))
+        stat_var = tk.StringVar(
+            value="自选A股多股同屏 · 首次打开自动加载本地日K")
+        stat_lbl = ttk.Label(parent, textvariable=stat_var,
+                             foreground=AXIS_TXT, wraplength=900,
+                             justify="left")
+        stat_lbl.pack(fill="x")
+        cv = tk.Canvas(parent, bg=BG, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        hover_var = tk.StringVar(
+            value="滚轮缩放小图 · 悬停看 OHLC 十字光标 · 单击选中 · 双击/主图打开")
+        tk.Label(parent, textvariable=hover_var, bg=DARK_BG, fg=TITLE_TXT,
+                 anchor="w", font=("Consolas", 8), padx=4, pady=2).pack(
+                     fill="x")
+
+        def _fit_wrap(_e=None):
+            try:
+                stat_lbl.configure(wraplength=max(300, parent.winfo_width() - 20))
+            except Exception:
+                pass
+        parent.bind("<Configure>", _fit_wrap, add="+")
+
+        def _safe_codes():
+            out = []
+            for c in self._watchlists.get("cn") or []:
+                try:
+                    full = normalize_code(c)
+                except Exception:
+                    continue
+                if full[:2] in ("sh", "sz", "bj") and full not in out:
+                    out.append(full)
+            return out
+
+        def _window():
+            watch = _safe_codes()
+            try:
+                count = max(1, min(4, int(state.get("count") or 4)))
+            except (TypeError, ValueError):
+                count = 4
+            total = len(watch)
+            if total <= 0:
+                return watch, [], "all"
+            max_off = max(0, total - count)
+            if state.get("offset", 0) > max_off:
+                state["offset"] = 0
+            off = max(0, min(int(state.get("offset") or 0), max_off))
+            return watch, watch[off:off + count], "page"
+
+        def _sma(vals, n):
+            out = [None] * len(vals)
+            s = 0.0
+            for i, v in enumerate(vals):
+                s += v
+                if i >= n:
+                    s -= vals[i - n]
+                if i >= n - 1:
+                    out[i] = s / n
+            return out
+
+        def _hit(e):
+            for g in state.get("geom") or []:
+                if (g["x"] <= e.x <= g["x"] + g["w"]
+                        and g["y"] <= e.y <= g["y"] + g["h"]):
+                    return g
+            return None
+
+        def _readout(g, idx):
+            bars = g["bars"]
+            if not (0 <= idx < len(bars)):
+                return
+            b = bars[idx]
+            try:
+                o = float(b.get("open") or 0)
+                h = float(b.get("high") or 0)
+                l = float(b.get("low") or 0)
+                c = float(b.get("close") or 0)
+                v = float(b.get("vol") or 0)
+            except (TypeError, ValueError):
+                return
+            prev = 0.0
+            if idx > 0:
+                try:
+                    prev = float(bars[idx - 1].get("close") or 0)
+                except (TypeError, ValueError):
+                    prev = 0.0
+            chg = ((c / prev - 1) * 100) if prev > 0 else 0.0
+            hover_var.set(
+                f"{g['code']} {g['name']}  {b.get('date')}  开{o:.2f} "
+                f"高{h:.2f} 低{l:.2f} 收{c:.2f} ({chg:+.2f}%)  "
+                f"量{v:.0f}  共{len(bars)}根")
+
+        def _draw():
+            try:
+                if not cv.winfo_exists():
+                    return
+                cv.delete("all")
+            except Exception:
+                return
+            state["geom"] = []
+            W = max(cv.winfo_width(), 360)
+            H = max(cv.winfo_height(), 220)
+            d = state.get("data")
+            if not d:
+                cv.create_text(
+                    W / 2, H / 2,
+                    text=("加载中…" if state["busy"] else
+                          "选择 1/2/4 屏查看自选多股同屏（工具窗大图标签页）"),
+                    fill=AXIS_TXT, font=("Microsoft YaHei", 10))
+                return
+            codes = d.get("codes") or []
+            quotes = d.get("quotes") or {}
+            series = d.get("series") or {}
+            if not codes:
+                cv.create_text(W / 2, H / 2, text="自选池（A股）为空",
+                               fill=AXIS_TXT, font=("Microsoft YaHei", 10))
+                return
+            n = len(codes)
+            cols = 1 if n == 1 else 2
+            rows_n = 1 if n <= 2 else 2
+            gap = 4
+            tw = (W - gap * (cols + 1)) / cols
+            th = (H - gap * (rows_n + 1)) / rows_n
+            for i, code in enumerate(codes):
+                r, c = divmod(i, cols)
+                x = gap + c * (tw + gap)
+                y = gap + r * (th + gap)
+                is_sel = i == int(state.get("sel") or 0)
+                q = quotes.get(code) or {}
+                sd = series.get(code) or {}
+                info = sd.get("info") or {}
+                name = info.get("name") or q.get("name") or code
+                try:
+                    cv.create_rectangle(
+                        x, y, x + tw, y + th, fill=PANEL_BG,
+                        outline=(ACCENT if is_sel else BORDER),
+                        width=(2 if is_sel else 1))
+                    cv.create_rectangle(x + 1, y + 1, x + tw - 1, y + 21,
+                                        fill=FIELD_BG, outline="")
+                except Exception:
+                    continue
+                cv.create_text(x + 6, y + 11, anchor="w",
+                               text=f"{code[2:]} {name}"[:24],
+                               fill=TITLE_TXT,
+                               font=("Microsoft YaHei", 9, "bold"))
+                bars_all = sd.get("rows") or []
+                try:
+                    zoom = int(state.get("zoom") or 60)
+                except (TypeError, ValueError):
+                    zoom = 60
+                rows = bars_all[-zoom:] if len(bars_all) > zoom else bars_all
+                if not bars_all:
+                    msg = sd.get("err") or "无日K数据"
+                    cv.create_text(x + tw / 2, y + th / 2, text=str(msg)[:60],
+                                   fill=AXIS_TXT, width=max(80, tw - 20),
+                                   justify="center",
+                                   font=("Microsoft YaHei", 9))
+                    cv.create_text(x + 6, y + 34, text=code, anchor="w",
+                                   fill=AXIS_TXT, font=("Consolas", 8))
+                    continue
+                try:
+                    closes = [float(b.get("close") or 0) for b in bars_all]
+                except (TypeError, ValueError):
+                    closes = []
+                ma5 = _sma(closes, 5) if closes else []
+                ma20 = _sma(closes, 20) if closes else []
+                off = max(0, len(bars_all) - len(rows))
+                ma5s = ma5[off:off + len(rows)]
+                ma20s = ma20[off:off + len(rows)]
+                try:
+                    last_px = float(q.get("price") or rows[-1].get("close")
+                                    or 0.0)
+                    prev_px = float(
+                        q.get("prev_close")
+                        or (bars_all[-2].get("close")
+                            if len(bars_all) >= 2 else last_px))
+                except (TypeError, ValueError):
+                    last_px = prev_px = 0.0
+                if q.get("chg") is not None:
+                    try:
+                        chg = float(q.get("chg"))
+                    except (TypeError, ValueError):
+                        chg = 0.0
+                else:
+                    chg = ((last_px / prev_px - 1) * 100
+                           if prev_px > 0 else 0.0)
+                ccol = UP if chg >= 0 else DOWN
+                cv.create_text(x + tw - 6, y + 11, anchor="e",
+                               text=f"{last_px:.2f}  {chg:+.2f}%",
+                               fill=ccol,
+                               font=("Consolas", 8, "bold"))
+                px0, px1 = x + 50, x + tw - 8
+                py0, py1 = y + 38, y + th - 18
+                if px1 - px0 < 40 or py1 - py0 < 50:
+                    continue
+                vh = max(16.0, min(64.0, (py1 - py0) * 0.16))
+                vol_y1 = py1
+                vol_y0 = py1 - vh
+                price_y1 = vol_y0 - 4
+                if price_y1 - py0 < 22:
+                    price_y1 = py1
+                    vol_y0 = vol_y1 = py1
+                highs, lows = [], []
+                for b in rows:
+                    try:
+                        highs.append(float(b.get("high") or b.get("close")
+                                           or 0.0))
+                        lows.append(float(b.get("low") or b.get("close")
+                                          or 0.0))
+                    except (TypeError, ValueError):
+                        pass
+                for arr in (ma5s, ma20s):
+                    vals = [v for v in arr if v is not None]
+                    if vals:
+                        highs.append(max(vals))
+                        lows.append(min(vals))
+                if not highs or not lows:
+                    continue
+                hi, lo = max(highs), min(lows)
+                pad = max((hi - lo) * 0.05, abs(hi) * 0.001, 0.01)
+                hi, lo = hi + pad, lo - pad
+                ymap = (lambda v, hi=hi, lo=lo, py0=py0,
+                        price_y1=price_y1:
+                        price_y1 - (v - lo) / max(hi - lo, 1e-9)
+                        * (price_y1 - py0))
+                bw = (px1 - px0) / max(1, len(rows))
+                for k in range(4):
+                    frac = k / 3.0
+                    yy = py0 + (price_y1 - py0) * frac
+                    cv.create_line(px0, yy, px1, yy, fill=GRID_C,
+                                   dash=(2, 3))
+                    pv = hi - (hi - lo) * frac
+                    cv.create_text(px0 - 4, yy, text=f"{pv:.2f}", anchor="e",
+                                   fill=AXIS_TXT, font=("Consolas", 7))
+                if vol_y1 > vol_y0 + 2:
+                    cv.create_line(px0, vol_y0, px1, vol_y0, fill=GRID_C)
+                step = max(1, len(rows) // 4)
+                for j in range(0, len(rows), step):
+                    xx = px0 + (j + 0.5) * bw
+                    cv.create_line(xx, py0, xx, price_y1, fill=GRID_C,
+                                   dash=(2, 3))
+                    cv.create_text(xx, y + th - 7,
+                                   text=str(rows[j].get("date") or "")[5:],
+                                   fill=AXIS_TXT, font=("Consolas", 7))
+                if vol_y1 > vol_y0 + 2:
+                    vols = []
+                    for b in rows:
+                        try:
+                            vols.append(float(b.get("vol") or 0.0))
+                        except (TypeError, ValueError):
+                            vols.append(0.0)
+                    maxv = max(vols) if vols else 0.0
+                    if maxv > 0:
+                        for j, b in enumerate(rows):
+                            v = vols[j]
+                            if v <= 0:
+                                continue
+                            try:
+                                isup = (float(b.get("close") or 0)
+                                        >= float(b.get("open") or 0))
+                            except (TypeError, ValueError):
+                                isup = True
+                            bh = max(1.0, v / maxv * (vol_y1 - vol_y0))
+                            xx = px0 + (j + 0.5) * bw
+                            cv.create_rectangle(
+                                xx - bw * 0.3, vol_y1 - bh,
+                                xx + bw * 0.3, vol_y1,
+                                fill=(UP if isup else DOWN), outline="")
+                xs = []
+                for j, b in enumerate(rows):
+                    xc = px0 + (j + 0.5) * bw
+                    xs.append(xc)
+                    try:
+                        o = float(b.get("open") or 0.0)
+                        hh = float(b.get("high") or 0.0)
+                        ll = float(b.get("low") or 0.0)
+                        cl = float(b.get("close") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    col = UP if cl >= o else DOWN
+                    cv.create_line(xc, ymap(hh), xc, ymap(ll), fill=col)
+                    y1, y2 = ymap(max(o, cl)), ymap(min(o, cl))
+                    if abs(y2 - y1) < 1.0:
+                        y2 = y1 + 1.0
+                    bww = max(1.0, bw * 0.62)
+                    cv.create_rectangle(
+                        xc - bww / 2, min(y1, y2), xc + bww / 2,
+                        max(y1, y2), fill=col, outline=col)
+                for arr, colr in ((ma5s, ma_color(5)),
+                                  (ma20s, ma_color(20))):
+                    pts = []
+                    for j, v in enumerate(arr):
+                        if v is not None and j < len(xs):
+                            pts.extend((xs[j], ymap(v)))
+                    if len(pts) >= 4:
+                        cv.create_line(*pts, fill=colr, width=1)
+                cv.create_text(x + 8, y + 29, text="MA5", anchor="w",
+                               fill=ma_color(5),
+                               font=("Consolas", 7, "bold"))
+                cv.create_text(x + 40, y + 29, text="MA20", anchor="w",
+                               fill=ma_color(20),
+                               font=("Consolas", 7, "bold"))
+                cv.create_text(x + tw - 8, y + 29,
+                               text=f"{len(rows)}根 · 滚轮缩放",
+                               anchor="e", fill=AXIS_TXT,
+                               font=("Consolas", 7))
+                state["geom"].append({
+                    "i": i, "code": code, "name": name, "x": x, "y": y,
+                    "w": tw, "h": th, "px0": px0, "px1": px1, "py0": py0,
+                    "py1": price_y1, "vol_y0": vol_y0, "vol_y1": vol_y1,
+                    "bars": rows, "xs": xs, "bw": bw, "ymin": lo,
+                    "ymax": hi})
+
+        def _motion(e):
+            g = _hit(e)
+            if not g:
+                try:
+                    cv.delete("cross")
+                    cv.configure(cursor="")
+                except Exception:
+                    pass
+                return
+            try:
+                cv.delete("cross")
+                cv.configure(cursor="crosshair")
+            except Exception:
+                return
+            if not (g["px0"] <= e.x <= g["px1"]):
+                return
+            idx = int((e.x - g["px0"]) / max(g["bw"], 1e-9))
+            idx = max(0, min(len(g["bars"]) - 1, idx))
+            xc = g["xs"][idx] if idx < len(g["xs"]) else g["px0"]
+            cv.create_line(xc, g["py0"], xc, g["vol_y1"], fill=CROSS_C,
+                           dash=(4, 3), tags="cross")
+            if g["py0"] <= e.y <= g["py1"]:
+                cv.create_line(g["px0"], e.y, g["px1"], e.y, fill=CROSS_C,
+                               dash=(4, 3), tags="cross")
+                pv = g["ymax"] - ((e.y - g["py0"])
+                                  / max(g["py1"] - g["py0"], 1e-6)
+                                  * (g["ymax"] - g["ymin"]))
+                cv.create_rectangle(g["x"] + 2, e.y - 7, g["px0"] - 2,
+                                    e.y + 7, fill=PANEL_BG,
+                                    outline=CROSS_C, tags="cross")
+                cv.create_text((g["x"] + g["px0"]) / 2, e.y,
+                               text=f"{pv:.2f}", fill=FG_MAIN,
+                               font=("Consolas", 7), tags="cross")
+            dstr = str(g["bars"][idx].get("date") or "")
+            cv.create_rectangle(max(g["px0"], xc - 26),
+                                g["y"] + g["h"] - 14,
+                                min(g["px1"], xc + 26),
+                                g["y"] + g["h"] - 2,
+                                fill=PANEL_BG, outline=CROSS_C,
+                                tags="cross")
+            cv.create_text(xc, g["y"] + g["h"] - 8, text=dstr[5:],
+                           fill=FG_MAIN, font=("Consolas", 7),
+                           tags="cross")
+            try:
+                cv.tag_raise("cross")
+            except Exception:
+                pass
+            _readout(g, idx)
+
+        def _leave(_e=None):
+            try:
+                cv.delete("cross")
+                cv.configure(cursor="")
+            except Exception:
+                pass
+            hover_var.set("滚轮缩放小图 · 悬停看 OHLC 十字光标 · 单击选中 · 双击/主图打开")
+
+        def _click(e):
+            g = _hit(e)
+            if g and g.get("i") != state.get("sel"):
+                state["sel"] = g["i"]
+                _draw()
+
+        def _dbl(e):
+            g = _hit(e)
+            if g:
+                self._open_code_in_main(g.get("code"), win)
+
+        def _wheel(e):
+            g = _hit(e)
+            if not g:
+                return
+            state["sel"] = g.get("i", state.get("sel", 0))
+            delta = getattr(e, "delta", 0)
+            if getattr(e, "num", None) == 4 or delta > 0:
+                dz = -15
+            else:
+                dz = 15
+            state["zoom"] = max(25, min(160, int(state.get("zoom") or 60) + dz))
+            _draw()
+            return "break"
+
+        def _schedule(_e=None):
+            job = state.get("resize_job")
+            if job:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+            state["resize_job"] = self.root.after(
+                90, lambda: (state.__setitem__("resize_job", None), _draw()))
+
+        def _open_selected():
+            d = state.get("data") or {}
+            codes = d.get("codes") or []
+            i = int(state.get("sel") or 0)
+            if 0 <= i < len(codes):
+                self._open_code_in_main(codes[i], win)
+
+        def load(force=False):
+            watch, codes, _mode = _window()
+            if not codes:
+                stat_var.set("自选池（A股）为空：先在主界面左侧添加自选股")
+                state["data"] = None
+                _draw()
+                return
+            key = tuple(codes)
+            if not force and state["loaded"] and state.get("key") == key \
+                    and time.time() - state["ts"] < 60.0:
+                return
+            state["gen"] += 1
+            g = state["gen"]
+            state["busy"] = True
+            stat_var.set("加载中…")
+
+            def worker():
+                q = {}
+                try:
+                    q = fetch_batch_quotes(codes) or {}
+                except Exception:
+                    q = {}
+                out = {}
+
+                def one(c):
+                    try:
+                        rows = get_daily(c, min_bars=80) or []
+                        info = get_stock_info(c) or {}
+                        return {"rows": rows[-220:] if rows else [],
+                                "info": info}
+                    except Exception as e:
+                        try:
+                            info = get_stock_info(c) or {}
+                        except Exception:
+                            info = {}
+                        return {"rows": [], "info": info,
+                                "err": str(e)[:80]}
+                with ThreadPoolExecutor(max_workers=min(4, len(codes))) as ex:
+                    futs = {ex.submit(one, c): c for c in codes}
+                    for fu, c in futs.items():
+                        try:
+                            out[c] = fu.result()
+                        except Exception as e:
+                            out[c] = {"rows": [], "info": {},
+                                      "err": str(e)[:80]}
+                return {"codes": codes, "quotes": q, "series": out}
+
+            def done(data, err):
+                if g != state["gen"]:
+                    return
+                state["busy"] = False
+                try:
+                    if not win.winfo_exists():
+                        return
+                    if not cv.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if err:
+                    stat_var.set(f"加载失败: {str(err)[:160]}")
+                    return
+                state.update(data=data, loaded=True, ts=time.time(),
+                             key=key, sel=min(int(state.get("sel") or 0),
+                                              max(0, len(codes) - 1)))
+                off = int(state.get("offset") or 0)
+                stat_var.set(
+                    f"自选A股 {len(watch)} 只 · 显示 {off + 1}-"
+                    f"{off + len(codes)} · {len(codes)} 图 · 日K · 更新 "
+                    f"{time.strftime('%H:%M:%S')} · 双击小图切主界面分析")
+                _draw()
+
+            self._run_bg(worker, done)
+
+        def _set_count(v):
+            try:
+                state["count"] = max(1, min(4, int(v)))
+            except (TypeError, ValueError):
+                state["count"] = 4
+            state["offset"] = 0
+            state["sel"] = 0
+            load(False)
+
+        def _page(delta):
+            watch, codes, _mode = _window()
+            count = max(1, min(4, int(state.get("count") or 4)))
+            total = len(watch)
+            if total <= count:
+                return
+            max_off = max(0, total - count)
+            new_off = int(state.get("offset") or 0) + delta * count
+            if new_off > max_off:
+                new_off = 0
+            if new_off < 0:
+                new_off = max_off
+            if new_off == state.get("offset"):
+                return
+            state["offset"] = new_off
+            state["sel"] = 0
+            load(False)
+
+        def refresh(auto=False):
+            load(False)
+
+        cv.bind("<Configure>", _schedule)
+        cv.bind("<Motion>", _motion)
+        cv.bind("<Leave>", _leave)
+        cv.bind("<Button-1>", _click)
+        cv.bind("<Double-Button-1>", _dbl)
+        cv.bind("<MouseWheel>", _wheel)
+        cv.bind("<Button-4>", _wheel)
+        cv.bind("<Button-5>", _wheel)
+        return refresh
+
+    def _tools_tab_frame(self, tab):
+        """工具窗标签名/控件 → Notebook 子页 Frame（未知名返回 None）。"""
+        if tab is None:
+            return None
+        if not isinstance(tab, str):
+            return tab
+        return (getattr(self, "_tools_tabs", {}) or {}).get(tab)
+
+    def _open_tools_chart(self, tab_name):
+        """打开工具窗并直达某个图表大图标签页（大图作为标签页，不弹窗）。"""
+        self.open_tools(tab=tab_name)
+
+    def _on_tools_tab_changed(self, _e=None):
+        """工具窗标签切换：懒加载图表页（热力图/行业强度/多股同屏）。"""
+        nb = getattr(self, "_tools_nb", None)
+        win = getattr(self, "_tools_win", None)
+        if nb is None or win is None:
+            return
         try:
-            _old = getattr(self, "_tools_win", None)
-            if _old is not None and _old.winfo_exists():
-                _old.destroy()
+            if not win.winfo_exists():
+                return
+            sel = str(nb.select())
+        except Exception:
+            return
+        now = time.time()
+        if getattr(self, "_tools_last_sel", None) == sel \
+                and now - float(getattr(self, "_tools_lazy_ts", 0.0) or 0.0) < 0.35:
+            return
+        self._tools_last_sel = sel
+        fn = (getattr(self, "_tools_lazy_refresh", {}) or {}).get(sel)
+        if fn:
+            self._tools_lazy_ts = now
+            try:
+                fn(auto=True)
+            except Exception:
+                log.debug("工具窗图表页懒加载失败", exc_info=True)
+
+    def open_tools(self, tab=None):
+        """打开/切到主窗口「工具」标签页（内嵌标签页，不再弹独立窗口）。
+
+        tab: 子页名（信号胜率/基本面/数据工具/策略工坊/热力图/行业强度/
+        多股同屏）或对应 Frame；首次打开构建并懒加载，再次调用复用状态。"""
+        host = getattr(self, "_tools_host", None)
+        if host is None:
+            self._build_tools_host()
+            host = getattr(self, "_tools_host", None)
+        if host is None:
+            return
+        target = self._tools_tab_frame(tab)
+        if target is not None and getattr(self, "_tools_nb", None) is not None:
+            try:
+                self._tools_nb.select(target)
+            except Exception:
+                pass
+        self._show_center_view("tools")
+        try:
+            self._on_tools_tab_changed()
         except Exception:
             pass
-        win = tk.Toplevel(self.root)
-        self._tools_win = win
-        win.title("工具")
-        win.configure(bg=DARK_BG)
-        _sw = self.root.winfo_screenwidth()
-        _sh = self.root.winfo_screenheight()
-        _w = min(1320, max(760, int(_sw * 0.92)))
-        _h = min(980, max(600, int(_sh * 0.88)))
-        win.minsize(min(980, int(_sw * 0.72)),
-                    min(620, max(520, _sh - 180)))
-        win.resizable(True, True)
-        # v6.5.8：工具窗不再设 transient——transient 子窗在多数窗口管理器下
-        # 没有最小化按钮（且会被父窗压住）；改为独立顶层窗口，可最小化、
-        # 可随意切到主界面，同时保持非模态（v6.5.2 热修①）。
-        self._center_win(win, _w, _h)
 
-        # 主工具栏移入的常用操作（v7.4.4）：窗口顶部一键可达
+    def _show_center_view(self, view):
+        """主界面中部视图切换：chart=图表布局标签 / tools=工具标签页。"""
+        view = "tools" if view == "tools" else "chart"
+        if view == "tools":
+            if getattr(self, "_tools_host", None) is None:
+                self._build_tools_host()
+            if getattr(self, "_tools_host", None) is None:
+                return
+            try:
+                self._chart_host.pack_forget()
+            except Exception:
+                pass
+            try:
+                if not self._tools_host.winfo_manager():
+                    self._tools_host.pack(fill="both", expand=True)
+            except Exception:
+                log.exception("显示工具标签页失败")
+                return
+        else:
+            try:
+                th = getattr(self, "_tools_host", None)
+                if th is not None and th.winfo_exists():
+                    th.pack_forget()
+            except Exception:
+                pass
+            try:
+                if not self._chart_host.winfo_manager():
+                    self._chart_host.pack(fill="both", expand=True)
+            except Exception:
+                pass
+        self._center_view = view
+        self._rebuild_tab_bar()
+        if view == "chart":
+            try:
+                self._layout_panes()
+            except Exception:
+                log.debug("切回图表布局失败", exc_info=True)
+            try:
+                self._safe_after(40, self._rerender)
+            except Exception:
+                pass
+
+    def _build_tools_host(self):
+        res_ok = bool(self.res)
+        win = tk.Frame(self._w_left, bg=DARK_BG)
+        self._tools_host = win
+        self._tools_win = win          # 兼容旧代码的 _tools_win 引用（宿主 Frame）
+        # 主工具栏移入的常用操作（v7.4.4）：工具页顶部一键可达
         bar = ttk.Frame(win)
-        bar.pack(fill="x", padx=8, pady=(8, 0))
+        bar.pack(fill="x", padx=8, pady=(6, 0))
         ttk.Label(bar, text="常用操作：").pack(side="left", padx=(0, 4))
         ttk.Button(bar, text="每日荐股", command=self._open_picks
                    ).pack(side="left", padx=2)
@@ -35717,7 +39388,7 @@ class App:
                        ).pack(side="left", padx=2)
 
         nb = ttk.Notebook(win)
-        nb.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        nb.pack(fill="both", expand=True, padx=8, pady=(4, 6))
         self._tools_nb = nb
 
         # ── 胜率计算（收益曲线 + 全期/训练/验证 + IC 明细）──
@@ -36461,11 +40132,45 @@ class App:
         # v7.0.1：策略工坊页签（按市场应用外部策略 + 可视化编辑器）
         f_studio = ttk.Frame(nb, padding=6)
         nb.add(f_studio, text=" 策略工坊 ")
-        self._build_studio_frame(f_studio, win)
-        # v7.5.84：Fuyao 最佳实践 4 页签已迁移到主界面右侧栏「Fuyao盘面」
-        if not res_ok:                   # 未分析股票时只开放 基本面/数据工具
-            nb.tab(0, state="disabled")
-            nb.select(1)
+        self._build_studio_frame(f_studio, self.root)
+
+        # v7.5.86：大图标签页（热力图 / 行业强度 / 多股同屏）
+        f_heat = ttk.Frame(nb, padding=8)
+        nb.add(f_heat, text=" 热力图 ")
+        heat_refresh = self._build_heatmap_page(f_heat, win)
+        f_strength = ttk.Frame(nb, padding=8)
+        nb.add(f_strength, text=" 行业强度 ")
+        strength_refresh = self._build_strength_page(f_strength, win)
+        f_multi = ttk.Frame(nb, padding=6)
+        nb.add(f_multi, text=" 多股同屏 ")
+        multi_refresh = self._build_multichart_page(f_multi, win)
+
+        self._tools_tabs = {
+            "信号胜率": f_bt, "基本面": f_fund, "数据工具": f_data,
+            "策略工坊": f_studio, "热力图": f_heat,
+            "行业强度": f_strength, "多股同屏": f_multi,
+        }
+        self._tools_lazy_refresh = {
+            str(f_heat): heat_refresh,
+            str(f_strength): strength_refresh,
+            str(f_multi): multi_refresh,
+        }
+        self._tools_last_sel = None
+        self._tools_lazy_ts = 0.0
+        nb.bind("<<NotebookTabChanged>>", self._on_tools_tab_changed)
+
+        # v7.5.84：Fuyao 最佳实践 4 页签在右侧栏「Fuyao盘面」
+        # v7.5.86：未分析股票时仅禁用「信号胜率」（按控件定位，不写死索引；
+        # 新加的图表标签页不依赖分析结果可直接打开）。
+        if not res_ok:
+            try:
+                nb.tab(f_bt, state="disabled")
+            except Exception:
+                pass
+            try:
+                nb.select(f_fund)
+            except Exception:
+                pass
 
     # ---------- 数据工具（清洗/回填/回测导出） ----------
 
@@ -36582,7 +40287,10 @@ class App:
             self._ext_proc = None
             self._ext_q = queue.Queue()
         self._ext_text = None
-        self._ext_win = win
+        try:
+            self._ext_win = win.winfo_toplevel()
+        except Exception:
+            self._ext_win = win
         _resume = _running
 
         # —— 一键全量回测（组合全期/分段 + 全市场逐股）+ 仪表盘 ——
@@ -36895,10 +40603,11 @@ class App:
             self._ext_log("（接续正在运行的任务：日志继续回流）\n")
             self._ext_poll()          # 旧窗口的轮询随窗口销毁已停，这里续上
 
-        def _on_close():
-            self._ext_stop()
-            win.destroy()
-        win.protocol("WM_DELETE_WINDOW", _on_close)
+        if hasattr(win, "protocol"):
+            def _on_close():
+                self._ext_stop()
+                win.destroy()
+            win.protocol("WM_DELETE_WINDOW", _on_close)
 
     def open_dashboard(self):
         """打开本地回测仪表盘 research/dashboard.html（零依赖静态网页）。"""
@@ -36932,27 +40641,14 @@ class App:
         self._ext_spawn(cmd, "一键全量回测")
 
     def run_full_backtest_tool(self):
-        """工具菜单：打开工具窗口直达数据工具页，并启动一键全量回测。"""
+        """工具菜单：切到主界面工具标签页数据工具页，并启动一键全量回测。"""
         proc = getattr(self, "_ext_proc", None)
         if proc is not None and proc.poll() is None:
             messagebox.showwarning(
                 "提示", "已有数据工具在运行，请先等待完成或点【停止】")
             return
-        w = getattr(self, "_ext_win", None)
-        if w is None or not w.winfo_exists():
-            self.open_tools()
-        else:
-            try:
-                w.deiconify()
-                w.lift()
-                w.focus_force()
-            except Exception:
-                pass
-        try:
-            self._tools_nb.select(self._tools_data_tab)
-        except Exception:
-            pass
-        self.progress_var.set("一键全量回测：已启动（进度见工具窗口日志）")
+        self.open_tools(tab="数据工具")
+        self.progress_var.set("一键全量回测：已启动（进度见工具页日志）")
         self._start_full_backtest()
 
     def _ext_log(self, s):
@@ -37540,20 +41236,20 @@ class App:
         risk_hint = ttk.Label(frm, textvariable=risk_hint_var)
         risk_hint.grid(row=8, column=2, sticky="w")
 
-        # 消融策略选择：消融完成后弹三档推荐窗还是全部组合大表（v6.5.1）
+        # 消融策略选择：消融完成后弹三档推荐窗/全部组合大表/自动选择
+        # （v6.5.1；v7.5.89 新增自动选择：免弹窗直接应用推荐档并重分析）
         ttk.Label(frm, text="消融策略选择").grid(row=9, column=0,
                                                  sticky="w", pady=2)
         ablview_var = tk.StringVar(
-            value="全部组合"
-            if getattr(CFG, "ABLATION_VIEW", "three") == "all"
-            else "三档推荐")
+            value={"all": "全部组合", "auto": "自动选择"}.get(
+                getattr(CFG, "ABLATION_VIEW", "three"), "三档推荐"))
         cmb_ablview = ttk.Combobox(frm, textvariable=ablview_var,
-                                   width=8, state="readonly",
-                                   values=("三档推荐", "全部组合"))
+                                   width=10, state="readonly",
+                                   values=("三档推荐", "全部组合", "自动选择"))
         cmb_ablview.grid(row=9, column=1, sticky="w", pady=2)
         local_abl_var = tk.BooleanVar(
             value=bool(getattr(CFG, "LOCAL_ABLATION", True)))
-        ttk.Checkbutton(frm, text="允许本地消融（关=只用导入结果）",
+        ttk.Checkbutton(frm, text="允许本地消融（默认关=用 quant 导入结果）",
                         variable=local_abl_var).grid(
             row=9, column=2, sticky="w")
 
@@ -38795,13 +42491,13 @@ class App:
                     sm70x_status_var.set(_sm70x_status_text())
                 except Exception:
                     pass
-                _av = ("all" if ablview_var.get() == "全部组合"
-                       else "three")
+                _av = {"全部组合": "all",
+                       "自动选择": "auto"}.get(ablview_var.get(), "three")
                 CFG.ABLATION_VIEW = _av
                 cp.set("predict", "ablation_view", _av)
                 pnotes.append(
                     "消融策略选择="
-                    f"{'全部组合' if _av == 'all' else '三档推荐'}")
+                    f"{ {'all': '全部组合', 'auto': '自动选择'}.get(_av, '三档推荐') }")
                 CFG.LOCAL_ABLATION = bool(local_abl_var.get())
                 cp.set("predict", "local_ablation",
                        "1" if CFG.LOCAL_ABLATION else "0")
@@ -39396,7 +43092,7 @@ class AIAgent:
     """单会话 AI Agent：工具取数、思考、统计表、用量统计与事件队列。"""
 
     def __init__(self, res, brief_prompt, full_prompt, on_lines=None,
-                 account=None, on_open=None):
+                 account=None, on_open=None, on_watchlist=None):
         self.res = res or {}
         self.code = self.res.get("full_code") or ""
         self.name = ((self.res.get("quote") or {}).get("name") or "")
@@ -39405,6 +43101,7 @@ class AIAgent:
         self.on_lines = on_lines
         self.on_open = on_open    # v7.5.36：open_stock 工具（切换主界面标的）
         self.account = account    # v7.5.15：账本持仓回调（get_positions 工具）
+        self.on_watchlist = on_watchlist  # v7.5.87：自选池回调（异动/自选热力图）
         self.lock = threading.Lock()
         self.api_msgs = []
         self.ui_msgs = []
@@ -39612,6 +43309,7 @@ class AIAgent:
                    "news": None, "usage": self.usage,
                    "search": self.opts["search"],
                    "account": self.account,
+                   "watchlist": self.on_watchlist,
                    "on_table": self._on_table,
                    "on_lines": self._on_draw_lines,
                    "on_open": self._on_open_stock}

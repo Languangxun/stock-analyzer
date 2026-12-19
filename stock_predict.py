@@ -107,7 +107,7 @@ def desktop_dir():
     OneDrive「桌面备份」开启后真实桌面在 ~/OneDrive/Desktop（中文系统
     常为 ~/OneDrive/桌面），expanduser("~") 拼 Desktop/桌面 都猜不中——
     Windows 走 SHGetFolderPathW(CSIDL_DESKTOPDIRECTORY) 取实测值，再按
-    OneDrive 环境变量/~/Desktop/~/桌面 兜底；都不可用回退 ~。结果缓存。
+    OneDrive 环境变量/标准桌面目录兜底；都不可用回退 ~。结果缓存。
     """
     cands = _DESKTOP_DIR_CACHE
     if cands:
@@ -193,7 +193,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.85"
+APP_VERSION = "7.5.90"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -337,7 +337,7 @@ class CFG:
     DYN_W_MIN = 0.3                     # 权重倍数下限
     DYN_W_MAX = 3.0                     # 权重倍数上限
     # ---- 多市场实时K线（v7.5.27）：quant /api/live + 本机源并行竞速，
-    # 交易时段 3 秒级快照更新实时bar（TradingView 式）；ini live_chart=0 关。
+    # 交易时段 3 秒级快照更新实时bar（行情图表式）；ini live_chart=0 关。
     LIVE_CHART = True
     # ---- 纳斯达克 23/5 交易（v7.5.34 提前准备）----
     # 官方口径：2026-12-06 21:00 ET 开新夜盘（周日 21:00 → 周五 20:00 ET；
@@ -380,8 +380,9 @@ class CFG:
     # 方向明确时覆盖原策略买卖点（激进档附打板提示）。
     # ini [predict] analog_override=0 关闭。
     ANALOG_OVERRIDE = True
-    # 消融策略选择窗：three=三档推荐窗 / all=全部组合大表。
-    # 设置→预测参数→消融策略选择；ini [predict] ablation_view=all 切全表。
+    # 消融策略选择：three=三档推荐窗 / all=全部组合大表 /
+    # auto=自动选择（不弹窗，直接应用推荐档并重分析）。
+    # 设置→预测参数→消融策略选择；ini [predict] ablation_view=all/auto。
     ABLATION_VIEW = "three"
     ANALOG_LOOKBACK = 20        # 异动事件在近 N 个交易日内视为「异动状态」
     ANALOG_PCT = 99.5           # 自身历史分位阈值（单日/5日各算）
@@ -545,20 +546,21 @@ class CFG:
     TRADE_TREND = {"cn": False, "hk": False, "us": False,
                    "futures": False, "crypto": True}
     # ---- 本地策略消融开关（v7.4.1，ini [predict] local_ablation）----
+    # v7.5.90：默认 0（消融默认走 quant 批次/导入结果，本地不跑 run_ablation）。
     # 0 = GUI 不再在本地跑 run_ablation（缓存过期/无缓存/「全部组合」重算
     #     都不跑）——只沿用旧策略或读取导入的研究消融结果
     #     （research/ablation_gui_cache.json / strategy_ablation_per_stock.json）。
-    # 适合在 quant 侧跑完消融、再拉取结果回填的场景；默认 1 保持原行为。
-    LOCAL_ABLATION = True
+    # 1 = 允许本地 run_ablation 回退/重算（可在设置→预测参数勾选）。
+    LOCAL_ABLATION = False
     # ---- quant 每日消融数据接入（v7.4.2，ini [predict] ablation_sync/url）
-    # v7.5.60：默认 quant 优先（ablation_sync=1），本地消融仅作回退：
-    # 连续失败 ablation_retries 次（默认 3）后才本地跑；成功即清零。
-    # 启动后后台同步 https://quant.tail6a6cc8.ts.net/downloads 的
+    # v7.5.60：默认 quant 优先（ablation_sync=1）；v7.5.90 起默认仅用
+    # quant/导入结果（local_ablation=0），本地消融需显式开启。
+    # 启动后后台同步 quant 数据服务的
     # public/ablation/latest.csv → research/ablation_gui_cache.json；
     # 本地文件 12h 内新鲜则跳过，失败静默（工具菜单可手动同步）。
     ABLATION_SYNC = True
     ABLATION_URL = "https://quant.tail6a6cc8.ts.net"
-    ABLATION_RETRIES = 3       # quant 连续失败次数上限，超过回退本地消融
+    ABLATION_RETRIES = 3       # quant 连续失败次数上限（仅本地消融开启时回退）
     # ---- auto 风险偏好（v7.3.1，ini [predict] risk_mode=auto）----
     # 大盘（上证）BOLL(AUTO_RISK_WINDOW, AUTO_RISK_NBDEV) 带内位置三等分
     # 动态解析风险档：下 1/3→保守、中 1/3→稳健、上 1/3→激进；恒只用最新
@@ -786,8 +788,8 @@ def _load_predict_cfg():
                                       fallback=CFG.SM701_CLOUD_URL)
                                or "").strip()
         # v7.4.1：本地消融开关（0=GUI 不跑 run_ablation，只用导入/旧策略）
-        CFG.LOCAL_ABLATION = bool(gi("local_ablation",
-                                     1 if CFG.LOCAL_ABLATION else 0, 0, 1))
+        # v7.5.90：默认 0（消融默认走 quant），缺失该键时不再回退为本地
+        CFG.LOCAL_ABLATION = bool(gi("local_ablation", 0, 0, 1))
         # v7.4.2：quant 消融数据自动同步（启动后台拉 latest.csv）
         CFG.ABLATION_RETRIES = gi("ablation_retries",
                                   getattr(CFG, "ABLATION_RETRIES", 3), 1, 10)
@@ -819,7 +821,7 @@ def _load_predict_cfg():
         CFG.US_235 = _u235 if _u235 in ("auto", "1", "0") else "auto"
         _av = cp.get("predict", "ablation_view",
                      fallback=getattr(CFG, "ABLATION_VIEW", "three"))
-        CFG.ABLATION_VIEW = _av if _av in ("three", "all") else "three"
+        CFG.ABLATION_VIEW = _av if _av in ("three", "all", "auto") else "three"
         CFG.MAX_FETCH_BARS = gi("max_fetch_bars", CFG.MAX_FETCH_BARS,
                                 100, 3000)
         # SELL 独立冷却（v6.5.1 热修③）：按档可调，缺省=买入冷却；
@@ -3782,6 +3784,558 @@ def fetch_fuyao_watchlist_anomaly(codes):
             and not (out.get("monitor") or {}).get("item") \
             and out["errors"]:
         raise RuntimeError(next(iter(out["errors"].values())))
+    return out
+
+
+# ---- v7.5.86：行情图表式盘面图表数据（热力图 / 行业强度矩阵） ----
+
+_FY_CHART_CACHE = {}          # key -> (ts, value)
+_FY_CHART_TTL = {"day": 30.0, "5d": 180.0, "20d": 180.0,
+                 "strength": 120.0, "window": 120.0}
+_FY_CHART_LOCK = threading.Lock()
+
+
+def _fy_chart_cache_get(key, ttl):
+    with _FY_CHART_LOCK:
+        ent = _FY_CHART_CACHE.get(key)
+    if ent and time.time() - ent[0] < max(0.0, float(ttl)):
+        return ent[1]
+    return None
+
+
+def _fy_chart_cache_put(key, val):
+    with _FY_CHART_LOCK:
+        _FY_CHART_CACHE[key] = (time.time(), val)
+
+
+def _thscode_to_code(thscode):
+    """'600519.SH' → 'sh600519'（仅沪深北股票；其它市场返回空串）。"""
+    s = str(thscode or "").strip().upper()
+    if "." not in s:
+        return ""
+    ticker, suf = s.split(".", 1)
+    pre = {"SH": "sh", "SZ": "sz", "BJ": "bj"}.get(suf)
+    if not pre or not ticker.isdigit():
+        return ""
+    return pre + ticker
+
+
+def _a_share_meta_map(force=False):
+    """A股代码→{name,industry,mktcap}（读本地 stocks 表，6min 缓存）。
+
+    仅沪深京 A 股（sh6/sz0/sz3/bj4/bj8），不含 ETF/指数/港美股。"""
+    now = time.time()
+    key = "meta:a"
+    if not force:
+        hit = _fy_chart_cache_get(key, 360.0)
+        if hit is not None:
+            return hit
+    try:
+        with db_conn() as conn:
+            rows = conn.execute(
+                "SELECT code,name,industry,mktcap FROM stocks WHERE "
+                "code LIKE 'sh6%' OR code LIKE 'sz0%' OR "
+                "(code LIKE 'sz30%' AND code NOT LIKE 'sz39%') "
+                "OR code LIKE 'bj4%' OR code LIKE 'bj8%'").fetchall()
+    except Exception:
+        rows = []
+    out = {}
+    for code, name, ind, cap in rows:
+        try:
+            capv = float(cap or 0.0)
+        except (TypeError, ValueError):
+            capv = 0.0
+        out[str(code).lower()] = {
+            "code": str(code).lower(), "name": name or str(code),
+            "industry": (ind or "").strip() or "未分类",
+            "mktcap": capv,
+        }
+    _fy_chart_cache_put(key, out)
+    return out
+
+
+def _local_market_window(n_dates=30, force=False):
+    """本地日K全市场窗口：(meta, dates, bycode)。
+
+    dates = 截至最近一个「A股全市场完整交易日」的最近 n_dates 个交易日
+    （当日覆盖 >=3000 只才算完整；盘中/当日未回填的日期不参与，避免
+    半日样本把横截面算偏）。bycode[code]={date: (close, vol)}。"""
+    n_dates = max(5, min(90, int(n_dates or 30)))
+    key = f"window:{n_dates}"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL["window"])
+        if hit is not None:
+            return hit
+    meta = _a_share_meta_map()
+    dates, bycode = [], {}
+    try:
+        with db_conn() as conn:
+            r = conn.execute("SELECT MAX(date) FROM daily_bars").fetchone()
+            maxd = str(r[0] or "") if r else ""
+            if not maxd:
+                return meta, [], {}
+            try:
+                dt = datetime.datetime.strptime(maxd[:10], "%Y-%m-%d")
+                cut = (dt - datetime.timedelta(days=150)).strftime("%Y-%m-%d")
+            except Exception:
+                cut = maxd
+            drows = conn.execute(
+                "SELECT date, COUNT(*) AS c FROM daily_bars "
+                "WHERE date>=? AND date<=? GROUP BY date ORDER BY date DESC",
+                (cut, maxd)).fetchall()
+            good = sorted(str(d) for d, c in drows if int(c or 0) >= 3000)
+            dates = good[-n_dates:]
+            if not dates:
+                return meta, [], {}
+            rows = conn.execute(
+                "SELECT code,date,close,vol FROM daily_bars "
+                "WHERE date>=? AND date<=?",
+                (dates[0], dates[-1])).fetchall()
+    except Exception:
+        log.warning("本地日K窗口读取失败", exc_info=True)
+        return meta, [], {}
+    for code, date, close, vol in rows:
+        c = str(code).lower()
+        if c not in meta:
+            continue
+        try:
+            cl = float(close or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if cl <= 0:
+            continue
+        try:
+            vv = float(vol or 0.0)
+        except (TypeError, ValueError):
+            vv = 0.0
+        bycode.setdefault(c, {})[str(date)] = (cl, vv)
+    res = (meta, dates, bycode)
+    _fy_chart_cache_put(key, res)
+    return res
+
+
+def _fetch_fuyao_all_snapshot(page=1000, workers=4):
+    """分页并行拉取全市场 A 股快照（约 5600 只 / 6 页，~1.5s）。"""
+    page = max(100, min(1000, int(page or 1000)))
+    first = _fuyao_get("/api/a-share/prices/snapshot",
+                       {"limit": str(page), "offset": "0"}, timeout=15) or {}
+    items = list(first.get("item") or [])
+    total = int(first.get("total") or len(items) or 0)
+    ts_ms = first.get("timestamp")
+    offs = list(range(len(items), total, page)) if total > len(items) else []
+    errs = []
+    if offs:
+        with ThreadPoolExecutor(
+                max_workers=max(1, min(int(workers or 4), len(offs)))) as ex:
+            futs = {
+                ex.submit(_fuyao_get, "/api/a-share/prices/snapshot",
+                          {"limit": str(page), "offset": str(off)},
+                          base=None, timeout=15): off
+                for off in offs
+            }
+            for fu, off in futs.items():
+                try:
+                    d = fu.result() or {}
+                    items.extend(d.get("item") or [])
+                except Exception as e:
+                    errs.append(f"offset{off}: {str(e)[:60]}")
+    if not items:
+        raise RuntimeError("全市场快照为空" + (f"（{'; '.join(errs)}）" if errs else ""))
+    return items, ts_ms, errs
+
+
+def _heatmap_aggregate(period, date_label, source, scope, items):
+    """把逐股涨跌聚合为行业分组 + 汇总指标（UI 热力图/摘要共用）。"""
+    sectors = {}
+    for it in items:
+        ind = it.get("industry") or "未分类"
+        g = sectors.get(ind)
+        if g is None:
+            g = sectors[ind] = {
+                "name": ind, "items": [], "count": 0, "up": 0, "down": 0,
+                "flat": 0, "mktcap": 0.0, "turnover": 0.0,
+                "sum_chg": 0.0, "cap_chg": 0.0, "has_turnover": False,
+            }
+        chg = float(it.get("chg") or 0.0)
+        cap = max(0.0, float(it.get("mktcap") or 0.0))
+        to = it.get("turnover")
+        try:
+            tov = max(0.0, float(to)) if to is not None else None
+        except (TypeError, ValueError):
+            tov = None
+        it["_cap_w"] = cap
+        g["items"].append(it)
+        g["count"] += 1
+        if chg > 0:
+            g["up"] += 1
+        elif chg < 0:
+            g["down"] += 1
+        else:
+            g["flat"] += 1
+        g["mktcap"] += cap
+        g["sum_chg"] += chg
+        g["cap_chg"] += chg * cap
+        if tov is not None:
+            g["turnover"] += tov
+            g["has_turnover"] = True
+    for g in sectors.values():
+        cnt = max(1, g["count"])
+        g["chg_eq"] = g["sum_chg"] / cnt
+        g["chg_cap"] = (g["cap_chg"] / g["mktcap"]) if g["mktcap"] > 0 \
+            else g["chg_eq"]
+        g["breadth"] = g["up"] / cnt * 100.0
+        g["items"].sort(key=lambda x: (-(x.get("mktcap") or 0.0),
+                                       -(abs(x.get("chg") or 0.0))))
+    sector_list = sorted(
+        sectors.values(),
+        key=lambda g: (-(g.get("mktcap") or 0.0), -g["count"]))
+    for i, g in enumerate(sector_list, 1):
+        g["rank"] = i
+    chgs = sorted(float(it.get("chg") or 0.0) for it in items)
+    n = len(items)
+    med = chgs[n // 2] if n else 0.0
+    if n and n % 2 == 0:
+        med = (chgs[n // 2 - 1] + chgs[n // 2]) / 2.0
+    up = sum(1 for x in chgs if x > 0)
+    down = sum(1 for x in chgs if x < 0)
+    flat = n - up - down
+    total_to = sum(g["turnover"] for g in sector_list if g.get("has_turnover"))
+    summary = {
+        "n": n, "up": up, "down": down, "flat": flat,
+        "avg": (sum(chgs) / n) if n else 0.0,
+        "median": med,
+        "turnover": total_to if total_to > 0 else None,
+        "limit_up_approx": sum(1 for x in chgs if x >= 9.8),
+        "limit_down_approx": sum(1 for x in chgs if x <= -9.8),
+    }
+    return {
+        "period": period, "date": date_label, "source": source,
+        "scope": scope, "items": items, "sectors": sector_list,
+        "summary": summary, "ts": time.time(),
+    }
+
+
+def fetch_fuyao_heatmap(period="day", codes=None, force=False):
+    """行情图表式热力图数据（period: day=实时快照 / 5d / 20d=本地日K）。
+
+    codes=None → 全市场 A 股；codes=[...] → 自选/指定 A 股（当日走 Fuyao
+    批量快照，5/20 日走本地库）。返回 {period,date,source,scope,items,
+    sectors,summary,ts}；sectors 按总市值降序，内置涨跌计数/加权涨跌。"""
+    period = period if period in ("day", "5d", "20d") else "day"
+    watch_codes = None
+    if codes is not None:
+        watch_codes = []
+        for c in codes:
+            try:
+                full = normalize_code(c)
+            except Exception:
+                continue
+            if full[:2] in ("sh", "sz", "bj") and not _is_etf(full) \
+                    and not _is_index_code(full):
+                if full not in watch_codes:
+                    watch_codes.append(full)
+    scope = "watch" if codes is not None else "all"
+    key = f"heat:{period}:{scope}:{','.join(watch_codes or [])[:400]}"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL.get(period, 60.0))
+        if hit is not None:
+            return hit
+    meta = _a_share_meta_map()
+    if period == "day":
+        if watch_codes is not None:
+            if not watch_codes:
+                raise RuntimeError("自选池没有 A 股标的，请先添加自选")
+            quotes = _fuyao_snapshot_map(watch_codes)
+            if not quotes:
+                raise RuntimeError("未获取到自选股快照（检查 Fuyao Key/网络）")
+            items = []
+            for c in watch_codes:
+                q = quotes.get(c)
+                if not q:
+                    continue
+                m = meta.get(c) or {}
+                try:
+                    px = float(q.get("price") or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px <= 0:
+                    continue
+                try:
+                    chg = float(q.get("chg"))
+                except (TypeError, ValueError):
+                    chg = 0.0
+                items.append({
+                    "code": c, "ticker": c[2:],
+                    "name": q.get("name") or m.get("name") or c,
+                    "industry": m.get("industry") or "未分类",
+                    "chg": chg, "price": px,
+                    "mktcap": float(m.get("mktcap") or 0.0),
+                    "turnover": None,
+                })
+            if not items:
+                raise RuntimeError("自选股快照为空")
+            date_label = time.strftime("%Y-%m-%d %H:%M")
+            source = "Fuyao自选快照"
+        else:
+            if not _fuyao_ready():
+                raise RuntimeError(
+                    "未配置 Fuyao API Key：设置→数据源填写（当日热力图需实时"
+                    "快照；5日/20日走本地日K，无需 Key）")
+            raw, ts_ms, errs = _fetch_fuyao_all_snapshot()
+            items = []
+            for it in raw:
+                th = str(it.get("thscode") or "").strip().upper()
+                code = _thscode_to_code(th)
+                if not code:
+                    continue
+                m = meta.get(code) or {}
+                try:
+                    px = float(it.get("last_price") or 0.0)
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px <= 0:
+                    continue
+                try:
+                    chg = float(it.get("price_change_ratio_pct"))
+                except (TypeError, ValueError):
+                    chg = 0.0
+                try:
+                    to = float(it.get("turnover") or 0.0)
+                except (TypeError, ValueError):
+                    to = 0.0
+                items.append({
+                    "code": code, "ticker": str(it.get("ticker") or code[2:]),
+                    "name": m.get("name") or str(it.get("ticker") or code),
+                    "industry": m.get("industry") or "未分类",
+                    "chg": chg, "price": px,
+                    "mktcap": float(m.get("mktcap") or 0.0),
+                    "turnover": to,
+                })
+            if not items:
+                raise RuntimeError("全市场快照为空")
+            try:
+                dt = datetime.datetime.fromtimestamp(
+                    float(ts_ms) / 1000.0,
+                    tz=datetime.timezone(datetime.timedelta(hours=8)))
+                date_label = dt.strftime("%Y-%m-%d %H:%M")
+            except Exception:
+                date_label = time.strftime("%Y-%m-%d %H:%M")
+            source = "Fuyao全市场快照"
+    else:
+        n = 5 if period == "5d" else 20
+        meta, dates, bycode = _local_market_window(max(30, n + 8))
+        if not dates or not bycode:
+            raise RuntimeError("本地日K为空：请先更新缓存（工具→数据工具）")
+        target = set(watch_codes) if watch_codes is not None else None
+        items = []
+        for code, dc in bycode.items():
+            if target is not None and code not in target:
+                continue
+            if dates[-1] not in dc:
+                continue                         # 库内该股数据滞后，不计入截面
+            seq = [dc[d][0] for d in dates if d in dc]
+            if len(seq) < n + 1:
+                continue
+            c1, c0 = seq[-1], seq[-1 - n]
+            if c1 <= 0 or c0 <= 0:
+                continue
+            chg = (c1 / c0 - 1.0) * 100.0
+            m = meta.get(code) or {}
+            items.append({
+                "code": code, "ticker": code[2:],
+                "name": m.get("name") or code,
+                "industry": m.get("industry") or "未分类",
+                "chg": chg, "price": c1,
+                "mktcap": float(m.get("mktcap") or 0.0),
+                "turnover": None,
+            })
+        if not items:
+            raise RuntimeError(
+                f"自选股缺少足够日K（需要 >{n} 个交易日）"
+                if target is not None else "本地日K窗口不足")
+        date_label = f"{dates[-1]}（库内完整日）"
+        source = "本地日K"
+    out = _heatmap_aggregate(period, date_label, source, scope, items)
+    _fy_chart_cache_put(key, out)
+    return out
+
+
+def fetch_industry_strength(force=False):
+    """行业强度作战矩阵数据（v7.5.86；本地全市场日K等权口径）。
+
+    返回 {date, market, industries, heat_dates}：
+    - industries 按强度降序，每项含 ret5/ret20/excess20/accel/strength/
+      breadth/count/mktcap/amount/heat(近20日横截面 z-score)/curve(归一化
+      30日走势)/stocks(按市值 Top20 成分即时统计)；
+    - 截至本地日K最近完整交易日（覆盖 >=3000 只）。"""
+    key = "strength:v1"
+    if not force:
+        hit = _fy_chart_cache_get(key, _FY_CHART_TTL["strength"])
+        if hit is not None:
+            return hit
+    meta, dates, bycode = _local_market_window(30)
+    if len(dates) < 6 or not bycode:
+        raise RuntimeError("本地日K不足：请先更新缓存（工具→数据工具）")
+    nd = len(dates)
+    dpos = {d: i for i, d in enumerate(dates)}
+    day_ret = [dict() for _ in range(nd)]     # day index -> {ind: [returns]}
+    day_mkt = [[] for _ in range(nd)]
+    day_amt = [dict() for _ in range(nd)]     # day -> {ind: amount}
+
+    # 逐股日收益 → 行业等权日收益、市场等权日收益；同时累积个股指标
+    stock_stat = {}
+    for code, dc in bycode.items():
+        m = meta.get(code) or {}
+        ind = m.get("industry") or "未分类"
+        seq = [(d, dc[d][0], dc[d][1]) for d in dates if d in dc]
+        if len(seq) < 2:
+            continue
+        prev = None
+        for d, c, v in seq:
+            if prev and prev > 0 and c > 0:
+                r = c / prev - 1.0
+                if abs(r) < 0.5:               # 剔除异常除权脏数据
+                    day_ret[dpos[d]].setdefault(ind, []).append(r)
+                    day_mkt[dpos[d]].append(r)
+            day_amt[dpos[d]][ind] = (day_amt[dpos[d]].get(ind, 0.0)
+                                     + c * max(0.0, v))
+            prev = c
+        last_d, last_c, last_v = seq[-1]
+        if last_d != dates[-1]:
+            continue                             # 成分/截面只用最新交易日样本
+        chg = (last_c / seq[-2][1] - 1.0) * 100.0 if seq[-2][1] > 0 else 0.0
+        r5 = ((last_c / seq[-6][1] - 1.0) * 100.0
+              if len(seq) >= 6 and seq[-6][1] > 0 else None)
+        r20 = ((last_c / seq[-21][1] - 1.0) * 100.0
+               if len(seq) >= 21 and seq[-21][1] > 0 else None)
+        stock_stat.setdefault(ind, []).append({
+            "code": code, "name": m.get("name") or code, "price": last_c,
+            "chg": chg, "ret5": r5, "ret20": r20,
+            "mktcap": float(m.get("mktcap") or 0.0),
+            "amount": last_c * max(0.0, last_v), "date": last_d,
+        })
+
+    # 行业等权日收益序列（None=当日无样本）
+    all_inds = sorted({(meta.get(c) or {}).get("industry") or "未分类"
+                       for c in bycode})
+    inds = [x for x in all_inds if x != "未分类"]
+    if not inds:
+        inds = all_inds
+    series = {}
+    for ind in inds:
+        arr = []
+        for i in range(nd):
+            vals = day_ret[i].get(ind) or []
+            arr.append(sum(vals) / len(vals) if vals else None)
+        series[ind] = arr
+    mkt_day = []
+    for i in range(nd):
+        vals = day_mkt[i]
+        mkt_day.append(sum(vals) / len(vals) if vals else 0.0)
+
+    def prod(arr, lo, hi):
+        p = 1.0
+        for x in arr[lo:hi]:
+            if x is not None:
+                p *= (1.0 + x)
+        return p - 1.0
+
+    def curve(arr, base=100.0, days=30):
+        out = []
+        v = float(base)
+        for x in arr[-days:]:
+            if x is not None:
+                v *= (1.0 + x)
+            out.append(v)
+        return out
+
+    r20_lo, r20_hi = max(0, nd - 20), nd
+    r5_lo, r5_hi = max(0, nd - 5), nd
+    r5p_lo, r5p_hi = max(0, nd - 10), max(0, nd - 5)
+    mkt20 = prod(mkt_day, r20_lo, r20_hi)
+    mkt5 = prod(mkt_day, r5_lo, r5_hi)
+    mkt_curve = curve(mkt_day)
+    # 每日行业收益横截面 z-score（近20日热力带用）
+    hd = min(20, nd)
+    heat_slice = day_ret[nd - hd:]
+    z_by_day = []
+    for dct in heat_slice:
+        vals = {}
+        for ind in inds:
+            xs = dct.get(ind) or []
+            if xs:
+                vals[ind] = sum(xs) / len(xs)
+        if vals:
+            mean = sum(vals.values()) / len(vals)
+            var = sum((v - mean) ** 2 for v in vals.values()) / len(vals)
+            std = math.sqrt(var)
+        else:
+            mean, std = 0.0, 0.0
+        if std > 1e-9:
+            z_by_day.append({k: max(-3.0, min(3.0, (v - mean) / std))
+                             for k, v in vals.items()})
+        else:
+            z_by_day.append({k: 0.0 for k in vals})
+
+    cap_by_ind, amt_last = {}, {}
+    for code, m in meta.items():
+        ind = m.get("industry") or "未分类"
+        cap_by_ind[ind] = cap_by_ind.get(ind, 0.0) + float(m.get("mktcap") or 0.0)
+    for ind, dct in day_amt[-1].items():
+        amt_last[ind] = dct
+    total_amt = sum(amt_last.values())
+    top3_share = None
+    if cap_by_ind:
+        top3_cap = sorted(cap_by_ind.values(), reverse=True)[:3]
+        total_cap = sum(v for k, v in cap_by_ind.items() if k != "未分类")
+        if total_cap > 0:
+            top3_share = sum(top3_cap) / total_cap * 100.0
+
+    ind_rows = []
+    for ind in inds:
+        arr = series[ind]
+        r20 = prod(arr, r20_lo, r20_hi)
+        r5 = prod(arr, r5_lo, r5_hi)
+        r5_prev = prod(arr, r5p_lo, r5p_hi)
+        excess20 = (r20 - mkt20) * 100.0
+        accel = (r5 - r5_prev) * 100.0
+        strength = max(1.0, min(99.0, 50.0 + 3.2 * excess20 + 1.6 * accel))
+        dvals = day_ret[-1].get(ind) or []
+        if dvals:
+            breadth = sum(1 for x in dvals if x > 0) / len(dvals) * 100.0
+        else:
+            breadth = None
+        heat = [z_by_day[i].get(ind) for i in range(hd)]
+        sts = sorted(stock_stat.get(ind) or [],
+                     key=lambda x: -(x.get("mktcap") or 0.0))
+        ind_rows.append({
+            "name": ind, "ret20": r20 * 100.0, "ret5": r5 * 100.0,
+            "excess20": excess20, "accel": accel, "strength": strength,
+            "breadth": breadth, "count": len(sts),
+            "mktcap": float(cap_by_ind.get(ind, 0.0)),
+            "amount": float(amt_last.get(ind, 0.0)),
+            "chg": (sum(day_ret[-1].get(ind) or []) /
+                    max(1, len(day_ret[-1].get(ind) or [])) * 100.0),
+            "heat": heat, "curve": curve(arr), "stocks": sts[:20],
+        })
+    ind_rows.sort(key=lambda x: -x["strength"])
+    for i, row in enumerate(ind_rows, 1):
+        row["rank"] = i
+    breadth_up = sum(1 for x in day_mkt[-1] if x > 0)
+    breadth_n = len(day_mkt[-1])
+    out = {
+        "date": dates[-1], "source": "本地全市场日K（行业等权）",
+        "market": {
+            "ret20": mkt20 * 100.0, "ret5": mkt5 * 100.0,
+            "breadth": (breadth_up / breadth_n * 100.0) if breadth_n else None,
+            "up": breadth_up, "n": breadth_n,
+            "top3_share": top3_share, "curve": mkt_curve,
+        },
+        "industries": ind_rows,
+        "heat_dates": dates[-hd:],
+        "ts": time.time(),
+    }
+    _fy_chart_cache_put(key, out)
     return out
 
 
@@ -7556,7 +8110,7 @@ def _tick_quote_ttl(full):
 
     A 股交易时段 2.5 秒；crypto 7×24、港/美/期各自交易时段
     （_market_live_session）同样 3 秒级——配合 quant /api/live 按需补拉
-    做到 TradingView 式实时变动K线；休市/周末保持 60 秒。
+    做到 行情图表式实时变动K线；休市/周末保持 60 秒。
     ini [predict] live_chart=0 关闭多市场实时（回 60 秒）。
     """
     mk = _market_of(full)
@@ -14313,6 +14867,55 @@ def _pick_one_from_pool(pool, key):
     if not picked:
         return dict(pool[0]), "回退池内首个"
     return picked, note
+
+
+def pick_auto_ablation(abl, prefer=None):
+    """消融策略自动选择（v7.5.89，设置→消融策略选择=自动选择）。
+
+    不新增拟合/前视，仅从消融结果现有信息选一档：
+      1) 首选 abl["recommend"]（本地消融=训练集 Calmar 最优并按高波动股
+         规则修正；quant/研究批次=批次推荐档/当前偏好匹配档）；
+      2) recommend 缺失/无效 → prefer（默认 CFG.RISK_MODE，auto 时按
+         auto_boll_zone 解析）→ 候选池内验证年化最高（缺失用训练年化）→
+         首个可用档。
+    返回 (mode, candidate_dict) 或 (None, None)。"""
+    abl = abl if isinstance(abl, dict) else {}
+    cands = abl.get("mode_candidates") or {}
+    if not isinstance(cands, dict) or not cands:
+        return None, None
+    rec = str(abl.get("recommend") or "").strip()
+    if rec in ABLATION_MODES and cands.get(rec):
+        return rec, cands[rec]
+    pref = str(prefer if prefer is not None
+               else getattr(CFG, "RISK_MODE", "")).strip()
+    if pref == "auto":
+        try:
+            pref = auto_boll_zone().get("mode") or "稳健"
+        except Exception:
+            pref = "稳健"
+    if pref in ABLATION_MODES and cands.get(pref):
+        return pref, cands[pref]
+    best_m, best_c, best_score = None, None, None
+    for mode in ("保守", "稳健", "激进"):
+        c = cands.get(mode)
+        if not isinstance(c, dict) or not c:
+            continue
+        score = None
+        for seg in ("val", "train"):
+            m = c.get(seg)
+            if isinstance(m, dict) and m.get("ann") is not None:
+                try:
+                    score = float(m["ann"])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if best_c is None or (
+                score is not None
+                and (best_score is None or score > best_score)):
+            best_m, best_c, best_score = mode, c, score
+    if best_c is not None:
+        return best_m, best_c
+    return None, None
 
 
 def _ablation_pf(trades):
@@ -22067,6 +22670,699 @@ def market_limit_stats(ttl=300):
     return v
 
 
+# ---- v7.5.87：Fuyao 新数据 AI Agent 工具（热力图/行业强度/涨停情绪/
+# 热股雷达/龙虎榜/自选异动）。统一紧凑输出 + 短缓存，避免一轮内重复请求
+# 与 token 膨胀；未配置 Fuyao Key 时返回明确不可用提示（可回退本地口径）。 ----
+_AI_FY_CACHE = {}
+_AI_FY_LOCK = threading.Lock()
+
+
+def _ai_fy_cached(key, ttl, fn):
+    now = time.time()
+    with _AI_FY_LOCK:
+        hit = _AI_FY_CACHE.get(key)
+        if hit and now - hit[0] < max(1.0, float(ttl)):
+            return hit[1]
+    val = fn()
+    with _AI_FY_LOCK:
+        _AI_FY_CACHE[key] = (time.time(), val)
+        if len(_AI_FY_CACHE) > 64:
+            cut = time.time() - 900
+            for k in list(_AI_FY_CACHE):
+                if _AI_FY_CACHE[k][0] < cut:
+                    _AI_FY_CACHE.pop(k, None)
+    return val
+
+
+def _ai_r(v, nd=2):
+    try:
+        f = float(v)
+        return round(f, nd) if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ai_fy_unavailable():
+    return ("未配置 Fuyao API Key（设置→数据源填写 fuyao_api_key 或环境变量 "
+            "FUYAO_API_KEY），该数据不可用；不要编造，可改用 get_market_overview "
+            "或 get_market_heatmap(period=5d/20d) 等本地数据。")
+
+
+def _ai_fy_limit_brief(lo, limit=12, pool="all"):
+    lo = lo or {}
+    st = lo.get("stats") or {}
+    exact = st.get("exact_boards") or []
+    try:
+        max_board = max((int(x.get("board_num") or 0) for x in exact),
+                        default=0)
+    except Exception:
+        max_board = 0
+    seal = st.get("seal_rate")
+    boards = []
+    for b in st.get("page_boards") or []:
+        pr = b.get("promotion_rate")
+        boards.append({
+            "level": b.get("board_level"),
+            "count": b.get("stock_count"),
+            "promotion_pct": (_ai_r(float(pr) * 100, 1)
+                              if pr is not None else None),
+        })
+    out = {
+        "trade_date": lo.get("trade_date") or st.get("trade_date"),
+        "limit_up": st.get("limit_up_stock_count"),
+        "broken": st.get("open_stock_count"),
+        "touched_limit_up": st.get("touched_limit_up_stock_count"),
+        "seal_rate_pct": (_ai_r(float(seal) * 100, 1)
+                          if seal is not None else None),
+        "max_board": max_board,
+        "promotion": boards,
+    }
+    if pool in ("all", "up"):
+        rows = []
+        for it in ((lo.get("up") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "board": (it.get("continue_day_text")
+                          or it.get("continue_day_cnt")),
+                "time": it.get("limit_up_time"),
+                "seal_money_yi": _ai_r(
+                    float(it.get("seal_money") or 0) / 1e8, 2),
+                "open_times": it.get("open_times"),
+                "reason": str(it.get("limit_up_reason") or "")[:60],
+            })
+        out["up"] = rows
+        out["up_count"] = len(((lo.get("up") or {}).get("item") or []))
+    if pool in ("all", "break"):
+        rows = []
+        for it in ((lo.get("break") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "chg_pct": _ai_r(it.get("price_change_ratio_pct")),
+                "open_times": it.get("open_times"),
+                "first_seal": it.get("first_seal_time"),
+                "last_seal": it.get("last_seal_time"),
+                "turnover_yi": _ai_r(
+                    float(it.get("turnover") or 0) / 1e8, 2),
+                "turnover_pct": _ai_r(it.get("turnover_ratio_pct")),
+            })
+        out["break"] = rows
+    if pool in ("all", "down"):
+        rows = []
+        for it in ((lo.get("down") or {}).get("item") or [])[:limit]:
+            rows.append({
+                "code": str(it.get("thscode") or "").split(".")[0],
+                "name": it.get("name"),
+                "chg_pct": _ai_r(it.get("price_change_ratio_pct")),
+                "first_limit": it.get("first_limit_time"),
+                "last_limit": it.get("last_limit_time"),
+                "turnover_pct": _ai_r(it.get("turnover_ratio_pct")),
+            })
+        out["down"] = rows
+    if pool in ("all", "ladder"):
+        days = sorted(((lo.get("ladder") or {}).get("item") or []),
+                      key=lambda x: str(x.get("date") or ""), reverse=True)
+        ladder = []
+        for day in days[:3]:
+            bd = {}
+            for key, label in (("two_board", "2板"), ("three_board", "3板"),
+                               ("four_board", "4板"), ("five_board", "5板"),
+                               ("six_board", "6板"),
+                               ("seven_over", "7板+")):
+                arr = (day.get("boards") or {}).get(key) or []
+                if not arr:
+                    continue
+                bd[label] = {
+                    "count": len(arr),
+                    "names": [str(x.get("name") or x.get("ticker") or "")
+                              for x in arr[:10]],
+                }
+            if bd:
+                ladder.append({"date": day.get("date"), "boards": bd})
+        out["ladder"] = ladder
+    return out
+
+
+def _ai_fy_hot_rows(data, key, n):
+    rows = []
+    for it in ((data.get(key) or {}).get("item") or [])[:n]:
+        th = str(it.get("thscode") or "").upper()
+        rows.append({
+            "rank": it.get("rank"),
+            "code": it.get("ticker")
+            or (_fuyao_code_from_thscode(th) or "")[2:],
+            "name": it.get("name"),
+            "heat": it.get("heat"),
+            "rank_change": it.get("rank_change"),
+            "trend": it.get("rank_trend"),
+        })
+    return rows
+
+
+def _ai_tool_market_heatmap(ctx, args):
+    """全市场/自选热力图：行业涨跌聚合 + 摘要 + 行业/个股明细。"""
+    period = str(args.get("period") or "day").lower()
+    if period not in ("day", "5d", "20d"):
+        period = "day"
+    scope = str(args.get("scope") or "all").lower()
+    if scope not in ("all", "watch"):
+        scope = "all"
+    codes = None
+    if scope == "watch":
+        get_w = (ctx or {}).get("watchlist")
+        codes = []
+        if callable(get_w):
+            try:
+                codes = list(get_w() or [])
+            except Exception:
+                codes = []
+        if not codes:
+            return _ai_tool_json({
+                "available": False,
+                "note": "自选池为空：请先在左侧自选池添加 A 股，或用 scope=all。"})
+    if period == "day" and not _fuyao_ready():
+        return _ai_tool_json({
+            "available": False,
+            "note": "当日热力图需 Fuyao API Key（设置→数据源）；无 Key 可用 "
+                    "period=5d/20d 走本地全市场日K，或 get_industry_strength。"})
+    try:
+        data = fetch_fuyao_heatmap(period, codes=codes)
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"热力图获取失败: {str(e)[:160]}"})
+    summ = data.get("summary") or {}
+    out = {
+        "period": data.get("period"), "date": data.get("date"),
+        "source": data.get("source"), "scope": data.get("scope"),
+        "summary": {
+            "n": summ.get("n"), "up": summ.get("up"),
+            "down": summ.get("down"), "flat": summ.get("flat"),
+            "avg_pct": _ai_r(summ.get("avg")),
+            "median_pct": _ai_r(summ.get("median")),
+            "turnover_yi": (_ai_r(float(summ.get("turnover") or 0) / 1e8, 1)
+                            if summ.get("turnover") is not None else None),
+            "limit_up_approx": summ.get("limit_up_approx"),
+            "limit_down_approx": summ.get("limit_down_approx"),
+        },
+    }
+
+    def _stk(x):
+        return {
+            "code": x.get("ticker") or x.get("code"),
+            "name": x.get("name"),
+            "price": _ai_r(x.get("price")),
+            "chg_pct": _ai_r(x.get("chg")),
+            "mktcap_yi": _ai_r(float(x.get("mktcap") or 0) / 1e8, 1),
+        }
+
+    def _sec(g, detail=False):
+        o = {
+            "name": g.get("name"), "rank_by_mktcap": g.get("rank"),
+            "count": g.get("count"),
+            "chg_cap_pct": _ai_r(g.get("chg_cap")),
+            "chg_eq_pct": _ai_r(g.get("chg_eq")),
+            "breadth_pct": _ai_r(g.get("breadth"), 1),
+            "up": g.get("up"), "down": g.get("down"),
+            "mktcap_yi": _ai_r(float(g.get("mktcap") or 0) / 1e8, 0),
+        }
+        if detail:
+            its = g.get("items") or []
+            o["top_by_cap"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: -(x.get("mktcap") or 0))[:8]]
+            o["top_gainers"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: -(x.get("chg") or 0))[:5]]
+            o["top_losers"] = [
+                _stk(x) for x in sorted(
+                    its, key=lambda x: (x.get("chg") or 0))[:5]]
+        return o
+
+    sectors = data.get("sectors") or []
+    if scope == "watch":
+        top = _ai_tool_int(args.get("top"), 20, 1, 50)
+        items = sorted(data.get("items") or [],
+                       key=lambda x: -(x.get("chg") or 0))
+        out["items"] = [dict(_stk(x), industry=x.get("industry"))
+                        for x in items[:top]]
+    else:
+        top = _ai_tool_int(args.get("top"), 10, 1, 30)
+        ranked = sorted(sectors, key=lambda g: -(g.get("chg_cap") or 0))
+        out["sectors_strong"] = [_sec(g) for g in ranked[:top]]
+        out["sectors_weak"] = [
+            _sec(g) for g in sorted(
+                sectors, key=lambda g: (g.get("chg_cap") or 0))[:top]]
+        sect_arg = str(args.get("sector") or "").strip()
+        if sect_arg:
+            s_l = sect_arg.lower()
+            matches = [g for g in sectors
+                       if s_l in str(g.get("name") or "").lower()]
+            if not matches:
+                out["sector_note"] = (
+                    f"未找到行业「{sect_arg}」；可参考 sectors_strong/"
+                    "sectors_weak 中的行业名称重试")
+            else:
+                out["sector_detail"] = [
+                    _sec(g, detail=True) for g in matches[:2]]
+        else:
+            out["sectors_by_cap_top"] = [
+                _sec(g) for g in sectors[:min(8, len(sectors))]]
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    try:
+        ind_cur = ((_a_share_meta_map().get(cur) or {}).get("industry")
+                   if cur else "")
+    except Exception:
+        ind_cur = ""
+    if ind_cur:
+        hit = next((g for g in sectors if g.get("name") == ind_cur), None)
+        if hit:
+            out["current_industry"] = _sec(hit)
+    return _ai_tool_json(out)
+
+
+def _ai_tool_industry_strength(ctx, args):
+    """行业强度矩阵（本地全市场日K等权）：强势/弱势行业 + 选中行业明细。"""
+    top = _ai_tool_int(args.get("top"), 10, 1, 30)
+    try:
+        data = fetch_industry_strength()
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"行业强度获取失败: {str(e)[:160]}"})
+    mkt = data.get("market") or {}
+    inds = data.get("industries") or []
+
+    def _stk(s):
+        return {
+            "code": s.get("code"), "name": s.get("name"),
+            "price": _ai_r(s.get("price")),
+            "chg_pct": _ai_r(s.get("chg")),
+            "ret5_pct": _ai_r(s.get("ret5")),
+            "ret20_pct": _ai_r(s.get("ret20")),
+            "mktcap_yi": _ai_r(float(s.get("mktcap") or 0) / 1e8, 1),
+        }
+
+    def _ind(row, detail=False):
+        o = {
+            "name": row.get("name"), "rank": row.get("rank"),
+            "strength": _ai_r(row.get("strength"), 1),
+            "chg_pct": _ai_r(row.get("chg")),
+            "ret5_pct": _ai_r(row.get("ret5")),
+            "ret20_pct": _ai_r(row.get("ret20")),
+            "excess20_pp": _ai_r(row.get("excess20")),
+            "accel_pp": _ai_r(row.get("accel")),
+            "breadth_pct": _ai_r(row.get("breadth"), 1),
+            "count": row.get("count"),
+            "mktcap_yi": _ai_r(float(row.get("mktcap") or 0) / 1e8, 0),
+        }
+        heat = row.get("heat") or []
+        hv = next((x for x in reversed(heat) if x is not None), None)
+        o["heat_z_latest"] = _ai_r(hv)
+        if detail:
+            cv = [x for x in (row.get("curve") or []) if x is not None]
+            if len(cv) >= 2 and cv[0]:
+                o["curve_ret_pct"] = _ai_r((cv[-1] / cv[0] - 1) * 100)
+            o["heat_5d"] = [_ai_r(x) for x in heat[-5:]]
+            o["stocks_top_by_cap"] = [
+                _stk(s) for s in (row.get("stocks") or [])[:12]]
+        return o
+
+    out = {
+        "date": data.get("date"), "source": data.get("source"),
+        "market": {
+            "ret5_pct": _ai_r(mkt.get("ret5")),
+            "ret20_pct": _ai_r(mkt.get("ret20")),
+            "breadth_pct": _ai_r(mkt.get("breadth"), 1),
+            "up": mkt.get("up"), "n": mkt.get("n"),
+            "top3_share_pct": _ai_r(mkt.get("top3_share"), 1),
+        },
+        "industries_strong": [_ind(x) for x in inds[:top]],
+        "industries_weak": [_ind(x) for x in list(reversed(inds))[:min(top, 10)]],
+    }
+    ind_arg = str(args.get("industry") or "").strip()
+    if ind_arg:
+        s_l = ind_arg.lower()
+        matches = [x for x in inds
+                   if s_l in str(x.get("name") or "").lower()]
+        if matches:
+            out["industry_detail"] = [
+                _ind(x, detail=True) for x in matches[:2]]
+        else:
+            out["industry_note"] = (
+                f"未找到行业「{ind_arg}」；可参考 industries_strong/"
+                "industries_weak 中的行业名称重试")
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    try:
+        ind_cur = ((_a_share_meta_map().get(cur) or {}).get("industry")
+                   if cur else "")
+    except Exception:
+        ind_cur = ""
+    if ind_cur:
+        hit = next((x for x in inds if x.get("name") == ind_cur), None)
+        if hit:
+            out["current_industry"] = _ind(hit)
+    return _ai_tool_json(out)
+
+
+def _ai_tool_limit_overview(ctx, args):
+    """Fuyao 涨停情绪：统计/晋级率/涨停池/炸板池/跌停池/连板天梯。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    pool = str(args.get("pool") or "all").lower()
+    if pool not in ("all", "up", "break", "down", "ladder"):
+        pool = "all"
+    limit = _ai_tool_int(args.get("limit"), 12, 1, 50)
+    try:
+        lo = _ai_fy_cached("limit_overview", 45,
+                           lambda: fetch_fuyao_limit_overview(True))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"涨停情绪获取失败: {str(e)[:160]}"})
+    out = _ai_fy_limit_brief(lo, limit=limit, pool=pool)
+    errs = [f"{k}={lo.get(k + '_err')}" for k in
+            ("up", "break", "down", "ladder") if lo.get(k + "_err")]
+    if errs:
+        out["partial_errors"] = errs
+    return _ai_tool_json(out)
+
+
+def _ai_tool_hot_radar(ctx, args):
+    """Fuyao 热股雷达：热股榜 + 飙升榜 + 可选个股近20日排名走势。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    period = str(args.get("period") or "day").lower()
+    period = "hour" if period in ("hour", "1h", "小时", "小时榜") else "day"
+    limit = _ai_tool_int(args.get("limit"), 15, 1, 50)
+    try:
+        data = _ai_fy_cached(
+            f"hot:{period}", 45,
+            lambda: fetch_fuyao_hot_radar(period, 50))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"热股榜获取失败: {str(e)[:160]}"})
+    out = {
+        "period": data.get("period"),
+        "hot": _ai_fy_hot_rows(data, "hot", limit),
+        "skyrocket": _ai_fy_hot_rows(data, "skyrocket", limit),
+    }
+    code = str(args.get("code") or "").strip()
+    cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+    full = ""
+    if code:
+        try:
+            full = normalize_code(code)
+        except Exception:
+            full = ""
+    elif cur:
+        full = cur
+    th = _fuyao_thscode(full) if full else None
+    if code and not th:
+        out["trend_note"] = "热榜排名走势仅支持沪深京 A 股代码"
+    elif th:
+        try:
+            tr = _ai_fy_cached(
+                f"hot_trend:{th}", 120,
+                lambda: fetch_fuyao_hot_rank_trend(th, 20))
+            if tr.get("error"):
+                out["trend_error"] = str(tr.get("error"))[:120]
+            else:
+                items = [x for x in (tr.get("item") or [])
+                         if x.get("rank") is not None]
+                out["trend"] = {
+                    "code": full,
+                    "latest_rank": (items[-1].get("rank")
+                                    if items else None),
+                    "recent": [{"date": str(x.get("date") or "")[5:],
+                                "rank": x.get("rank")}
+                               for x in items[-10:]],
+                }
+        except Exception as e:
+            out["trend_error"] = str(e)[:120]
+    return _ai_tool_json(out)
+
+
+def _ai_tool_dragon_tiger(ctx, args):
+    """Fuyao 龙虎榜（全部/机构/游资榜），可按 code 查单股上榜记录。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    bt = str(args.get("board_type") or "all").strip().lower()
+    bt = {"all": "all", "全部": "all", "org": "org", "机构": "org",
+          "机构榜": "org", "hot_money": "hot_money", "游资": "hot_money",
+          "游资榜": "hot_money"}.get(bt, "all")
+    limit = _ai_tool_int(args.get("limit"), 15, 1, 30)
+    try:
+        data = _ai_fy_cached(
+            f"dragon:{bt}", 60,
+            lambda: fetch_fuyao_dragon_tiger(bt))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"龙虎榜获取失败: {str(e)[:160]}"})
+    out = {
+        "trade_date": data.get("trade_date"), "board_type": bt,
+        "count": data.get("count"), "stock_count": data.get("stock_count"),
+    }
+    code = str(args.get("code") or "").strip()
+    th_filter = None
+    if code:
+        try:
+            th_filter = _fuyao_thscode(normalize_code(code))
+        except Exception:
+            th_filter = None
+    if bt == "hot_money":
+        rows = []
+        for it in (data.get("hot_money_items") or [])[:limit]:
+            rows.append({
+                "name": it.get("name"),
+                "buying_yi": _ai_r(float(it.get("buying") or 0) / 1e8, 2),
+                "stocks": [
+                    f"{r.get('name')}({r.get('ticker')})"
+                    for r in (it.get("rows") or [])[:10]],
+            })
+        out["hot_money"] = rows
+        if th_filter:
+            hit = []
+            for it in (data.get("hot_money_items") or []):
+                for r in (it.get("rows") or []):
+                    if str(r.get("thscode") or "").upper() == th_filter:
+                        hit.append({
+                            "hot_money": it.get("name"),
+                            "stock": r.get("name"),
+                            "net_buy_yi": _ai_r(
+                                float(r.get("net_value") or 0) / 1e8, 2),
+                            "hot_money_net_yi": _ai_r(
+                                float(r.get("hot_money_item_net_value")
+                                      or r.get("hot_money_net_value") or 0)
+                                / 1e8, 2),
+                        })
+            out["code_matches"] = hit
+    else:
+        items = data.get("stock_items") or []
+        if th_filter:
+            items = [x for x in items
+                     if str(x.get("thscode") or "").upper() == th_filter]
+        rows = []
+        for it in items[:limit]:
+            chg = it.get("change")
+            nr = it.get("net_rate")
+            orr = it.get("org_net_rate")
+            row = {
+                "code": it.get("ticker"), "name": it.get("name"),
+                "chg_pct": (_ai_r(float(chg) * 100)
+                            if chg is not None else None),
+                "net_buy_yi": _ai_r(
+                    float(it.get("net_value") or 0) / 1e8, 2),
+                "net_rate_pct": (_ai_r(float(nr) * 100)
+                                 if nr is not None else None),
+                "org_net_yi": (_ai_r(
+                    float(it.get("org_net_value") or 0) / 1e8, 2)
+                    if it.get("org_net_value") is not None else None),
+                "hot_money_net_yi": (_ai_r(
+                    float(it.get("hot_money_net_value") or 0) / 1e8, 2)
+                    if it.get("hot_money_net_value") is not None else None),
+                "range_days": it.get("range_days"),
+                "reason": str(it.get("limit_reason") or "")[:60],
+                "concepts": [
+                    str(c.get("name")) for c in (it.get("concept_list") or [])
+                    if isinstance(c, dict) and c.get("name")][:4],
+            }
+            if bt == "org":
+                row["org_net_rate_pct"] = (
+                    _ai_r(float(orr) * 100) if orr is not None else None)
+                row["org_buy_num"] = it.get("org_buy_num")
+                row["org_sell_num"] = it.get("org_sell_num")
+            rows.append(row)
+        out["stocks"] = rows
+        if th_filter and not rows:
+            out["note"] = f"该榜单中未找到 {code}"
+    return _ai_tool_json(out)
+
+
+def _ai_tool_watchlist_anomaly(ctx, args):
+    """Fuyao 自选股异动监控：行情快照 + 当日异动原因 + 严重异动名单。"""
+    if not _fuyao_ready():
+        return _ai_tool_json({"available": False,
+                              "note": _ai_fy_unavailable()})
+    raw = args.get("codes")
+    if isinstance(raw, str):
+        parts = [x.strip() for x in
+                 re.split(r"[,，\s;；]+", raw) if x.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        parts = []
+    source = "指定代码"
+    if not parts:
+        get_w = (ctx or {}).get("watchlist")
+        if callable(get_w):
+            try:
+                parts = [str(x) for x in (get_w() or [])]
+            except Exception:
+                parts = []
+        source = "自选池"
+        if not parts:
+            cur = str((ctx or {}).get("res", {}).get("full_code") or "")
+            if cur and _fuyao_thscode(cur):
+                parts = [cur]
+                source = "当前标的（自选池为空）"
+    codes = []
+    for c in parts:
+        try:
+            full = normalize_code(c)
+        except Exception:
+            continue
+        if not _fuyao_thscode(full):
+            continue
+        try:
+            if _is_etf(full):
+                continue
+        except Exception:
+            pass
+        if full not in codes:
+            codes.append(full)
+    if not codes:
+        return _ai_tool_json({
+            "available": False,
+            "note": "没有可用的 A 股代码（自选池为空、指定代码非沪深京 A 股或均为 ETF）。"})
+    limit = _ai_tool_int(args.get("limit"), 30, 1, 80)
+    only = bool(args.get("only_anomaly"))
+    try:
+        data = _ai_fy_cached(
+            "watch_anom:" + ",".join(codes[:80]), 20,
+            lambda: fetch_fuyao_watchlist_anomaly(codes))
+    except Exception as e:
+        return _ai_tool_json({
+            "available": False, "note": f"自选异动获取失败: {str(e)[:160]}"})
+    quotes = data.get("quotes") or {}
+    by_th = {}
+    for it in (data.get("anomalies") or []):
+        th = str(it.get("thscode") or "").upper()
+        if not th:
+            continue
+        rec = by_th.setdefault(th, {"tags": [], "content": [],
+                                    "keywords": []})
+        tg = it.get("tag_name")
+        if tg and tg not in rec["tags"]:
+            rec["tags"].append(tg)
+        ct = it.get("analysis_content")
+        if ct and ct not in rec["content"]:
+            rec["content"].append(ct)
+        for k in (it.get("keyword_list") or []):
+            if k and k not in rec["keywords"]:
+                rec["keywords"].append(k)
+    rows = []
+    n_anom = 0
+    for c in codes[:limit]:
+        q = quotes.get(c) or quotes.get(c[2:]) or {}
+        th = (_fuyao_thscode(c) or "").upper()
+        rec = by_th.get(th) or {}
+        has = bool(rec.get("tags") or rec.get("content")
+                   or rec.get("keywords"))
+        if has:
+            n_anom += 1
+        if only and not has:
+            continue
+        row = {
+            "code": c, "name": q.get("name") or "",
+            "price": _ai_r(q.get("price")), "chg_pct": _ai_r(q.get("chg")),
+        }
+        if has:
+            row["anomaly"] = {
+                "tags": rec["tags"],
+                "content": rec["content"][:3],
+                "keywords": rec["keywords"][:6],
+            }
+        rows.append(row)
+    mon = ((data.get("monitor") or {}).get("item") or [])
+    mon_rows = []
+    for it in mon[:15]:
+        th = str(it.get("thscode") or "").upper()
+        code = _fuyao_code_from_thscode(th) or th
+
+        def _ds(ms):
+            try:
+                return (_fuyao_dt(ms).strftime("%Y-%m-%d")
+                        if ms else "-")
+            except Exception:
+                return "-"
+        mon_rows.append({
+            "code": code, "name": it.get("name"),
+            "label": it.get("monitor_label"),
+            "start": _ds(it.get("start_date_ms")),
+            "end": _ds(it.get("end_date_ms")),
+        })
+    out = {
+        "source": source, "n_codes": len(codes),
+        "n_with_anomaly": n_anom, "quotes": rows,
+        "monitor": mon_rows, "monitor_total": len(mon),
+    }
+    if data.get("errors"):
+        out["errors"] = data["errors"]
+    return _ai_tool_json(out)
+
+
+def _ai_fy_panorama():
+    """Fuyao 盘面摘要（供 get_market_overview 一次拿到情绪/热股/行业）。"""
+    out = {}
+    try:
+        lo = _ai_fy_cached("limit_overview", 45,
+                           lambda: fetch_fuyao_limit_overview(True))
+        out["limit"] = _ai_fy_limit_brief(lo, limit=5, pool="up")
+    except Exception as e:
+        out["limit_error"] = str(e)[:100]
+    try:
+        hot = _ai_fy_cached(
+            "hot:day", 45, lambda: fetch_fuyao_hot_radar("day", 50))
+        out["hot_top"] = _ai_fy_hot_rows(hot, "hot", 8)
+        out["skyrocket_top"] = _ai_fy_hot_rows(hot, "skyrocket", 5)
+    except Exception as e:
+        out["hot_error"] = str(e)[:100]
+    try:
+        st = fetch_industry_strength()
+        inds = st.get("industries") or []
+        out["industries_top"] = [
+            {"name": x.get("name"), "rank": x.get("rank"),
+             "strength": _ai_r(x.get("strength"), 1),
+             "chg_pct": _ai_r(x.get("chg")),
+             "ret5_pct": _ai_r(x.get("ret5")),
+             "ret20_pct": _ai_r(x.get("ret20")),
+             "excess20_pp": _ai_r(x.get("excess20")),
+             "accel_pp": _ai_r(x.get("accel")),
+             "breadth_pct": _ai_r(x.get("breadth"), 1)}
+            for x in inds[:5]]
+        out["industries_bottom"] = [
+            {"name": x.get("name"), "rank": x.get("rank"),
+             "strength": _ai_r(x.get("strength"), 1),
+             "ret5_pct": _ai_r(x.get("ret5")),
+             "excess20_pp": _ai_r(x.get("excess20"))}
+            for x in list(reversed(inds))[:3]]
+    except Exception as e:
+        out["industry_error"] = str(e)[:100]
+    return out
+
+
 def _ai_tool_market_overview(ctx, args):
     """Market panorama: breadth + limit stats + sector leaders/laggards + indices."""
     res = (ctx or {}).get("res") or {}
@@ -22086,6 +23382,16 @@ def _ai_tool_market_overview(ctx, args):
         st = market_limit_stats()
         if st:
             out["limit"] = st
+        if _fuyao_ready():
+            try:
+                out["fuyao_panorama"] = _ai_fy_panorama()
+                out["fuyao_note"] = (
+                    "Fuyao 盘面摘要；明细按需调用 get_limit_overview / "
+                    "get_hot_radar / get_dragon_tiger / "
+                    "get_watchlist_anomaly / get_industry_strength / "
+                    "get_market_heatmap")
+            except Exception as e:
+                out["fuyao_error"] = str(e)[:120]
     try:
         out["indices"] = market_index_rows(mk)
     except Exception as e:
@@ -22406,6 +23712,12 @@ _AI_TOOL_FUNCS = {
     "open_stock": _ai_tool_open_stock,
     "get_order_book": _ai_tool_order_book,
     "get_market_overview": _ai_tool_market_overview,
+    "get_market_heatmap": _ai_tool_market_heatmap,
+    "get_industry_strength": _ai_tool_industry_strength,
+    "get_limit_overview": _ai_tool_limit_overview,
+    "get_hot_radar": _ai_tool_hot_radar,
+    "get_dragon_tiger": _ai_tool_dragon_tiger,
+    "get_watchlist_anomaly": _ai_tool_watchlist_anomaly,
     "get_kline": _ai_tool_kline,
     "get_positions": _ai_tool_positions,
     "get_indicators": _ai_tool_indicators,
@@ -22456,9 +23768,106 @@ def ai_tool_specs():
         {"type": "function", "function": {
             "name": "get_market_overview",
             "description": "获取大盘全景：涨跌家数、涨停/跌停家数（A股本地库近似）、"
-                           "行业板块涨幅前/后三、主要指数涨跌与市场简报。"
-                           "判断市场情绪、风险偏好、板块轮动时调用。",
+                           "行业板块涨幅前/后三、主要指数涨跌与市场简报；配置 "
+                           "Fuyao Key 时还附 Fuyao 盘面摘要（涨停情绪/热股榜/"
+                           "行业强度）。判断市场情绪、风险偏好、板块轮动时调用；"
+                           "需要涨停池/龙虎榜/热榜走势/异动/行业明细/热力图时"
+                           "再调对应专用工具。",
             "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {
+            "name": "get_market_heatmap",
+            "description": "获取全市场/自选热力图数据：涨跌家数/平均/中位/"
+                           "成交额/涨跌停近似，行业涨跌聚合（市值加权与等权、"
+                           "广度、市值）与强弱行业榜，可指定行业看 Top 成分与"
+                           "涨跌幅前列，并附当前标的所属行业。period=day 走 "
+                           "Fuyao 全市场实时快照（需 Key），5d/20d 走本地全"
+                           "市场日K；判断赚钱效应、行业热度和风格轮动时调用。",
+            "parameters": {"type": "object", "properties": {
+                "period": {"type": "string", "enum": ["day", "5d", "20d"],
+                           "description": "周期：day=当日实时 / 5d / 20d",
+                           "default": "day"},
+                "scope": {"type": "string", "enum": ["all", "watch"],
+                          "description": "all=全市场，watch=左侧自选池 A 股",
+                          "default": "all"},
+                "sector": {"type": "string",
+                           "description": "可选行业名称（支持子串匹配），返回"
+                                          "该行业 Top 市值/涨幅/跌幅成分"},
+                "top": {"type": "integer", "description": "各榜单条数，1-30",
+                        "default": 10}}}}},
+        {"type": "function", "function": {
+            "name": "get_industry_strength",
+            "description": "获取行业强度矩阵（本地全市场完整日K等权口径）："
+                           "全市场5/20日收益与广度、强势/弱势行业榜（强度分、"
+                           "20日超额、5日强度变化、宽度、成交/市值），可指定"
+                           " industry 查看近30日相对曲线、近5日横截面热度与"
+                           "Top20 成分股；自动附当前标的行业排名。判断板块"
+                           "轮动、选强势行业与风格时调用。",
+            "parameters": {"type": "object", "properties": {
+                "industry": {"type": "string",
+                             "description": "可选行业名称（子串匹配）看明细"},
+                "top": {"type": "integer", "description": "强弱榜条数，1-30",
+                        "default": 10}}}}},
+        {"type": "function", "function": {
+            "name": "get_limit_overview",
+            "description": "获取 A 股涨停情绪（Fuyao，需配置 Key；休市日自动"
+                           "回补最近交易日）：涨停/开板/触及/封板率/最高连板/"
+                           "晋级率，涨停池（连板/时间/封单/原因）、炸板池、"
+                           "跌停池、近3日连板天梯。判断短线情绪、打板环境、"
+                           "连板生态时调用；可按 pool 只取所需池子省 token。",
+            "parameters": {"type": "object", "properties": {
+                "pool": {"type": "string",
+                         "enum": ["all", "up", "break", "down", "ladder"],
+                         "description": "池子：all/up=涨停/break=炸板/"
+                                        "down=跌停/ladder=连板天梯",
+                         "default": "all"},
+                "limit": {"type": "integer",
+                          "description": "各池条数，1-50", "default": 12}}}}},
+        {"type": "function", "function": {
+            "name": "get_hot_radar",
+            "description": "获取 A 股热股雷达（Fuyao，需配置 Key）：热股榜"
+                           "与飙升榜（排名/热度/排名变动），并可查单只 A 股"
+                           "近20日热榜排名走势（未传 code 时默认当前标的）。"
+                           "判断市场关注度、题材人气与异动热度时调用。",
+            "parameters": {"type": "object", "properties": {
+                "period": {"type": "string", "enum": ["day", "hour"],
+                           "description": "day=24小时榜，hour=小时榜",
+                           "default": "day"},
+                "limit": {"type": "integer", "description": "榜单条数，1-50",
+                          "default": 15},
+                "code": {"type": "string",
+                         "description": "可选 A 股代码，查其近20日热榜走势"}}}}},
+        {"type": "function", "function": {
+            "name": "get_dragon_tiger",
+            "description": "获取 A 股龙虎榜（Fuyao，需配置 Key；最近交易日）："
+                           "全部/机构榜/游资榜，含涨跌幅、净买入额与净占比、"
+                           "机构净买、游资净买、上榜原因/概念、区间天数；游资榜"
+                           "按游资聚合关联股票。可传 code 查单股上榜记录。判断"
+                           "主力资金、机构/游资偏好时调用。",
+            "parameters": {"type": "object", "properties": {
+                "board_type": {"type": "string",
+                               "enum": ["all", "org", "hot_money"],
+                               "description": "all=全部/org=机构榜/"
+                                              "hot_money=游资榜",
+                               "default": "all"},
+                "code": {"type": "string",
+                         "description": "可选代码，仅返回该股上榜记录"},
+                "limit": {"type": "integer", "description": "条数，1-30",
+                          "default": 15}}}}},
+        {"type": "function", "function": {
+            "name": "get_watchlist_anomaly",
+            "description": "获取自选 A 股异动监控（Fuyao，需配置 Key）：自选"
+                           "池（或指定 codes）行情快照 + 当日异动标签/解读/"
+                           "关键词 + 当前严重异动/重点监控名单。判断自选股"
+                           "突发异动、监管监控风险时调用；自选池为空时回退"
+                           "当前 A 股标的。",
+            "parameters": {"type": "object", "properties": {
+                "codes": {"type": "string",
+                          "description": "可选代码串（逗号/空格分隔），留空=自选池"},
+                "only_anomaly": {"type": "boolean",
+                                 "description": "只返回有异动的股票",
+                                 "default": False},
+                "limit": {"type": "integer",
+                          "description": "最多返回股票数，1-80", "default": 30}}}}},
         {"type": "function", "function": {
             "name": "get_kline",
             "description": "获取任意股票/ETF日K线（默认当前标的，可用 code "

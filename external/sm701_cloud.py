@@ -4,7 +4,7 @@
 
 云端 sm701 概率预测服务（多市场，官方文档：<base>/docs）：
 
-    Base URL   https://quant.tail6a6cc8.ts.net/platform
+    Base URL   https://<quant-host>/platform
     POST /v1/predict   {"codes": ["sh600519", ...]} → results[].prob_up
     GET  /v1/balance   余额/限流（免费）
     GET  /health       探活（免费，无需鉴权）
@@ -16,7 +16,7 @@
 配置优先级（高 → 低）：
     环境变量 SM701_API_KEY / SM701_API_URL（推荐，避免明文落盘）
     ini [predict] sm701_cloud_key / sm701_cloud_url
-    默认 https://quant.tail6a6cc8.ts.net/platform（路径为空时自动补 /platform）
+    默认内置 quant 数据服务地址（路径为空时自动补 /platform；可用 SM701_API_URL 或配置覆盖）
 
 Key 形如 sk-sm-…（控制台创建，仅完整显示一次）；`sm701_cloud=0` 可显式停用。
 计费 ¥0.10/次（成功才计费，失败不计费），普通用户 2 秒/次；本模块内置

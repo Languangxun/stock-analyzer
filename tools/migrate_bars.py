@@ -31,6 +31,9 @@ def main() -> int:
         return 2
     st = ss.duck_status()
     print("DuckDB 状态:", st)
+    if st.get("mode") == "sqlite-fallback":
+        print("DuckDB 行情库正被另一进程占用（如已打开的 GUI），请先关闭后重试。")
+        return 3
     if not os.path.exists(args.src):
         print("源 SQLite 不存在:", args.src)
         return 2

@@ -12,10 +12,10 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
 - **多市场（v7.0.1，v7.3.0 外接算法化）——港股 / 美股 / 期货 / 加密 一键切换**：
   顶栏市场下拉，代码前缀 `hk00700 / usaapl / fugc / cryptobtcusdt`；
   K线/分时/快照/预测与 A股同库同链路（**v7.5.27 两机协同拉取**：quant 机
-  与本机直连源并行竞速、谁快用谁，日K实测 0.8~1.9s；快照 quant `/api/live`
+  与本地直连源并行竞速、谁快用谁，日K实测 0.8~1.9s；快照 quant `/api/live`
   秒级实时 tick 优先；旧分级链保留为兜底：加密=币安→quant→Yahoo，
   港美期=quant→TD/Yahoo；加密分时优先 Kraken 公共 OHLC，失败回落 Yahoo）；
-  **实时K线（v7.5.27，TradingView 式）**：交易时段（加密 7×24 / 港股
+  **实时K线（v7.5.27，行情图表式）**：交易时段（加密 7×24 / 港股
   09:30-16:00 / 美股 21:30-次日05:00 北京 / 期货日盘+夜盘）最后一根蜡烛
   与量柱每 3 秒原地变动，不再等 60 秒刷新；`ini [predict] live_chart=0` 可关；
   **纳斯达克 23/5 交易（v7.5.34 提前准备）**：2026-12-06 21:00 ET 起美股
@@ -36,7 +36,7 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   Logo 呼吸缩放 + 光晕扩散渐隐 + 窗口透明度呼吸 + 呼吸横条/加载省略号；
   sm701 接入时底部固定显示 powered by smlogo（40px 高平滑渲染）；
   加载完成透明淡出后显示主窗（最短展示 900ms）。
-- **分屏标签页（TradingView 式）**：图表上方标签条（代码+名称、`×` 关闭、
+- **分屏标签页（行情图表式）**：图表上方标签条（代码+名称、`×` 关闭、
   右键关闭其他、`+` 新建，重启恢复）；工具栏「分屏」或 `Ctrl+1/2/4` 切 1/2/4 屏，
   **4 屏默认自选前四**；每屏独立标的/副图指标/缩放/画线/分时，点击后台屏聚焦；
   顶栏画线工具组（v7.5.64：铅笔左键直接启用直线/右键菜单，直线 / 水平线 /
@@ -86,10 +86,15 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   状态提示并回退纯文本）；原生多模态模型仍直发图片。本地路由请求
   自动 `max_tokens=8192`+温度≤0.2（sm703 长推理不被截断），且带图
   工具轮未调 `draw_lines` 时自动补一轮【画线未完成】强制重试。
-- **AI Agent（v7.5.36 增强）**：可自行 `open_stock` 打开任意股票/ETF/港美期/加密
-  的 K线页并分析；`get_order_book` 读盘口五档/竞价/挂单量；`get_market_overview`
-  拿涨跌家数、涨停/跌停家数、板块涨幅前/后三、主要指数与市场简报；画线支持
-  水平线/斜线/标注/区间（zones）自由落图。
+- **AI Agent（v7.5.36 增强；v7.5.87 接入 Fuyao 新数据；v7.5.88 DuckDB 多窗口兼容）**：可自行 `open_stock`
+  打开任意股票/ETF/港美期/加密的 K线页并分析；`get_order_book` 读盘口五档/竞价/
+  挂单量；`get_market_overview` 拿涨跌家数、涨停/跌停家数、板块涨幅前/后三、
+  主要指数与市场简报，配置 Fuyao Key 时附盘面摘要；新增 **Fuyao 数据工具**
+  `get_market_heatmap`（全市场/自选热力图与行业强弱）、`get_industry_strength`
+  （行业强度矩阵与成分）、`get_limit_overview`（涨停情绪/连板天梯/三池）、
+  `get_hot_radar`（热股榜/飙升榜/排名走势）、`get_dragon_tiger`（龙虎榜）、
+  `get_watchlist_anomaly`（自选异动与严重异动监控），未配 Key 时明确提示并
+  回退本地口径；画线支持水平线/斜线/标注/区间（zones）自由落图。
 - **分市场交易/融资（v7.5.7；v7.5.12 加密回撤平仓 + 置信度杠杆）**：设置→交易/融资
   按市场勾选「允许融资」「允许做空」并设杠杆倍数（1~20）；默认关闭/1倍。
   K线多头显示 B/S，开启做空后空头侧显示 空/多；工具→信号胜率可选
@@ -145,8 +150,8 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   10 秒级更新、默认 240 根视野，源失败时状态栏警示并显示上次缓存；
   **面板长宽可调可折叠（v7.5.29）**：主图/成交量/指标副图之间与自选池/
   右侧栏边缘有**拖拽分隔条**（拖动调高调宽、双击折叠/恢复，尺寸记忆）；
-  图表背景为横纵网格（TradingView 式）；
-  **日K手势（v7.5.28 TradingView 式）**：滚轮缩放
+  图表背景为横纵网格（行情图表式）；
+  **日K手势（v7.5.28 行情图表式）**：滚轮缩放
   以光标为锚（鼠标下K线不动）、←/→平移、↑/↓或+/-缩放、Home 回最新；
   右侧栏新增**「数据表格」**面板（当前视野 OHLCV/涨跌%，随缩放平移同步），
   自选池为多列行情表（代码/名称/现价/涨跌%）；盘中刷新按周期自适应（1分 10s、5分 20s、15分 30s、
@@ -163,8 +168,8 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   **盘前 9:15~9:30 不生成彩色 T 日 K**（预测锚昨收、标「今日(T)」；
   行情快照缺时间时同样按盘前处理，不会把 T 日预测/幽灵K标成 T+1），
   盘中真实 T 日 bar 出现后，T 日预测以虚线空心叠加在同一根 K 上；
-- **外部策略导入（v6.6.0，股票策略工坊）**：设置→外部策略可导入桌面
-  `stock_strategy_studio` 的自定义策略 JSON（42 个技术指标、AND/OR、上穿/下穿、
+- **外部策略导入（v6.6.0，股票策略工坊）**：设置→外部策略可导入本地
+  桌面目录 `stock_strategy_studio` 的自定义策略 JSON（42 个技术指标、AND/OR、上穿/下穿、
   区间、较前值升/降）。启用后单股买卖点直接按导入规则生成，**不参与消融、
   不使用风险偏好**，交易层改用**止损% / 止盈% / 最长持有天数**显式参数；
   信号胜率面板、交易明细与导出同步支持；
@@ -199,7 +204,7 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   （v6.2.4，ini `[picks] exclude_loss=0` 可关；估值快照来自代码表刷新，
   不参与历史回测），给出建议手数/金额/参考止损；
 - **`sm701` 外接算法（v7.3.0 起，替代已删除的 `test` 实验档；v7.4.0 兼容新克隆）**：
-  以「外接算法」形态隔离接入桌面 `sm70x` 库——代码在 `external/sm701_ext.py`
+  以「外接算法」形态隔离接入本地 `sm70x` 数据目录——代码在 `external/sm701_ext.py`
   （适配层本文件入库；sm701 数据+模型目录在仓库外，git 不分发，
   `build_client_zip.py` 打包后自检私有文件名/特征名）。开关：
   `ini [predict] sm701_ext`（默认 1 接入；0=断开，hk/us/futures/crypto 只看行情不出买卖点，
@@ -208,19 +213,22 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   sm701 策略（v7.3.5））。多市场：cn/hk/us/futures/**crypto** 各有生产三周期模型
   （`prod_{hk|us|fut|crypto}_h{1,5,10}_tech.txt` 等权平均），样本外概率落盘 +
   全市场截面实时复算（v7.3.5 口径）；
-  **加密小时模型（v7.5.6，本机可选）**：本机 `~/桌面/sm701` 存在
+  **加密小时模型（v7.5.6，本地可选）**：本地 sm70x 数据目录存在
   `output/crypto_hourly_daily_probs.csv.gz` 时，crypto 买卖点优先用
   `prod_crypto_hourly_k24` 小时模型（每 UTC 日最后一小时概率），日线
   h1/h5/h10 作兜底；模型/小时库/生成脚本均在仓库外，git 不分发、不上传；
-  本机可用 `~/桌面/sm701/sync_quant_crypto.sh` 从 quant 机拉取并重算；
+  可用数据目录内的同步脚本从 quant 数据服务拉取并重算（脚本按实际部署放置，
+  不在仓库内）；
   **sm702 止损否决（v7.5.11，默认关）**：设置→外部策略 勾选后只读
-  `~/桌面/sm702/outputs_crypto/` 的 walk-forward 预测与最新信号；crypto
+  `sm702/outputs_crypto/`（位于本地 sm70x 数据目录，可用 `SM702_DIR` 指定）
+  的 walk-forward 预测与最新信号；crypto
   BUY 连续 N 日处于止损概率 top-q 时否决（图上空心「B否」），仓位倍数按
   sm702 胜率缩放（可调 q / persist / mult_scale / mult_max / min_rate）。
   sm701 的买卖阈值与开关也移到该页（内调参）；模型/数据仍在仓库外、不上传；
   **云 API 兜底（v7.5.21）**：本地没有 sm70x 模型时，可在 设置→外部策略
-  填写 StockModel 云 Key（`https://quant.tail6a6cc8.ts.net/platform`，
-  `sk-sm-…`；环境变量 `SM701_API_KEY` 优先，避免明文落盘），用云端
+  填写 StockModel 云 Key（服务地址形如 `https://<quant-host>/platform`，
+  可在设置或环境变量 `SM701_API_URL` 配置；`sk-sm-…`；环境变量
+  `SM701_API_KEY` 优先，避免明文落盘），用云端
   「最新数据时点」概率给 hk/us/期货/加密 出最新一日 sm701 买卖点
   （云端不发布历史概率序列，历史回测仍需本地模型；Key 无效/余额不足/
   限流均不计费，内置 2 秒节流 + 5 分钟结果缓存）；「测试连接」调
@@ -229,11 +237,10 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
 
   策略工坊绑定优先。**v7.5.9**：crypto 默认启用 `[trade] trend_crypto=1`
   ——收盘跌破 MA60 的 BUY 不生成（不逆势抄底），SELL 保留用于离场；
-  回测层开空同样要求收盘跌破 MA60，平仓不受限。本机 `crypto_hourly.db`
-  已从 quant 快照拷贝/校验并重算日聚合概率
-  （1,223,156 行，至 2026-11-22 06:00 UTC；库与模型仍在仓库外、不上传）。
+  回测层开空同样要求收盘跌破 MA60，平仓不受限。本地 `crypto_hourly.db`
+  可从 quant 快照拷贝/校验并重算日聚合概率（库与模型仍在仓库外、不上传）。
   v7.4.0：行情库兼容
-  `~/桌面/global_daily.db`（统一
+  `global_daily.db`（默认位于本地桌面目录，可用 `SM70_DB` 指定；统一
   `daily_bars.market` 表）；模型 .txt 被 git 转成 CRLF 也能加载；`stock_cache.db` /
   历史预测文件缺失时自动降级（主库行情 + 实时复算）；路径可用
   `SM70_DIR/DB/MODEL/PRED`（兼容 `SM701_*`）。**关于页**仅在检测到
@@ -241,21 +248,25 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   （v7.5.2），开源无模型环境不显示任何 SM 标识。
   **注意**：sm701 是「次日开盘买→收盘卖」的日内口径，A 股 T+1 不可当日卖出，
  与本仓库 T 收盘口径回测错位（详见「三档策略」末 sm701 对照节），仅作研究观察；
-- **quant 每日消融数据接入（v7.4.2；v7.4.9 quant-only；v7.5.60/61 quant 优先 + 失败回退）**：
+- **quant 每日消融数据接入（v7.4.2；v7.4.9 quant-only；v7.5.60/61 quant 优先；v7.5.90 默认 quant）**：
   工具→数据工具「quant 消融数据接入」→「立即同步最新消融」，或启动/切股时自动
-  后台同步 `https://quant.tail6a6cc8.ts.net/download?file=public/ablation/latest.csv`
-  （v7.5.61 实测端点；兼容旧 `/downloads/...` 与 `/platform/downloads/...`）——
-  约 5460 只 × 保守/稳健/激进三档策略 + 验证指标（实测 5462 只、批次 2026-12-05）；
+  后台同步默认 quant 数据服务的 `public/ablation/latest.csv`
+  （服务地址可用 `ini [predict] ablation_url` 或 `ablation_quant.py --base`
+  配置；兼容旧 `/downloads/...` 与 `/platform/downloads/...` 路径）——
+  约 5460 只 × 保守/稳健/激进三档策略 + 验证指标；
   转换后写 `research/ablation_gui_cache.json`，三档窗/全部组合直接可用，
   还可「应用推荐档到全部策略缓存」；quant 批次可能周更，缓存按批次 ts 与
-  文件 mtime 取新、有效期 30 天。**默认 quant 优先**（`ablation_sync=1`），
-  同步连续失败达 `ablation_retries`（默认 3）次才回退本地消融
-  （`local_ablation=1` 允许回退），成功即清零；设 `local_ablation=0` 则
-  **不再本地跑消融**，旧策略过期强制换 quant 推荐档；缓存缺失自动下载，
-  ETF/指数等未覆盖标的明确提示（指数走本地消融，v7.5.63 起完成后自动应用
-  推荐档并重新分析，不再弹窗等选择）。`ini [predict] ablation_sync=0` 关自动同步、
+  文件 mtime 取新、有效期 30 天。**默认 quant 为消融来源**
+  （`ablation_sync=1`、`local_ablation=0`）：**不再本地跑消融**，旧策略过期
+  强制换 quant 推荐档；缓存缺失自动下载，ETF/指数等未覆盖标的明确提示；
+  如需本地回退/重算，在设置→预测参数勾选「允许本地消融」或设
+  `ini [predict] local_ablation=1`（quant 连续失败达 `ablation_retries`
+  次后才回退本地，成功即清零）。`ini [predict] ablation_sync=0` 关自动同步、
   `ablation_url` 换源；也可单独运行 `python ablation_quant.py`（`--offline`
   用已下载文件、`--file` 指定本地 CSV）。原始数据存 `research/ablation_quant/`，不入库。
+  **消融结果消费方式（v7.5.89）**：设置→预测参数→消融策略选择支持
+  「三档推荐 / 全部组合 / **自动选择**」；自动选择免弹窗，按消融推荐档
+  自动写入策略缓存并重新分析。
 - **auto 风险偏好（v7.3.1，`ini [predict] risk_mode=auto`）**：大盘 BOLL
   三等分自动切换——上证收盘在 BOLL(20,2) 带内位置下 1/3→保守（贴下轨）、
   中 1/3→稳健（中轨附近）、上 1/3→激进（贴上轨），单股交易层参数与信号
@@ -304,18 +315,35 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   页面永远停在「后台计算中…」——改按「代码+策略签名」比对，策略未变照常
   渲染，策略已变自动按新策略重算；②工具窗在分析前打开时给出明确提示，
   分析完成后自动补算；③结果顶部标注「当前策略 + 回测窗口」；
-- **Fuyao 首选源 + 右侧栏盘面（v7.5.84）**：配置 Fuyao API Key 后，A 股
+- **图表标签页与内嵌工具页（v7.5.86）**：主界面图表布局标签条右端新增「工具」标签
+  （与图表标签并列，点击切换中部视图，不再弹独立工具窗）；「工具」按钮/菜单直达并
+  复用状态，首次打开懒构建；内含 **信号胜率 / 基本面 / 数据工具 / 策略工坊 / 热力图 /
+  行业强度 / 多股同屏** 7 个子标签页。新增图表面板：**热力图**（全市场行业×个股矩形
+  树图，面积=市值、红涨绿跌；当日走 Fuyao 全市场实时快照，5日/20日走本地全市场完整
+  日K；悬停明细、单击行业下钻、双击个股主界面分析；右侧栏 Fuyao 盘面也有紧凑版，
+  点「大图」直达工具页热力图标签）、**行业强度**（20日相对超额×5日强度变化气泡散点 +
+  近20交易日横截面 z-score 热力带 + 选中行业相对走势与 Top20 成分股）、**多股同屏**
+  （1/2/4 屏自选A股日K蜡烛 + MA5/20 + 成交量，滚轮缩放、悬停十字光标/OHLC读数、分页、
+  主图打开）。Fuyao 盘面原有 4 页同步优化：列头点击排序、热股雷达选中股近20日排名
+  走势折线图、周期/龙虎榜切换强制刷新、异动监控「仅看有异动」筛选。
+- **Fuyao 首选源 + 右侧栏盘面（v7.5.84；v7.5.86 热力图）**：配置 Fuyao API Key 后，A 股
   日K源链、单只行情快照、批量行情快照均**优先 Fuyao**（未配 Key 自动跳过；
   `adjust=none` × 新浪后复权因子与库内后复权逐日一致）；主界面右侧栏下拉
-  新增 **「Fuyao盘面」** 面板（内部 4 个子标签页，未配 Key 时提示设置→数据源）
+  新增 **「Fuyao盘面」** 面板（内部 5 个子标签页，未配 Key 时提示设置→数据源），含**热力图**（紧凑版，可点「大图」）以及
   ——**涨停情绪**（封板率/晋级率摘要 + 涨停/炸板/跌停池 + 近30日连板天梯，
   周末自动回补最近交易日）、**热股雷达**（24小时/小时榜热股榜+飙升榜并排，
   选中行看近20日热榜排名走势）、**龙虎榜**（全部/机构/游资榜，净买/净占比/
   原因概念/游资聚合）、**异动监控**（自选A股快照+当日异动原因+当前严重异动/
   重点监控名单）；表格双击行可直接切主界面分析；切到面板/切换子页懒加载、
   刷新按钮手动更新。**前复权写库护栏**：换源整段替换后 `adjust.k` 残留会被
-  缓存命中前的缩放自检发现（显示价与快照偏差>2%），自动重拉 Fuyao / 就地
+  缓存命中前的缩放自检发现（显示价与快�偏差>2%），自动重拉 Fuyao / 就地
   修复 k，避免 K线与预测价格再次错位。
+
+### 截图
+![主界面Fuyao盘面热力图](assets/screenshots/main-chart-heatmap.png)
+![工具页-热力图](assets/screenshots/tools-heatmap.png)
+![工具页-行业强度](assets/screenshots/tools-industry-strength.png)
+![工具页-多股同屏](assets/screenshots/tools-multi-chart.png)
 
 ## 快速开始
 
@@ -684,12 +712,13 @@ python backfill_full.py --workers 6 --throttle 0.45  # 全市场深历史回填�
 >   `Model format error`，现在不再受影响，且 Booster 按 (mtime,size) 缓存
 >   （首次 ~2.4s/个，后续 0ms）；②数据/预测产物缺失自动降级：新克隆没有
 >   `stock_cache.db` / `valid_predictions*.csv.gz` 时，A 股用主库行情实时复算、
->   历史段留空，非 cn 市场优先读 `~/桌面/global_daily.db`（统一
->   `daily_bars(market,code,...)` + `stocks` 名称表），其次主库同前缀行情；
+>   历史段留空，非 cn 市场优先读本地数据目录的 `global_daily.db`（统一
+>   `daily_bars(market,code,...)` + `stocks` 名称表；可用 `SM70_DB` 指定），
+>   其次主库同前缀行情；
 >   ③新增 crypto 生产三模型（`prod_crypto_h{1,5,10}_tech.txt`）——h10 需要
 >   `crypto_hourly` 的 11 个分时特征，缺失时自动只用 h1/h5 等权；
->   ④路径新增 `SM70_DIR/SM70_DB/SM70_MODEL/SM70_PRED` 别名，并探测桌面其它
->   `sm70*` 目录（sm702 等后续系列模型可复用同一适配层）。
+>   ④路径新增 `SM70_DIR/SM70_DB/SM70_MODEL/SM70_PRED` 别名，并自动探测
+>   桌面目录下其它 `sm70*` 目录（sm702 等后续系列模型可复用同一适配层）。
 > - **v7.5.2**：crypto 日K/盘中缓存按 UTC 切日；sm70x 副本库落后时用
 >   Yahoo 补最新已完成段；关于页显示真实外接系列与品牌图；开源仓库
 >   通过 `python3 check_open_source.py` 自检无 sm70x 模型/行情库/密钥。
@@ -710,9 +739,9 @@ python backfill_full.py --workers 6 --throttle 0.45  # 全市场深历史回填�
   - **最新交易日**：历史文件结束之后的新交易日，用生产三模型加 sm701
     `lgbm_train_backtest.py` 的原特征工程 `_compute_feats` **实时复算**；
     crypto h10 另需 `crypto_hourly` 的 11 个分时特征，缺数据时自动跳过 h10。
-  - **路径**：默认优先 `~/桌面/sm701 (副本)`，其次 `~/桌面/sm701`，再探测
-    桌面其它 `sm70*`；可用 `SM70_DIR` / `SM70_DB` / `SM70_MODEL` / `SM70_PRED`
-    覆盖（兼容旧 `SM701_*`）。行情库兼容 sm701 原生表与桌面
+  - **路径**：自动探测桌面目录下的 `sm701 (副本)`、`sm701` 及其它
+    `sm70*` 目录；可用 `SM70_DIR` / `SM70_DB` / `SM70_MODEL` / `SM70_PRED`
+    覆盖（兼容旧 `SM701_*`）。行情库兼容 sm701 原生表与本地数据目录的
     `global_daily.db`（`market=HK/US/FUT/CRYPTO` 统一表）。
   - **私有因子安全（v7.3.5）**：适配层不含特征清单/模型/预测数据；
     `.gitignore` 递归排除 `sm701/`、特征清单、模型/预测文件和
@@ -996,7 +1025,9 @@ ARCHITECTURE 3.3；实际权重 = 基础 × 在线学习质量系数，`dyn_weig
   （v6.1.4 补 L2；v6.2.1 加量比/LGBM；v6.2.3 起三档；v6.3.0 加异动·全市场相似；
   **v6.3.3 起按钮直接打开「全部组合」窗口列出全部候选**，可切换排列方式后任选其一应用，
   优先流式读研究批量消融全量文件、秒开，无覆盖才本地重算）；
-  **v6.5.1 起消融完成后弹三档窗还是全表可在设置→预测参数→消融策略选择**（默认三档推荐）；
+  **v6.5.1 起消融完成后弹三档窗还是全表可在设置→预测参数→消融策略选择**（默认三档推荐；
+  **v7.5.89 起新增「自动选择」**：免弹窗/免全表，按消融推荐档自动落策略缓存并重新分析，
+  推荐无效时回退风险偏好/auto 解析/验证年化最高档）；
   **v7.4.1 起新增「允许本地消融」勾选**（ini `[predict] local_ablation`，默认 1）：
   关闭后 GUI 不再本地跑 `run_ablation`——策略缓存过期只沿用旧策略，无缓存或
   「全部组合」重算时提示从 quant 导入研究消融结果
@@ -1035,7 +1066,7 @@ ARCHITECTURE 3.3；实际权重 = 基础 × 在线学习质量系数，`dyn_weig
   统一按钮/输入框/下拉/滚动条/标签页/分隔线/复选单选的边框、内边距、hover/focus 色；
   主题切换走 `_rebuild_ui()`（重建控件→重跑样式→重设根窗口底色），三主题一致。
 - **主界面**：日志/自选池/搜索建议/侧栏/状态栏全部用主题常量（无硬编码色）；
-  **左侧自选池（v7.0.6/v7.0.7/v7.4.7；v7.5.28 多列表）**：TradingView 式
+  **左侧自选池（v7.0.6/v7.0.7/v7.4.7；v7.5.28 多列表）**：行情图表式
   行情表「代码 | 名称 | 现价 | 涨跌%」红涨绿跌，
   涨幅≥0 红、跌绿，随指数每 30s 刷新，双击切换；**右键上移/下移/置顶**，
   已置顶项显示「★」且菜单变为「取消置顶」，菜单**移出 400ms 自动隐藏**；栏宽按最长行自动加宽（如 159516
@@ -1053,10 +1084,10 @@ ARCHITECTURE 3.3；实际权重 = 基础 × 在线学习质量系数，`dyn_weig
 
 > 适用于单股买卖点与「工具→信号胜率」回测；三档组合/每日荐股仍走各自引擎。
 
-1. **导入**：设置→外部策略→「扫描工坊目录」（默认
-   `~/桌面/stock_strategy_studio/strategies/custom`）或「导入 JSON…」选择文件。
-   策略会复制到本项目 `studio_strategies/`，工坊原文件不受影响；
-   `STOCK_STUDIO_DIR` 环境变量可改工坊目录。
+1. **导入**：设置→外部策略→「扫描工坊目录」（默认桌面目录下的
+   `stock_strategy_studio/strategies/custom`，可用 `STOCK_STUDIO_DIR` /
+   `STUDIO_HOME` 覆盖）或「导入 JSON…」选择文件。
+   策略会复制到本项目 `studio_strategies/`，工坊原文件不受影响。
 2. **启用**：在列表中选择导入策略并保存。选择「自动消融（内置策略）」即恢复
    原有消融流程。
 3. **参数**：启用外部策略后**风险偏好不生效**（下拉自动禁用），交易层改用
@@ -1174,7 +1205,7 @@ python backtests/backtest_factor_ablation.py --stage all --sample 1500 --chip-sa
   **备选 AI 供应商（Ollama）**：可填本地 `http://localhost:11434/v1` + `qwen3:4b`，
   主供应商不可用时使用（`[ollama]` 持久化）/ 代理 /
   **sm703 本地模型自带（v7.5.66）**：GGUF 权重（约 1.1GB）放在仓库内
-  `models/sm703/`（本机自带、`*.gguf` 与 `models/` 已 gitignore——GitHub
+  `models/sm703/`（本地自带、`*.gguf` 与 `models/` 已 gitignore——GitHub
   单文件 100MB 上限不入 git），运行 `python tools/setup_sm703.py` 一键
   导入 Ollama 为 `sm703:latest` 并验证；GUI 里选「Ollama备选/sm703:latest」
   或裸名即可（冷缓存也会自动先拉模型列表再路由，不再误发主接口）；
@@ -1200,9 +1231,12 @@ python backtests/backtest_factor_ablation.py --stage all --sample 1500 --chip-sa
   指标副图折叠同样完全隐藏（行权重清零）；
   **工具取数（默认开）**：首轮只发核心快照，AI 按需调用
   `get_kline`/`get_indicators`/`get_prediction`/`get_similar_samples`/`get_market`/
-  `get_chips_action`/`get_fundamentals`/`get_intraday`/`get_strategy`/
-  `search_news`/`get_external_env`/`get_etf_constituents`/`show_table` 补齐数据
-  （最多 8 轮；OpenAI 兼容模型通用，失败自动回退完整上下文）；
+  `get_market_overview`/`get_market_heatmap`/`get_industry_strength`/
+  `get_limit_overview`/`get_hot_radar`/`get_dragon_tiger`/
+  `get_watchlist_anomaly`/`get_chips_action`/`get_fundamentals`/`get_intraday`/
+  `get_strategy`/`search_news`/`get_external_env`/`get_etf_constituents`/
+  `show_table` 补齐数据（最多 8 轮；OpenAI 兼容模型通用，失败自动回退完整
+  上下文）；Fuyao 数据工具短缓存、紧凑输出，未配 Fuyao Key 时提示不可用；
   **外部环境**：`get_external_env` 走**多引擎联网检索**（移植 quant 的
   `foreign_search` 检索栈：必应主搜索 + Google News / DuckDuckGo；无聚焦词时
   加 WSJ/Investing 财经 RSS），默认检索近 7 天全球市场/商品（黄金/原油/
@@ -1369,7 +1403,10 @@ python auto_lines.py --csv bars.csv --days 240
     跳过，不影响其它源）；
   - **本地库（v7.5.85 默认 DuckDB）**：`data/stock_cache.duckdb` 为日K列存库
     （2600 万行，主键 code,date）；`db_conn` 返回 `stock_store.DBRouter`，
-    daily_bars 走 DuckDB、其余表仍走 SQLite。未装 duckdb 自动退回 SQLite。
+    daily_bars 走 DuckDB、其余表仍走 SQLite。未装 duckdb 自动退回 SQLite；
+    **v7.5.88 起多窗口并发**：首个进程持有 DuckDB 单写锁，后开窗口自动改用
+    SQLite 兼容库（日志提示，不再弹 DuckDB 锁冲突 IO Error；建议仍只保留
+    一个主窗口以保持 DuckDB 数据最新）。
     迁移：`python3 tools/migrate_bars.py`（2600 万行 86.4s；SQLite 3.99GB →
     DuckDB 2.66GB；`GROUP BY code MAX(date)` 4508ms→90ms、
     `GROUP BY code COUNT(*)` 1250ms→31ms、`COUNT WHERE code LIKE 'sh%'`

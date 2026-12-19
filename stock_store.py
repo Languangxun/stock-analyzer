@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+log = logging.getLogger("stock")
 
 try:
     import duckdb as _duckdb
@@ -85,12 +88,164 @@ def pandas_available() -> bool:
     return _pd is not None
 
 
+# ---------------------------------------------------------------------------
+# 跨进程单写锁（v7.5.88）
+# DuckDB 同一时间只允许一个进程打开数据库文件。这里用 .duckdb.lock 做
+# 进程级所有权仲裁：首个使用行情库的进程取得并持有锁文件（进程退出自动
+# 释放），其余进程的 DBRouter 自动回退到 SQLite daily_bars 兼容表，避免
+# 第二个窗口/脚本弹出 "Could not set lock on file ..." 的 IO Error。
+# ---------------------------------------------------------------------------
+_OWNER_LOCK_FD: Optional[int] = None
+_OWNER_STATE: Optional[bool] = None      # None=未判定 / True=本进程拥有 / False=回退
+_OWNER_MUTEX = threading.Lock()
+_FALLBACK_LOGGED = False
+
+
+def _lock_path() -> str:
+    return DUCK_PATH + ".lock"
+
+
+def _try_lock_fd(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b" ")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    except Exception:
+        return False
+
+
+def _unlock_fd(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _lock_holder() -> str:
+    try:
+        with open(_lock_path(), encoding="ascii", errors="ignore") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def _claim_owner() -> bool:
+    """尝试取得本进程的 DuckDB 单写权（进程生命周期内缓存结果）。"""
+    global _OWNER_LOCK_FD, _OWNER_STATE
+    with _OWNER_MUTEX:
+        if _OWNER_STATE is not None:
+            return _OWNER_STATE
+        if not duckdb_available():
+            _OWNER_STATE = False
+            return False
+        _ensure_data_dir()
+        try:
+            fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o644)
+        except Exception:
+            _OWNER_STATE = False
+            return False
+        if not _try_lock_fd(fd):
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            _OWNER_STATE = False
+            return False
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.lseek(fd, 0, os.SEEK_SET)
+        except Exception:
+            pass
+        _OWNER_LOCK_FD = fd
+        _OWNER_STATE = True
+        return True
+
+
+def _release_owner() -> None:
+    global _OWNER_LOCK_FD, _OWNER_STATE
+    with _OWNER_MUTEX:
+        fd = _OWNER_LOCK_FD
+        _OWNER_LOCK_FD = None
+        _OWNER_STATE = False
+        if fd is not None:
+            _unlock_fd(fd)
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def duck_owner() -> bool:
+    """当前进程是否拥有 DuckDB 单写权；False 时 DBRouter 走 SQLite。"""
+    return _claim_owner()
+
+
+def storage_mode() -> str:
+    return "duckdb" if duck_owner() else "sqlite-fallback"
+
+
+def _log_fallback_once() -> None:
+    global _FALLBACK_LOGGED
+    if _FALLBACK_LOGGED:
+        return
+    _FALLBACK_LOGGED = True
+    who = _lock_holder()
+    log.warning(
+        "DuckDB 行情库正被另一进程%s占用，本实例自动使用 SQLite 兼容模式"
+        "（daily_bars 读写回退 stock_cache.db；DuckDB 为单写锁，建议只保留"
+        "一个主窗口）", f"（PID {who}）" if who else "")
+
+
+def _is_lock_exc(e: Exception) -> bool:
+    s = str(e).lower()
+    return ("could not set lock" in s or "conflicting lock" in s
+            or "正被另一进程" in str(e) or "被另一进程占用" in str(e))
+
+
 def _open_duck() -> Any:
-    """打开 DuckDB 文件连接；不存在时自动创建。"""
+    """打开 DuckDB 文件连接；不存在时自动创建（需持有进程单写锁）。"""
     if not duckdb_available():
         raise RuntimeError("duckdb 未安装")
+    if not _claim_owner():
+        raise RuntimeError(
+            "DuckDB行情库正被另一进程占用（单写锁）；本进程应使用 SQLite "
+            "兼容模式")
     _ensure_data_dir()
-    return _duckdb.connect(DUCK_PATH)
+    try:
+        return _duckdb.connect(DUCK_PATH)
+    except Exception as e:
+        if _is_lock_exc(e):
+            _release_owner()
+            raise RuntimeError(
+                "DuckDB行情库被另一进程占用（请关闭已运行的窗口/任务后重试）"
+            ) from e
+        raise
 
 
 def open_duck() -> Any:
@@ -113,7 +268,7 @@ def ensure_schema(con: Optional[Any] = None) -> None:
 
 
 def duck_status() -> Dict[str, Any]:
-    """返回 DuckDB 库当前状态（表是否存在/行数/文件大小）。"""
+    """返回 DuckDB 库当前状态（表是否存在/行数/文件大小/单写权归属）。"""
     out: Dict[str, Any] = {"duckdb": duckdb_available(),
                            "path": DUCK_PATH,
                            "exists": os.path.exists(DUCK_PATH)}
@@ -121,6 +276,14 @@ def duck_status() -> Dict[str, Any]:
         return out
     if out["exists"]:
         out["size_mb"] = round(os.path.getsize(DUCK_PATH) / 1e6, 1)
+    if not _claim_owner():
+        out["mode"] = "sqlite-fallback"
+        who = _lock_holder()
+        out["error"] = ("DuckDB 行情库正被另一进程"
+                        + (f"（PID {who}）" if who else "")
+                        + "占用；本进程使用 SQLite 兼容模式")
+        return out
+    out["mode"] = "duckdb"
     try:
         con = _open_duck()
     except Exception as e:
@@ -427,6 +590,7 @@ class DBRouter:
     def __init__(self, sqlite_conn: Any) -> None:
         self.sqlite = sqlite_conn
         self.duck: Optional[Any] = None
+        self.duck_failed = False
 
     def _duck_conn(self) -> Any:
         if self.duck is None:
@@ -434,15 +598,45 @@ class DBRouter:
             ensure_schema(self.duck)
         return self.duck
 
+    def _drop_duck(self) -> None:
+        self.duck_failed = True
+        if self.duck is not None:
+            try:
+                self.duck.close()
+            except Exception:
+                pass
+            self.duck = None
+        _log_fallback_once()
+
+    def _route_duck(self, fn) -> Any:
+        if not self.duck_failed and duck_owner():
+            try:
+                return _DuckResult(fn(self._duck_conn()))
+            except Exception as e:
+                if not _is_lock_exc(e):
+                    raise
+                self._drop_duck()
+        return None
+
     def execute(self, sql: str, params: Any = ()) -> Any:
         if _is_daily_bars_sql(sql):
-            return _DuckResult(self._duck_conn().execute(sql, params))
+            res = self._route_duck(lambda c: c.execute(sql, params))
+            if res is not None:
+                return res
         return self.sqlite.execute(sql, params)
 
     def executemany(self, sql: str, seq: Iterable[Any]) -> Any:
         if _is_daily_bars_sql(sql):
-            return _DuckResult(
-                self._duck_conn().executemany(sql, list(seq or [])))
+            rows = list(seq or [])
+            if not self.duck_failed and duck_owner():
+                try:
+                    return _DuckResult(
+                        self._duck_conn().executemany(sql, rows))
+                except Exception as e:
+                    if not _is_lock_exc(e):
+                        raise
+                    self._drop_duck()
+            return self.sqlite.executemany(sql, rows)
         return self.sqlite.executemany(sql, seq)
 
     def executescript(self, sql: str) -> None:
@@ -488,7 +682,14 @@ class DBRouter:
 
 
 def router(sqlite_conn: Any) -> Any:
-    """返回可替代 `sqlite3.Connection` 的路由连接。"""
+    """返回可替代 `sqlite3.Connection` 的路由连接。
+
+    v7.5.88：未取得 DuckDB 单写权（另一进程已打开行情库）时直接返回原
+    SQLite 连接，daily_bars 透明走 stock_cache.db 兼容表，避免锁冲突报错。
+    """
     if not duckdb_available():
+        return sqlite_conn
+    if not duck_owner():
+        _log_fallback_once()
         return sqlite_conn
     return DBRouter(sqlite_conn)
