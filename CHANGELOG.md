@@ -5,6 +5,13 @@
 
 ## 版本历史
 
+> **v7.7.1：默认渲染模式改回 Tkinter 兼容（2026-12-19）**：
+> 按用户要求默认启动恢复旧版 Tkinter 全功能界面；Qt（PySide6/PyQt6）完整界面
+> 保留为可选渲染模式，可通过 `--renderer pyside6`、环境变量
+> `STOCK_RENDERER=pyside6`、ini `[ui] renderer = pyside6` 或 设置→外观→渲染模式
+> 切换（重启生效）；未配置/未知值均默认 Tkinter。`APP_VERSION=7.7.1`，
+> `stock_predict.py` 重新生成；README / ARCHITECTURE 同步。
+
 > **v7.7.0：Qt 功能与信息全面对齐 Tk（信号胜率表/曲线/导出 + 预测参考完整版 + 关于smlogo/声明 + 右侧插件 + 设置全页，2026-12-19）**：
 > ①**信号胜率页完整重建**：打开标签/分析完成后自动计算（策略变更自动重算），
 > 顶部「计算胜率/收益曲线 / 导出回测(.txt/.csv/.json) / 重选策略(全部组合)」；

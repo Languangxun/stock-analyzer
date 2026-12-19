@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.7.0"
+APP_VERSION = "7.7.1"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -25274,7 +25274,7 @@ class App:
         self._bottom_lines = (5 if self.compact
                               else max(6, min(12, sh // 130)))
         self.settings = {"theme": "dark", "updown": "red_up",
-                       "renderer": "pyside6",
+                       "renderer": "tk",
                        "ma_colors": {}, "boll_colors": {}, "ind_w": 1}
         self.api_key = ""
         self.api_key_source = ""
@@ -36784,10 +36784,11 @@ class App:
                                                 fallback="dark")
                 self.settings["updown"] = cp.get("ui", "updown",
                                                  fallback="red_up")
-                _rd = str(cp.get("ui", "renderer", fallback="pyside6")
-                          or "pyside6").strip().lower()
+                _rd = str(cp.get("ui", "renderer", fallback="tk")
+                          or "tk").strip().lower()
                 self.settings["renderer"] = (
-                    "tk" if _rd in ("tk", "tkinter") else "pyside6")
+                    "pyside6" if _rd in ("pyside6", "qt", "pyside")
+                    else "tk")
                 # 指标线颜色 / 粗细（设置→自定义；缺则用主题默认）
                 ma_raw = cp.get("ui", "ma_colors", fallback="").strip()
                 if ma_raw:
@@ -45457,9 +45458,9 @@ def _configured_renderer():
     try:
         cp = configparser.ConfigParser()
         cp.read(INI_PATH, encoding="utf-8")
-        v = str(cp.get("ui", "renderer", fallback="pyside6")
-                or "pyside6").strip().lower()
-        return "tk" if v in ("tk", "tkinter") else "pyside6"
+        v = str(cp.get("ui", "renderer", fallback="tk")
+                or "tk").strip().lower()
+        return "pyside6" if v in ("pyside6", "qt", "pyside") else "tk"
     except Exception:
         return "tk"
 
