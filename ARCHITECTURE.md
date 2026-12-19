@@ -2350,6 +2350,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.98**<br>（2026-12-19） | **纯黑交易所风格 + Qt 功能补齐**：纯黑主题/红涨绿跌/金黄强调；底部运行日志、左侧今日行业指数栏、多市场自选切换、分时/分钟K、AI线/自动线开关、工具菜单三档/回测/ETF/quant/全量回测/仪表盘、Fuyao 热力图子页、自动消融策略应用；`APP_VERSION=7.5.98`，CLI 重新生成 |
 | **v7.5.97**<br>（2026-12-19） | **完整 PySide6 GUI（默认）+ Tk 兼容可选**：`stock_qt.py` 完整主界面/图表/工具页/右侧栏/设置/快捷键/画线/AI/Fuyao/自选；QPainterPath 批量绘制、可见切片缓存、后台 QThread、轻 tick；默认 `pyside6`（缺库兼容 PyQt6，再回退 Tk）；设置/ini/`--renderer`/`STOCK_RENDERER` 可切回 Tk；`APP_VERSION=7.5.97`，CLI 重新生成 |
 | **v7.5.96**<br>（2026-12-19） | **PySide6 渲染模式 + Tk 兼容可选**：新增 `stock_qt.py`（QMainWindow/QPainter K线/自选/摘要/后台分析线程/渲染切换菜单）；Tkinter 保持默认兼容；设置→外观「渲染模式」+ ini `[ui] renderer=pyside6|tk`，启动 `--renderer`/`STOCK_RENDERER` 覆盖，缺库/异常自动回退 Tk；Qt 使用 QPainterPath/可见切片/opaque paint 优化；`requirements-client.txt` 增 PySide6，CLI 重新生成 |
 | **v7.5.95**<br>（2026-12-19） | **K线缩放放宽 + 未来留白拖拽**：日K显示根数 20~250→10~800（自适应步长/可读上限最小柱宽2px），分钟K最少5根；`slice_view` 支持 `pan<0` 右侧空白 `pad_right/n_slots`，拖拽/滚轮/键盘平移可越过最新K线留白（预测幽灵贴附最新不跳宽），十字光标/数据表/画线未来区安全跳过；`APP_VERSION=7.5.95`，CLI 重新生成 |
