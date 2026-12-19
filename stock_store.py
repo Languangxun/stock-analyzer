@@ -203,6 +203,9 @@ def _release_owner() -> None:
 
 def duck_owner() -> bool:
     """当前进程是否拥有 DuckDB 单写权；False 时 DBRouter 走 SQLite。"""
+    st = _OWNER_STATE
+    if st is not None:
+        return st                     # 进程生命周期内只判定一次（热路径免锁）
     return _claim_owner()
 
 
@@ -251,6 +254,31 @@ def _open_duck() -> Any:
 def open_duck() -> Any:
     """打开 DuckDB 连接（调用方负责 close）。"""
     return _open_duck()
+
+
+_DUCK_TLS = threading.local()
+
+
+def _thread_duck() -> Any:
+    """线程本地 DuckDB 连接复用（v7.5.91 性能优化）。
+
+    DBRouter 每次 db_conn 都重新 connect/close 耗时约 25ms；改为每线程
+    首次打开并复用一个连接（确保 schema），后续查询零建连开销。连接
+    随线程/进程存活，进程退出由 OS 回收。"""
+    con = getattr(_DUCK_TLS, "con", None)
+    if con is not None:
+        return con
+    con = _open_duck()
+    try:
+        ensure_schema(con)
+    except Exception:
+        try:
+            con.close()
+        except Exception:
+            pass
+        raise
+    _DUCK_TLS.con = con
+    return con
 
 
 def ensure_schema(con: Optional[Any] = None) -> None:
@@ -594,8 +622,7 @@ class DBRouter:
 
     def _duck_conn(self) -> Any:
         if self.duck is None:
-            self.duck = _open_duck()
-            ensure_schema(self.duck)
+            self.duck = _thread_duck()       # 线程本地复用连接（不随 close 关闭）
         return self.duck
 
     def _drop_duck(self) -> None:
@@ -606,6 +633,10 @@ class DBRouter:
             except Exception:
                 pass
             self.duck = None
+            try:
+                _DUCK_TLS.con = None
+            except Exception:
+                pass
         _log_fallback_once()
 
     def _route_duck(self, fn) -> Any:
@@ -648,33 +679,18 @@ class DBRouter:
             self.sqlite.commit()
         except Exception:
             pass
-        if self.duck is not None:
-            try:
-                self.duck.commit()
-            except Exception:
-                pass
+        # DuckDB 连接为线程本地复用且 autocommit，无需每次显式 commit
+        # （避免多连接共享时误提交其它上下文的事务）。
 
     def rollback(self) -> None:
         try:
             self.sqlite.rollback()
         except Exception:
             pass
-        if self.duck is not None:
-            try:
-                self.duck.rollback()
-            except Exception:
-                pass
 
     def close(self) -> None:
-        if self.duck is not None:
-            try:
-                self.duck.commit()
-            except Exception:
-                pass
-            try:
-                self.duck.close()
-            except Exception:
-                pass
+        # DuckDB 连接为线程本地复用（DuckDB autocommit），不在此关闭；
+        # 仅关闭本次的 SQLite 连接。
         try:
             self.sqlite.close()
         except Exception:

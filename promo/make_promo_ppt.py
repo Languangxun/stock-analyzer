@@ -562,7 +562,7 @@ def slide_overview(prs):
 
 def slide_features_chart(prs):
     s = new_slide(prs)
-    header(s, "突出功能 ①：五市场 + TradingView 式看盘", "从「能看」到「好看」：实时K线、分屏、手势、画线、盘口", "功能")
+    header(s, "突出功能 ①：五市场 + 行情图表式看盘", "从「能看」到「好看」：实时K线、分屏、手势、画线、盘口", "功能")
     rows = [
         ("五市场一键切换", "代码前缀 hk00700 / usaapl / fugc / cryptobtcusdt；自选池、账本、指标参数按市场独立"),
         ("实时K线（3 秒原地更新）", "交易时段内最后一根蜡烛与量柱实时变动；加密 7×24、港美期夜盘分时段标注"),

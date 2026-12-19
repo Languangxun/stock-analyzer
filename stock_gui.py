@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.90"
+APP_VERSION = "7.5.94"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -2004,7 +2004,10 @@ def _db_rows(conn, code):
              "close": r[4], "vol": r[5] or 0.0} for r in rows]
     if sig is not None:
         if len(_ROWS_CACHE) >= _ROWS_CACHE_MAX:
-            _ROWS_CACHE.clear()
+            try:
+                _ROWS_CACHE.pop(next(iter(_ROWS_CACHE)), None)
+            except Exception:
+                _ROWS_CACHE.clear()
         _ROWS_CACHE[code] = (sig, out)
     return out
 
@@ -25168,6 +25171,16 @@ class AppSplash(tk.Toplevel):
 
 
 class App:
+    # v7.5.94：工具拆成顶层标签页（桌面行情式，非嵌套 Notebook）
+    TOOL_TAB_DEFS = (
+        ("信号胜率", "策略回测 · 收益曲线 · 交易明细"),
+        ("基本面", "历史财报关键指标与规则分析"),
+        ("数据工具", "缓存清洗 · 数据回填 · 消融数据 · 回测导出"),
+        ("策略工坊", "外部策略 · 按市场应用与编辑"),
+        ("热力图", "全市场行业×个股矩形树图"),
+        ("行业强度", "20日超额×5日强度变化矩阵"),
+        ("多股同屏", "1/2/4 屏自选股K线对比"),
+    )
     PANEL_H = {"main": 400, "vol": 110, "ind": 160}
     REFRESH_MS = 15 * 60 * 1000     # 完整重分析间隔
     # 行情快照刷新：盘中 3 秒（配合 _tick_quote_ttl 的短缓存），
@@ -25255,6 +25268,9 @@ class App:
         self.ai_text = ""
         self.idx_data = {}
         self._prog_running = False
+        self._prog_for = None
+        self._prog_gen = 0
+        self._ai_poll_job = None
         self._ai_msgs = []          # LLM 多轮对话历史 [{role,content},...]
         self._ai_sessions = {}      # (code,model) -> {hash, msgs} 会话缓存
         self._last_ablation = None      # 最近一次消融结果（含全部候选）
@@ -26148,10 +26164,19 @@ class App:
         left = tk.Frame(body, bg=DARK_BG)
         left.pack(side="left", fill="both", expand=True)
         self._w_left = left
-        self._center_view = "chart"       # chart=图表标签 / tools=工具标签（v7.5.86）
+        self._center_view = "chart"       # chart=图表 / tools=工具标签 / home=新标签页
         self._tools_host = None
         self._tools_win = None
         self._tools_nb = None
+        self._tools_pages_host = None
+        self._tools_active = ""
+        self._home_host = None
+        # v7.5.94：统一标签槽顺序（chart/tool/home 可混排拖拽）
+        self._tab_slots = []
+        self._active_slot = 0
+        self._active_tool_key = ""
+        self._chart_slots_raw = ""
+        self._chart_view_idx = 0
         # v7.5.35 分屏标签页：标签条 + pane 容器（图表式）
         self._tab_bar = tk.Frame(left, bg=DARK_BG)
         self._tab_bar.pack(fill="x", pady=(0, 2))
@@ -26768,23 +26793,51 @@ class App:
         self._rt_width = target
 
     def _switch_rt(self, name=None):
-        """切换右侧栏显示：预测参考 / 某插件面板。"""
+        """切换右侧栏显示：预测参考 / 某插件面板。
+
+        v7.5.91：窗口销毁/面板已 destroy 时安全降级回预测参考，不再把
+        TclError 当异常刷日志（修复关闭/重建后切换面板报 bad window path）。"""
         panels = getattr(self, "_rt_panels", None)
         if not panels:
+            return
+        root = getattr(self, "root", None)
+        try:
+            if root is None or not root.winfo_exists():
+                return
+        except Exception:
             return
         if name is None and getattr(self, "_rt_select", None) is not None:
             name = self._rt_select.get()
         if name not in panels:
             name = "预测参考"
-        for w in panels.values():
+
+        def _alive(w):
+            try:
+                return w is not None and w.winfo_exists()
+            except Exception:
+                return False
+
+        for w in list(panels.values()):
             try:
                 w.pack_forget()
             except Exception:
                 pass
+        if not _alive(panels.get(name)):
+            if name != "预测参考":
+                panels.pop(name, None)
+                try:
+                    if getattr(self, "_rt_select", None) is not None:
+                        self._rt_select.config(
+                            values=[n for n in self._rt_names
+                                    if n in panels])
+                except Exception:
+                    pass
+            name = "预测参考"
         try:
             panels[name].pack(fill="both", expand=True)
         except Exception:
-            log.exception("切换右侧栏面板失败: %s", name)
+            log.debug("切换右侧栏面板失败: %s", name, exc_info=True)
+            return
         self._rt_choice = name
         if getattr(self, "_rt_select", None) is not None:
             self._rt_select.set(name)
@@ -27533,7 +27586,7 @@ class App:
         opt.pack(side="bottom", fill="x", padx=6, pady=(2, 0))
         cf.pack(fill="both", expand=True, padx=6, pady=4)
         self._ai_chat_welcome(self.res)
-        self.root.after(300, self._ai_poll)
+        self._ai_schedule_poll(300)
 
     def _ai_chat_clear(self):
         try:
@@ -27737,6 +27790,7 @@ class App:
         self._ai_agent = agent
         self._ai_agent_code = res.get("full_code") or ""
         self._ai_event_last = 0
+        self._ai_schedule_poll(200)
         if reset:
             self._ai_chat_welcome(res)
         self._ai_update_usage(agent.snapshot().get("usage"))
@@ -28193,6 +28247,7 @@ class App:
         if self._ai_agent.send(text):
             self._ai_status_var.set("思考中...")
             self._ai_send_btn.config(state="disabled")
+            self._ai_schedule_poll(100)
 
     def _ai_on_enter(self, event):
         if event.state & 0x1:       # Shift+Enter 换行
@@ -28222,7 +28277,23 @@ class App:
             model=self._ai_model_var.get())
         self._ai_status_var.set("选项已更新（仅本次会话）")
 
+    def _ai_schedule_poll(self, delay=300):
+        """单一 AI 事件轮询定时器（v7.5.91：防重建面板/新建会话重复排程，
+        忙时 250ms、空闲 900ms 自适应降频，减少空转与 UI 抖动）。"""
+        job = getattr(self, "_ai_poll_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            self._ai_poll_job = self.root.after(max(80, int(delay)),
+                                                self._ai_poll)
+        except Exception:
+            self._ai_poll_job = None
+
     def _ai_poll(self):
+        self._ai_poll_job = None
         if not getattr(self, "_ai_panel", None):
             return
         try:
@@ -28231,6 +28302,7 @@ class App:
         except Exception:
             return
         agent = self._ai_agent
+        busy = bool(agent and getattr(agent, "busy", False))
         if agent is not None:
             try:
                 for ev in agent.poll(self._ai_event_last):
@@ -28239,7 +28311,11 @@ class App:
                     self._ai_handle_event(ev)
             except Exception:
                 log.exception("AI 侧栏事件处理失败")
-        self.root.after(300, self._ai_poll)
+        try:
+            self._ai_poll_job = self.root.after(
+                250 if busy else 900, self._ai_poll)
+        except Exception:
+            self._ai_poll_job = None
 
     def _ai_handle_event(self, ev):
         typ = ev.get("type")
@@ -29212,8 +29288,15 @@ class App:
         ctx = res.get("_ctx")
         if not ctx:
             return
-        if getattr(self, "_prog_running", False):
+        if (getattr(self, "_prog_running", False)
+                and getattr(self, "_prog_for", None) is res):
             return
+        # v7.5.91 UI 逻辑修复：原全局 _prog_running 会被上一只股票的慢
+        # 样本池加载占住，快速切股后新股票直接 return、永远停在基础预测。
+        # 改为按 res 归属 + 代际号：切股时旧任务在下一轮退出，新股立即启动。
+        self._prog_gen = getattr(self, "_prog_gen", 0) + 1
+        gen = self._prog_gen
+        self._prog_for = res
         self._prog_running = True
         self.progress_var.set("已显示基础预测，正在后台加载样本池提升精度...")
 
@@ -29221,26 +29304,33 @@ class App:
             try:
                 for lm, tp, pd, cl, tpb, note, mp in load_pools_progressive(
                         ctx["full"], ctx, self._progress):
-                    self._safe_after(0, lambda lm=lm, tp=tp, pd=pd, cl=cl,
-                                     tpb=tpb, note=note, mp=mp:
-                                     self._apply_progressive(
-                                         res, lm, tp, pd, cl, tpb, note, mp))
+                    if gen != getattr(self, "_prog_gen", 0):
+                        break
+                    self._safe_after(
+                        0, lambda lm=lm, tp=tp, pd=pd, cl=cl, tpb=tpb,
+                        note=note, mp=mp, g=gen:
+                        self._apply_progressive(
+                            res, lm, tp, pd, cl, tpb, note, mp, g))
             except Exception:
                 log.exception("样本池增量加载失败(预测保留基础版)")
             finally:
-                self._prog_running = False
+                if gen == getattr(self, "_prog_gen", 0):
+                    self._prog_running = False
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=True,
+                         name=f"prog-{ctx.get('full', '')}").start()
 
     def _apply_progressive(self, res, level_map, t_pred, pred, clamped,
-                           tpred_bar, pool_note, multi_pred):
+                           tpred_bar, pool_note, multi_pred, gen=None):
+        if gen is not None and gen != getattr(self, "_prog_gen", 0):
+            return                  # 过期代际（已切股/重新分析）：丢弃
         if self._ctx_pane is None:
             _p = self._pane_of_res(res)
             if _p is not None and _p is not self._pane_active():
                 with self._pane_ctx(_p):
                     return self._apply_progressive(
                         res, level_map, t_pred, pred, clamped,
-                        tpred_bar, pool_note, multi_pred)
+                        tpred_bar, pool_note, multi_pred, gen)
         if self.res is not res:
             return                  # 已切换股票，丢弃过期更新
         res["t_pred"] = t_pred
@@ -30505,7 +30595,6 @@ class App:
         self.progress_var.set(f"[自动刷新 {time.strftime('%H:%M')}] 已完成")
 
     def _tick_done(self, q, err):
-        self._tick_busy = False
         res = self.res
         if err or not q or not res:
             return
@@ -30516,9 +30605,13 @@ class App:
         # 否则下游报告/AI 提示词取 q["open"] 会 KeyError。
         q = _quote_ensure({**old_q, **(q or {})},
                           old_q.get("price") or 0.0)
-        changed = (q.get("price"), q.get("high"), q.get("low"), q.get("time")) != \
+        # v7.5.91：重绘只由价格/高低/阶段变化触发；仅快照时间字符串变化
+        # 时不再整图重绘（原先休市/横盘也会每 3 秒重绘一次造成卡顿）。
+        changed = (q.get("price"), q.get("high"), q.get("low"),
+                   q.get("vol")) != \
                   (old_q.get("price"), old_q.get("high"), old_q.get("low"),
-                   old_q.get("time"))
+                   old_q.get("vol"))
+        time_changed = (q.get("time") != old_q.get("time"))
         res["quote"] = q
         if new_snap != old_snap and old_snap:
             # 跨快照日（如开盘后出现今日bar/新交易日）→ 触发完整重分析
@@ -30562,7 +30655,9 @@ class App:
             self._set_info(q)
         if changed or phase_changed:
             self._rerender()
-        if self._ctx_pane is None or self._ctx_pane is self._pane_active():
+        if (changed or time_changed or phase_changed) \
+                and (self._ctx_pane is None
+                     or self._ctx_pane is self._pane_active()):
             self._notify_plugins("on_tick", q)
 
     # ---------- 多市场切换（v6.6.5：A股/港股/美股/期货/加密） ----------
@@ -30963,17 +31058,25 @@ class App:
             self._rerender()
 
     def _tick(self):
-        """秒级实时：逐 pane 拉快照更新（v7.5.35 分屏）。"""
+        """秒级实时：逐 pane 拉快照更新（v7.5.35 分屏）。
+
+        v7.5.91 UI 逻辑修复：忙标记按 pane 独立记录（原全局 _tick_busy
+        导致分屏/多标签只有 1 个 pane 能刷新，其余被跳过饿死）。"""
         self._safe_after(self.TICK_MS, self._tick)
         for _p in list(self.panes):
             if not _p.get("res") or not _p.get("symbol"):
                 continue
+            if _p.get("_tick_busy"):
+                continue
             with self._pane_ctx(_p):
-                self._tick_one()
+                self._tick_one(_p)
 
-    def _tick_one(self):
+    def _tick_one(self, pane=None):
         """单 pane 秒级实时：只拉一次行情快照，更新现价/实时bar/预测区间。"""
-        if not self.res or getattr(self, "_tick_busy", False):
+        pane = pane or self._ctx_pane or self._pane_active()
+        if pane.get("_tick_busy"):
+            return
+        if not self.res:
             return
         code = self._pane_code()
         if not code:
@@ -30982,14 +31085,22 @@ class App:
             full = normalize_code(code)
         except ValueError:
             return
-        self._tick_busy = True
+        pane["_tick_busy"] = True
+        gen = pane.get("run_gen", 0)
+        full_code = (self.res or {}).get("full_code") or ""
         ttl = _tick_quote_ttl(full)
-        _p = self._ctx_pane or self._pane_active()
 
-        def _tick_cb(q, e, p=_p):
-            if p in self.panes:
+        def _tick_cb(q, e, p=pane, g=gen, fc=full_code):
+            try:
+                p["_tick_busy"] = False
+                if p not in self.panes or p.get("run_gen") != g:
+                    return
                 with self._pane_ctx(p):
+                    if (self.res or {}).get("full_code") != fc:
+                        return      # 回调期间已切到别的标的：丢弃旧快照
                     self._tick_done(q, e)
+            except Exception:
+                log.debug("tick 回调处理失败(忽略)", exc_info=True)
 
         self._run_rt(
             lambda: fetch_quote_cached(full, ttl=ttl, persist=ttl >= 30),
@@ -31088,6 +31199,9 @@ class App:
         工具窗可在分析前打开、也可在切股/应用 quant 策略后继续开着：
         分析完成（`_loaded`）时若该页还没算过、或策略签名已变，就重跑
         一次；同一策略签名不重复计算（重信号算法冷缓存较慢）。"""
+        if (getattr(self, "_center_view", "") != "tools"
+                or getattr(self, "_tools_active", "") != "信号胜率"):
+            return                  # 只有当前在「信号胜率」工具标签页才自动补算
         win = getattr(self, "_tools_win", None)
         res = self.res
         if not win or not res:
@@ -31860,7 +31974,7 @@ class App:
         "_minute_ts", "_minute_gen", "_minute_draw_ctx", "_udraw",
         "_drag_x", "_drag_pan",
         "_drag_moved", "_drag_job", "_wheel_job", "_resize_job",
-        "_axis_lpad", "_auto_busy", "_tick_busy",
+        "_axis_lpad", "_auto_busy",
         "_pane_frame", "_pane_inner", "_pane_hdr",
     )
 
@@ -32146,45 +32260,460 @@ class App:
                 self._pane_size(p)
         self._rebuild_tab_bar()
 
+    def _slot_label(self, slot):
+        """统一标签槽标签文本：图表=布局名·标的；工具=工具名；新标签页。"""
+        k = (slot or {}).get("kind")
+        if k == "chart":
+            return self._tab_display_text(slot.get("tab") or {})
+        if k == "tool":
+            return str(slot.get("key") or "工具")
+        if k == "home":
+            return str(slot.get("name") or "新标签页")
+        return "标签"
+
+    def _tab_display_text(self, tab):
+        """标签文本（桌面行情式）：布局名优先 + 首个标的摘要。"""
+        p0 = tab["panes"][0] if tab.get("panes") else {}
+        sym = (p0.get("symbol") or "")
+        r = p0.get("res")
+        nm = ((r.get("quote") or {}).get("name") or "")[:6] if r else ""
+        base = str(tab.get("name") or "布局").strip() or "布局"
+        if sym:
+            tail = sym + (f" {nm}" if nm else "")
+            return f"{base} · {tail}"[:26]
+        return base[:18]
+
     def _rebuild_tab_bar(self):
+        """重绘顶部标签条（v7.5.94 桌面行情式统一标签槽）。
+
+        标签槽 = 图表标签 / 工具标签（7 个工具独立成标签）/ 新标签页；
+        拖拽排序限制在标签条内（不飞出、不自动滚走），空白拖拽平移。
+        """
         bar = self._tab_bar
         for ch in bar.winfo_children():
             ch.destroy()
-        in_tools = getattr(self, "_center_view", "chart") == "tools"
-        for i, tab in enumerate(self.tabs):
-            active = (not in_tools) and i == self.tab_idx
-            box = tk.Frame(bar, bg=ACCENT if active else BTN_BG)
-            box.pack(side="left", padx=(0, 3), pady=2)
-            p0 = tab["panes"][0] if tab["panes"] else {}
-            sym = (p0.get("symbol") or "")
-            r = p0.get("res")
-            nm = ((r.get("quote") or {}).get("name") or "")[:6] if r else ""
-            lab = (sym or "新标签") + (f" {nm}" if nm else "")
-            b = tk.Label(box, text=lab, bg=ACCENT if active else BTN_BG,
-                         fg="#0b1220" if active else FG_MAIN, padx=8, pady=2,
-                         font=("Microsoft YaHei", 8))
-            b.pack(side="left")
-            b.bind("<Button-1>", lambda e, i=i: self._switch_tab(i))
-            b.bind("<Button-3>", lambda e, i=i: self._tab_menu(e, i))
-            x = tk.Label(box, text="×", bg=ACCENT if active else BTN_BG,
-                         fg="#0b1220" if active else AXIS_TXT, padx=5,
-                         font=("Consolas", 9, "bold"))
-            x.pack(side="left")
-            if len(self.tabs) > 1:
-                x.bind("<Button-1>", lambda e, i=i: self._close_tab(i))
+        self._tab_canvas = None
+        self._tab_inner = None
+        self._tab_boxes = {}
+        self._tab_renaming = False
+        self._tab_drag = None
+        self._tab_pan = None
+        slots = getattr(self, "_tab_slots", []) or []
+        active_i = int(getattr(self, "_active_slot", 0) or 0)
+
+        cv = tk.Canvas(bar, bg=DARK_BG, height=26, highlightthickness=0,
+                       bd=0, cursor="hand2")
+        cv.pack(side="left", fill="x", expand=True, pady=1)
+        inner = tk.Frame(cv, bg=DARK_BG)
+        win_id = cv.create_window((0, 0), window=inner, anchor="nw")
+        self._tab_canvas, self._tab_inner = cv, inner
+        self._tab_win_id = win_id
+
+        n_chart = len(getattr(self, "tabs", []) or [])
+        for i, slot in enumerate(slots):
+            active = (i == active_i)
+            bg0 = PANEL_BG if active else BTN_BG
+            box = tk.Frame(inner, bg=bg0, cursor="hand2")
+            box.pack(side="left", padx=(0, 2), pady=1, fill="y")
+            top = tk.Frame(box, bg=bg0)
+            top.pack(fill="both")
+            lab = self._slot_label(slot)
+            lbl = tk.Label(top, text=lab, bg=bg0, fg=FG_MAIN,
+                           padx=7, pady=2,
+                           font=("Microsoft YaHei", 8,
+                                 "bold" if active else "normal"))
+            lbl.pack(side="left")
+            kind = (slot or {}).get("kind")
+            can_close = (kind in ("tool", "home")) or n_chart > 1
+            xb = tk.Label(top, text=("×" if can_close else ""), bg=bg0,
+                          fg=AXIS_TXT, padx=4, pady=2,
+                          font=("Consolas", 9, "bold"),
+                          cursor="hand2" if can_close else "")
+            xb.pack(side="left")
+            stripe = tk.Frame(box, bg=ACCENT if active else bg0, height=2)
+            stripe.pack(side="bottom", fill="x")
+            self._tab_boxes[i] = box
+
+            def _set_bg(color, _box=box, _top=top, _lbl=lbl, _xb=xb,
+                        _active=active, _stripe=stripe):
+                try:
+                    _box.configure(bg=color)
+                    _top.configure(bg=color)
+                    _lbl.configure(bg=color)
+                    _xb.configure(bg=color, fg=AXIS_TXT)
+                except Exception:
+                    pass
+
+            def _on_enter(_e, _set=_set_bg):
+                if not active:
+                    _set(BTN_HOVER)
+
+            def _on_leave(_e, _set=_set_bg):
+                if not active:
+                    _set(BTN_BG)
+
+            def _mid(_e, i=i, c=can_close):
+                if c:
+                    self._close_tab(i)
+                return "break"
+
+            for w in (box, top, lbl):
+                w.bind("<ButtonPress-1>",
+                       lambda e, i=i, b=box, inn=inner:
+                       self._tab_drag_press(e, i, b, inn))
+                w.bind("<B1-Motion>",
+                       lambda e, i=i: self._tab_drag_motion(e, i))
+                w.bind("<ButtonRelease-1>",
+                       lambda e, i=i: self._tab_drag_release(e, i))
+                w.bind("<Button-3>", lambda e, i=i: self._tab_menu(e, i))
+                w.bind("<Button-2>", _mid)
+                self._bind_tab_scroll(w)
+                w.bind("<Enter>", _on_enter)
+                w.bind("<Leave>", _on_leave)
+            xb.bind("<Button-1>", lambda e, i=i, c=can_close: (
+                self._close_tab(i) if c else None, "break")[1])
+            xb.bind("<Button-3>", lambda e, i=i: self._tab_menu(e, i))
+            xb.bind("<Enter>", lambda e, b=xb, c=can_close: (
+                b.configure(fg=UP) if c else None))
+            xb.bind("<Leave>", lambda e, b=xb: b.configure(fg=AXIS_TXT))
+            xb.bind("<Button-2>", _mid)
+            self._bind_tab_scroll(xb)
+            if kind == "chart":
+                lbl.bind("<Double-Button-1>",
+                         lambda e, i=i, t=top, l=lbl:
+                         self._start_tab_rename(i, t, l))
+            lbl.bind("<Button-2>", _mid)
+            self._bind_tab_scroll(lbl)
+
+        cv.bind("<Configure>", lambda e: self._tab_scroll_update())
+        inner.bind("<Configure>", lambda e: self._tab_scroll_update())
+        cv.bind("<Button-3>", self._tabbar_menu)
+        cv.bind("<Double-Button-1>", lambda e: self._open_home_tab())
+        cv.bind("<ButtonPress-1>", self._tab_pan_press)
+        cv.bind("<B1-Motion>", self._tab_pan_motion)
+        cv.bind("<ButtonRelease-1>", self._tab_pan_release)
+        self._bind_tab_scroll(cv)
+
         tk.Button(bar, text="+", bg=BTN_BG, fg=FG_MAIN, relief="flat",
                   bd=0, padx=8, pady=2, font=("Consolas", 10, "bold"),
-                  command=self._new_tab).pack(side="left", padx=4)
-        # v7.5.86：工具页作为主界面标签页（与图表布局标签并列，不再弹独立窗）
-        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y",
-                                                   padx=(2, 4))
-        tbox = tk.Frame(bar, bg=ACCENT if in_tools else BTN_BG)
-        tbox.pack(side="left", padx=(0, 3), pady=2)
-        tb = tk.Label(tbox, text="工具", bg=ACCENT if in_tools else BTN_BG,
-                      fg="#0b1220" if in_tools else FG_MAIN, padx=10, pady=2,
-                      font=("Microsoft YaHei", 8, "bold" if in_tools else "normal"))
-        tb.pack(side="left")
-        tb.bind("<Button-1>", lambda e: self.open_tools())
+                  command=self._open_home_tab).pack(side="left", padx=(4, 2))
+        try:
+            self.root.after_idle(self._tab_after_layout)
+        except Exception:
+            pass
+
+    def _tab_after_layout(self):
+        self._tab_scroll_update()
+        try:
+            i = int(getattr(self, "_active_slot", 0) or 0)
+            self._tab_ensure_visible(i)
+        except Exception:
+            pass
+
+    def _bind_tab_scroll(self, w):
+        """标签条滚轮横向滚动。"""
+        def _scroll(e):
+            try:
+                if getattr(e, "num", None) == 4:
+                    self._tab_scroll(-1)
+                elif getattr(e, "num", None) == 5:
+                    self._tab_scroll(1)
+                else:
+                    d = getattr(e, "delta", 0) or 0
+                    if d:
+                        self._tab_scroll(-1 if d > 0 else 1)
+            except Exception:
+                pass
+            return "break"
+        try:
+            w.bind("<MouseWheel>", _scroll, add="+")
+            w.bind("<Button-4>", _scroll, add="+")
+            w.bind("<Button-5>", _scroll, add="+")
+        except Exception:
+            pass
+
+    def _tab_scroll(self, direction):
+        cv = getattr(self, "_tab_canvas", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            cv.xview_scroll(int(direction), "units")
+            self._tab_scroll_update()
+        except Exception:
+            pass
+
+    def _tab_scroll_update(self):
+        cv = getattr(self, "_tab_canvas", None)
+        inner = getattr(self, "_tab_inner", None)
+        if cv is None or inner is None:
+            return
+        try:
+            if not cv.winfo_exists() or not inner.winfo_exists():
+                return
+            cv.configure(scrollregion=(0, 0, max(1, inner.winfo_reqwidth()),
+                                       max(1, inner.winfo_reqheight())))
+            try:
+                cv.itemconfigure(getattr(self, "_tab_win_id", 0),
+                                 height=max(1, inner.winfo_reqheight()))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # ---- 标签拖拽排序 / 空白拖拽平移（v7.5.93；v7.5.94 限制不出界） ----
+
+    def _tab_drag_press(self, event, i, box, inner):
+        self._tab_drag = {
+            "i": int(i), "x0": event.x_root, "y0": event.y_root,
+            "moved": False, "outside": False, "target": int(i),
+            "line": None, "box": box, "inner": inner,
+        }
+        self._tab_pan = None
+        return None
+
+    def _tab_in_strip(self, event):
+        cv = getattr(self, "_tab_canvas", None)
+        if cv is None:
+            return False
+        try:
+            if not cv.winfo_exists():
+                return False
+            y = event.y_root
+            y0 = cv.winfo_rooty()
+            y1 = y0 + max(1, cv.winfo_height())
+            return (y0 - 6) <= y <= (y1 + 6)
+        except Exception:
+            return False
+
+    def _tab_drag_motion(self, event, i):
+        st = getattr(self, "_tab_drag", None)
+        if not st or st.get("i") != i:
+            return None
+        dx = event.x_root - st["x0"]
+        dy = event.y_root - st["y0"]
+        if not st["moved"]:
+            if abs(dx) < 12 and abs(dy) < 12:
+                return None
+            st["moved"] = True
+        # v7.5.94：拖出标签条上下边界视为取消，避免标签"飞出去"误重排
+        if not self._tab_in_strip(event):
+            st["outside"] = True
+            line = st.get("line")
+            if line is not None:
+                try:
+                    line.place_forget()
+                except Exception:
+                    pass
+            return "break"
+        st["outside"] = False
+        self._tab_update_drop(event, st)
+        return "break"
+
+    def _tab_drag_release(self, event, i):
+        st = getattr(self, "_tab_drag", None)
+        if not st or st.get("i") != i:
+            return "break"
+        self._tab_drag = None
+        line = st.get("line")
+        if line is not None:
+            try:
+                line.destroy()
+            except Exception:
+                pass
+        try:
+            st["box"].configure(cursor="hand2")
+        except Exception:
+            pass
+        if st.get("outside"):
+            return "break"
+        if st.get("moved"):
+            src = int(i)
+            dst = int(st.get("target", src) or 0)
+            if dst != src:
+                self._move_tab(src, dst - src)
+            return "break"
+        self._activate_slot(i)
+        return "break"
+
+    def _tab_update_drop(self, event, st):
+        cv = getattr(self, "_tab_canvas", None)
+        inner = st.get("inner") or getattr(self, "_tab_inner", None)
+        boxes = getattr(self, "_tab_boxes", {}) or {}
+        slots = getattr(self, "_tab_slots", []) or []
+        if cv is None or inner is None or not len(boxes):
+            return
+        try:
+            if not cv.winfo_exists() or not inner.winfo_exists():
+                return
+            # 限制在标签条可见范围内（拖出边界不飞）
+            xr = event.x_root - cv.winfo_rootx()
+            xr = max(0, min(max(1, cv.winfo_width()), xr))
+            x_inner = cv.canvasx(xr)
+            n = len(slots)
+            target = 0
+            drop_x = 0
+            for k in range(n):
+                b = boxes.get(k)
+                if b is None:
+                    continue
+                try:
+                    bx, bw = b.winfo_x(), b.winfo_width()
+                except Exception:
+                    continue
+                if x_inner > bx + bw / 2.0:
+                    target = k + 1
+                    drop_x = bx + bw
+                elif drop_x == 0:
+                    drop_x = bx
+            target = max(0, min(n, target))
+            src = int(st["i"])
+            dst = target - 1 if target > src else target
+            dst = max(0, min(n - 1, dst))
+            st["target"] = dst
+            line = st.get("line")
+            if line is None:
+                line = tk.Frame(inner, bg=ACCENT, width=2)
+                st["line"] = line
+            max_x = max(0, inner.winfo_width() - 2)
+            px = max(0, min(max_x, int(drop_x) - 1))
+            line.place(x=px, y=1, height=max(8, inner.winfo_height() - 2))
+            try:
+                line.lift()
+            except Exception:
+                pass
+            try:
+                st["box"].configure(cursor="fleur")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _tab_pan_press(self, event):
+        cv = getattr(self, "_tab_canvas", None)
+        if cv is None:
+            return "break"
+        try:
+            if not cv.winfo_exists():
+                return "break"
+            self._tab_pan = {"x0": event.x_root,
+                             "view": cv.xview()[0]}
+            cv.configure(cursor="fleur")
+        except Exception:
+            self._tab_pan = None
+        return "break"
+
+    def _tab_pan_motion(self, event):
+        pan = getattr(self, "_tab_pan", None)
+        cv = getattr(self, "_tab_canvas", None)
+        inner = getattr(self, "_tab_inner", None)
+        if not pan or cv is None or inner is None:
+            return "break"
+        try:
+            if not cv.winfo_exists() or not inner.winfo_exists():
+                return "break"
+            total = max(1, inner.winfo_reqwidth())
+            dx = event.x_root - pan["x0"]
+            nv = max(0.0, min(1.0, pan["view"] - dx / float(total)))
+            cv.xview_moveto(nv)
+        except Exception:
+            pass
+        return "break"
+
+    def _tab_pan_release(self, event):
+        self._tab_pan = None
+        cv = getattr(self, "_tab_canvas", None)
+        try:
+            if cv is not None and cv.winfo_exists():
+                cv.configure(cursor="hand2")
+        except Exception:
+            pass
+        return "break"
+
+    def _tab_ensure_visible(self, idx):
+        box = (getattr(self, "_tab_boxes", {}) or {}).get(idx)
+        cv = getattr(self, "_tab_canvas", None)
+        inner = getattr(self, "_tab_inner", None)
+        if box is None or cv is None or inner is None:
+            return
+        try:
+            if not box.winfo_exists() or not cv.winfo_exists():
+                return
+            bx, bw = box.winfo_x(), box.winfo_width()
+            total = max(1, inner.winfo_width())
+            view_w = max(1, cv.winfo_width())
+            x0 = cv.canvasx(0)
+            x1 = cv.canvasx(view_w)
+            if bx < x0:
+                cv.xview_moveto(max(0.0, bx / float(total)))
+            elif bx + bw > x1:
+                cv.xview_moveto(max(0.0, (bx + bw - view_w) / float(total)))
+            self._tab_scroll_update()
+        except Exception:
+            pass
+
+    def _tabbar_menu(self, event):
+        m = self._mk_menu()
+        m.add_command(label="新建图表标签", command=self._new_chart_tab)
+        m.add_command(label="新标签页", command=self._new_tab)
+        m.add_separator()
+        m.add_command(label="重命名当前标签",
+                      command=lambda: self._rename_tab(self._active_slot))
+        m.add_command(label="关闭当前标签",
+                      command=lambda: self._close_tab(self._active_slot))
+        m.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _start_tab_rename(self, i, top, lbl):
+        """双击图表标签就地重命名。"""
+        if not (0 <= i < len(getattr(self, "_tab_slots", []) or [])):
+            return "break"
+        slot = self._tab_slots[i]
+        if slot.get("kind") != "chart":
+            return "break"
+        tab = slot.get("tab")
+        if not isinstance(tab, dict) or top is None or lbl is None:
+            return "break"
+        if getattr(self, "_tab_renaming", False):
+            return "break"
+        old = str(tab.get("name") or "")
+        st = {"done": False}
+        try:
+            lbl.pack_forget()
+            ent = tk.Entry(top, width=max(4, min(12, len(old) + 2)),
+                           bg=FIELD_BG, fg=FG_MAIN, insertbackground=FG_MAIN,
+                           relief="flat", font=("Microsoft YaHei", 8))
+            ent.insert(0, old)
+            ent.select_range(0, "end")
+            ent.pack(side="left", padx=(5, 2), pady=1)
+            ent.focus_set()
+            self._tab_renaming = True
+
+            def commit(e=None, esc=False):
+                if st["done"]:
+                    return "break"
+                st["done"] = True
+                val = ent.get().strip()[:12]
+                if not esc and val:
+                    tab["name"] = val
+                    self._save_ini()
+                self._tab_renaming = False
+                try:
+                    self._safe_after(0, self._rebuild_tab_bar)
+                except Exception:
+                    pass
+                return "break"
+
+            ent.bind("<Return>", lambda e: commit(e, False))
+            ent.bind("<KP_Enter>", lambda e: commit(e, False))
+            ent.bind("<Escape>", lambda e: commit(e, True))
+            ent.bind("<FocusOut>", lambda e: commit(e, False))
+        except Exception:
+            self._tab_renaming = False
+            log.debug("标签就地重命名失败", exc_info=True)
+            self._safe_after(0, self._rebuild_tab_bar)
+        return "break"
 
     def _bind_tip(self, w, text):
         """悬停提示（v7.5.36 热修）：600ms 延迟显示、4s 自动消失、
@@ -32358,73 +32887,385 @@ class App:
                    + self._btn_split.winfo_height())
 
     def _tab_menu(self, event, i):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return "break"
+        slot = slots[i]
+        kind = slot.get("kind")
         m = self._mk_menu()
-        if len(self.tabs) > 1:
-            m.add_command(label="关闭标签", command=lambda: self._close_tab(i))
-        m.add_command(label="关闭其他标签",
-                      command=lambda: self._close_other_tabs(i))
+        m.add_command(label="新建图表标签",
+                      command=lambda: self._new_chart_tab())
+        m.add_command(label="新标签页", command=self._new_tab)
+        m.add_separator()
+        if kind == "chart":
+            m.add_command(label="重命名标签",
+                          command=lambda: self._rename_tab(i))
+        if i > 0:
+            m.add_command(label="标签左移",
+                          command=lambda: self._move_tab(i, -1))
+        if i < len(slots) - 1:
+            m.add_command(label="标签右移",
+                          command=lambda: self._move_tab(i, 1))
+        m.add_separator()
+        if kind != "chart" or len(self.tabs) > 1:
+            m.add_command(label="关闭标签",
+                          command=lambda: self._close_tab(i))
+        if len(slots) > 1:
+            m.add_command(label="关闭其他标签",
+                          command=lambda: self._close_other_tabs(i))
+        if i > 0:
+            m.add_command(label="关闭左侧标签",
+                          command=lambda: self._close_side_tabs(i, True))
+        if i < len(slots) - 1:
+            m.add_command(label="关闭右侧标签",
+                          command=lambda: self._close_side_tabs(i, False))
         m.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _move_tab(self, i, delta):
+        """标签槽移动：右键左/右移或拖拽落点（任意位移，不飞出边界）。"""
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        j = max(0, min(len(slots) - 1, i + int(delta)))
+        if j == i:
+            return
+        cur_i = int(getattr(self, "_active_slot", 0) or 0)
+        slot = slots.pop(i)
+        slots.insert(j, slot)
+        if cur_i == i:
+            self._active_slot = j
+        elif i < cur_i <= j:
+            self._active_slot = cur_i - 1
+        elif j <= cur_i < i:
+            self._active_slot = cur_i + 1
+        self._rebuild_tab_bar()
+        self._save_ini()
 
     def _close_other_tabs(self, i):
-        for j in range(len(self.tabs) - 1, -1, -1):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        for j in range(len(slots) - 1, -1, -1):
             if j != i:
                 self._close_tab(j)
 
+    def _close_side_tabs(self, i, left_side):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        if left_side:
+            for j in range(i - 1, -1, -1):
+                self._close_tab(j)
+        else:
+            for j in range(len(slots) - 1, i, -1):
+                self._close_tab(j)
+
+    def _cycle_tab(self, delta):
+        """Ctrl+Tab / Ctrl+Shift+Tab：循环切换所有标签槽（图表/工具/新标签页）。"""
+        slots = getattr(self, "_tab_slots", []) or []
+        if not slots:
+            return
+        cur = int(getattr(self, "_active_slot", 0) or 0)
+        n = (cur + (1 if delta >= 0 else -1)) % len(slots)
+        self._activate_slot(n)
+
     def _rename_tab(self, i):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        slot = slots[i]
+        if slot.get("kind") != "chart":
+            return
+        tab = slot.get("tab") or {}
         from tkinter import simpledialog
         name = simpledialog.askstring("重命名标签", "标签名：",
-                                      initialvalue=self.tabs[i]["name"],
+                                      initialvalue=tab.get("name") or "布局",
                                       parent=self.root)
-        if name:
-            self.tabs[i]["name"] = name.strip()[:12]
+        if name and name.strip():
+            tab["name"] = name.strip()[:12]
             self._rebuild_tab_bar()
             self._save_ini()
 
+    def _next_tab_name(self):
+        used = {str(t.get("name") or "") for t in self.tabs}
+        n = len(self.tabs) + 1
+        while f"布局{n}" in used:
+            n += 1
+        return f"布局{n}"
+
     def _new_tab(self):
-        syms = [p.get("symbol") or "" for p in self.panes]
-        self.tabs.append({"name": f"布局{len(self.tabs) + 1}", "split": 1,
-                          "panes": [self._make_pane(syms[0] if syms else "")]})
-        self._switch_tab(len(self.tabs) - 1)
-        p0 = self.panes[0]
+        """+ / Ctrl+T：新标签页（桌面行情式工具启动页）。"""
+        self._open_home_tab()
+
+    def _open_home_tab(self):
+        slots = getattr(self, "_tab_slots", []) or []
+        for i, s in enumerate(slots):
+            if s.get("kind") == "home":
+                self._activate_slot(i)
+                return
+        slots.append({"kind": "home", "name": "新标签页"})
+        self._activate_slot(len(slots) - 1)
+
+    def _new_chart_tab(self, from_home=False):
+        """新建图表布局标签（新标签页的「超级图表/创建新布局」会替换当前新标签页）。"""
+        try:
+            syms = [p.get("symbol") or ""
+                    for p in (self.tabs[self.tab_idx]["panes"]
+                              if self.tabs else [])]
+            sym = syms[0] if syms else ""
+        except Exception:
+            sym = ""
+        tab = {"name": self._next_tab_name(), "split": 1, "active_pane": 0,
+               "panes": [self._make_pane(sym)]}
+        self.tabs.append(tab)
+        slots = self._tab_slots
+        cur = int(getattr(self, "_active_slot", 0) or 0)
+        if (0 <= cur < len(slots)
+                and slots[cur].get("kind") == "home"):
+            slots[cur] = {"kind": "chart", "tab": tab}
+            idx = cur
+        else:
+            idx = min(len(slots), cur + 1)
+            slots.insert(idx, {"kind": "chart", "tab": tab})
+        self._activate_slot(idx)
+        p0 = tab["panes"][0]
         if p0.get("symbol") and not p0.get("res"):
             self._run_pane(p0, p0["symbol"])
         self._save_ini()
 
-    def _close_tab(self, i):
-        if len(self.tabs) <= 1:
+    def _open_tool_tab(self, key):
+        """打开某个工具标签页（独立顶层标签，可重复复用已打开标签）。"""
+        key = str(key or "").strip()
+        if not key:
             return
-        for p in self.tabs[i]["panes"]:
-            for cv in p["chart_keys"]:
-                self._cv_owner.pop(cv[1], None)
-            p["_pane_frame"].destroy()
-        del self.tabs[i]
-        if i < self.tab_idx:
-            self.tab_idx -= 1      # 关活动页之前的页：活动索引跟随左移
-        self.tab_idx = min(self.tab_idx, len(self.tabs) - 1)
-        self.panes = self.tabs[self.tab_idx]["panes"]
-        self.pane_idx = 0
-        # 先换活动 pane 属性再布局（v7.5.72）：被关页的 cv_main 已
-        # 销毁，_layout_panes 里的 _row_hw 用 self.cv_main.master
-        # 会抛 bad window path 中断标签条重建（关不掉的另一半根因）。
-        self._apply_focus(self.panes[0])
-        self._layout_panes()
-        self._save_ini()
+        known = {k for k, _ in self.TOOL_TAB_DEFS}
+        if key not in known:
+            return
+        slots = getattr(self, "_tab_slots", []) or []
+        for i, s in enumerate(slots):
+            if s.get("kind") == "tool" and s.get("key") == key:
+                self._activate_slot(i)
+                return
+        cur = int(getattr(self, "_active_slot", 0) or 0)
+        if (0 <= cur < len(slots)
+                and slots[cur].get("kind") == "home"):
+            slots[cur] = {"kind": "tool", "key": key}
+            idx = cur
+        else:
+            slots.append({"kind": "tool", "key": key})
+            idx = len(slots) - 1
+        self._activate_slot(idx)
+
+    def _close_tab(self, i):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        slot = slots[i]
+        kind = slot.get("kind")
+        was_active = (i == int(getattr(self, "_active_slot", 0) or 0))
+        if kind == "chart":
+            tab = slot.get("tab")
+            if len(self.tabs) <= 1:
+                return                  # 至少保留一个图表标签
+            if getattr(self, "_tab_renaming", False):
+                self._tab_renaming = False
+            if isinstance(tab, dict):
+                for p in tab.get("panes") or []:
+                    for cv in p.get("chart_keys") or []:
+                        self._cv_owner.pop(cv[1], None)
+                    try:
+                        p["_pane_frame"].destroy()
+                    except Exception:
+                        pass
+                if tab in self.tabs:
+                    ti = self.tabs.index(tab)
+                    del self.tabs[ti]
+                    if ti < self.tab_idx:
+                        self.tab_idx -= 1
+                    elif ti == self.tab_idx:
+                        self.tab_idx = min(self.tab_idx, len(self.tabs) - 1)
+            del slots[i]
+            if not slots:
+                return
+            if was_active:
+                self._active_slot = None
+                ni = min(i, len(slots) - 1)
+                self._activate_slot(ni)
+            else:
+                cur = int(getattr(self, "_active_slot", 0) or 0)
+                if i < cur:
+                    self._active_slot = cur - 1
+                self._rebuild_tab_bar()
+                self._save_ini()
+            return
+        # 工具标签 / 新标签页：直接移除槽，页面 frame 保留以便复用
+        del slots[i]
+        if not slots:
+            self._active_slot = None
+            self._new_chart_tab()
+            return
+        if was_active:
+            self._active_slot = None
+            ni = min(i, len(slots) - 1)
+            self._activate_slot(ni)
+        else:
+            cur = int(getattr(self, "_active_slot", 0) or 0)
+            if i < cur:
+                self._active_slot = cur - 1
+            self._rebuild_tab_bar()
+            self._save_ini()
 
     def _switch_tab(self, i):
-        if getattr(self, "_center_view", "chart") != "chart":
-            self._show_center_view("chart")
-            if i == self.tab_idx:
-                return
-        if i == self.tab_idx:
+        """兼容旧调用：按图表标签下标切到对应标签槽。"""
+        if not (0 <= i < len(self.tabs)):
             return
-        self._pane_active().update(
-            {a: getattr(self, a, None) for a in self.PANE_ATTRS})
-        self.tab_idx = i
-        self.panes = self.tabs[i]["panes"]
-        self.pane_idx = 0
-        self._layout_panes()
-        self._apply_focus(self.panes[0])
-        self._save_ini()
+        tab = self.tabs[i]
+        for si, slot in enumerate(getattr(self, "_tab_slots", []) or []):
+            if slot.get("kind") == "chart" and slot.get("tab") is tab:
+                self._activate_slot(si)
+                return
+
+    def _show_center_hosts(self, view):
+        """显示/隐藏中部宿主：chart 图表 / tools 工具 / home 新标签页。"""
+        if view == "tools":
+            if getattr(self, "_tools_host", None) is None:
+                self._build_tools_host()
+        elif view == "home":
+            self._build_home_host()
+        hosts = (
+            ("chart", getattr(self, "_chart_host", None)),
+            ("tools", getattr(self, "_tools_host", None)),
+            ("home", getattr(self, "_home_host", None)),
+        )
+        for key, w in hosts:
+            if w is None:
+                continue
+            try:
+                if key == view:
+                    if not w.winfo_manager():
+                        w.pack(fill="both", expand=True)
+                else:
+                    w.pack_forget()
+            except Exception:
+                pass
+
+    def _show_tool_page(self, key):
+        if getattr(self, "_tools_host", None) is None:
+            self._build_tools_host()
+        if getattr(self, "_tools_host", None) is None:
+            return
+        target = self._tools_tab_frame(key)
+        if target is None:
+            return
+        for f in (getattr(self, "_tools_tabs", {}) or {}).values():
+            try:
+                f.pack_forget()
+            except Exception:
+                pass
+        try:
+            target.pack(fill="both", expand=True)
+        except Exception:
+            log.debug("显示工具标签页失败: %s", key, exc_info=True)
+        self._tools_active = key
+        self._tools_last_sel = str(target)
+        fn = (getattr(self, "_tools_lazy_refresh", {}) or {}).get(str(target))
+        if fn:
+            try:
+                fn(auto=True)
+            except Exception:
+                log.debug("工具标签页懒加载失败: %s", key, exc_info=True)
+        if key == "信号胜率":
+            def _bt_go():
+                if self.res:
+                    self._maybe_refresh_tools_bt()
+                else:
+                    runner = getattr(getattr(self, "_tools_win", None),
+                                     "_bt_run", None)
+                    if callable(runner):
+                        runner()
+            try:
+                self._safe_after(60, _bt_go)
+            except Exception:
+                pass
+        self._show_center_hosts("tools")
+
+    def _show_home_page(self):
+        self._build_home_host()
+        self._show_center_hosts("home")
+
+    def _activate_slot(self, i, save=True):
+        slots = getattr(self, "_tab_slots", []) or []
+        if not (0 <= i < len(slots)):
+            return
+        old_i = getattr(self, "_active_slot", None)
+        try:
+            if (old_i is not None and 0 <= old_i < len(slots)
+                    and old_i != i):
+                old_slot = slots[old_i]
+                if old_slot.get("kind") == "chart":
+                    ot = old_slot.get("tab")
+                    if ot in self.tabs:
+                        self.tabs[self.tabs.index(ot)]["active_pane"] =                             self.pane_idx
+                        try:
+                            self._pane_active().update(
+                                {a: getattr(self, a, None)
+                                 for a in self.PANE_ATTRS})
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        slot = slots[i]
+        kind = slot.get("kind")
+        self._active_slot = i
+        if kind == "chart":
+            tab = slot.get("tab")
+            if not isinstance(tab, dict):
+                return
+            if tab not in self.tabs:
+                self.tabs.append(tab)
+            self.tab_idx = self.tabs.index(tab)
+            self.panes = tab["panes"]
+            self.pane_idx = max(0, min(int(tab.get("active_pane", 0) or 0),
+                                       len(self.panes) - 1))
+            self._center_view = "chart"
+            self._show_center_hosts("chart")
+            self._layout_panes()
+            self._apply_focus(self.panes[self.pane_idx])
+            self._rebuild_tab_bar()
+            if save:
+                self._save_ini()
+        elif kind == "tool":
+            self._center_view = "tools"
+            self._active_tool_key = slot.get("key") or ""
+            self._show_tool_page(self._active_tool_key)
+            self._rebuild_tab_bar()
+            if save:
+                self._save_ini()
+        elif kind == "home":
+            self._center_view = "home"
+            self._show_home_page()
+            self._rebuild_tab_bar()
+            if save:
+                self._save_ini()
+
+    def _show_center_view(self, view):
+        """兼容旧入口：chart→当前图表槽；tools→当前工具槽。"""
+        if view == "tools":
+            if getattr(self, "_active_tool_key", ""):
+                self._open_tool_tab(self._active_tool_key)
+            else:
+                self._show_tool_page(getattr(self, "_tools_active", "") or
+                                     self.TOOL_TAB_DEFS[0][0])
+            return
+        if view == "home":
+            self._open_home_tab()
+            return
+        tab = self.tabs[self.tab_idx] if self.tabs else None
+        for i, s in enumerate(getattr(self, "_tab_slots", []) or []):
+            if s.get("kind") == "chart" and s.get("tab") is tab:
+                self._activate_slot(i)
+                return
 
     def _set_split(self, n):
         tab = self.tabs[self.tab_idx]
@@ -32448,6 +33289,7 @@ class App:
                     p["symbol"] = wl[i]
         self._layout_panes()
         self._apply_focus(self.panes[self.pane_idx])
+        tab["active_pane"] = self.pane_idx
         for p in tab["panes"]:
             if p.get("symbol") and not p.get("res"):
                 self._run_pane(p, p["symbol"])
@@ -32463,6 +33305,11 @@ class App:
         if pane is not old:
             old.update({a: getattr(self, a, None) for a in self.PANE_ATTRS})
             self.pane_idx = self.panes.index(pane)
+        try:
+            if self.tabs:
+                self.tabs[self.tab_idx]["active_pane"] = self.pane_idx
+        except Exception:
+            pass
         if pane is not old or getattr(self, "_pane_frame", None) \
                 is not pane.get("_pane_frame"):
             for a in self.PANE_ATTRS:
@@ -32553,19 +33400,57 @@ class App:
                 syms = (t.get("symbols") or [""])[:split]
                 while len(syms) < split:
                     syms.append("")
+                ap = int(t.get("active", t.get("active_pane", 0)) or 0)
                 tabs.append({"name": str(t.get("name") or "布局")[:12],
                              "split": split,
+                             "active_pane": max(0, min(ap, split - 1)),
                              "panes": [self._make_pane(sym) for sym in syms]})
         except Exception:
             tabs = []
         if not tabs:
-            tabs = [{"name": "布局1", "split": 1,
+            tabs = [{"name": "布局1", "split": 1, "active_pane": 0,
                      "panes": [self._make_pane(
                          getattr(self, "_last_full", "") or "")]}]
         self.tabs = tabs
         self.tab_idx = min(getattr(self, "_chart_tab_idx", 0), len(tabs) - 1)
+        # v7.5.94：恢复统一标签槽（chart/tool/home）
+        known_tools = {k for k, _ in self.TOOL_TAB_DEFS}
+        slots = []
+        try:
+            raw_slots = json.loads(getattr(self, "_chart_slots_raw", "") or "")
+            for it in raw_slots:
+                k = str((it or {}).get("kind") or "")
+                if k == "chart":
+                    ci = int(it.get("idx", -1))
+                    if 0 <= ci < len(tabs):
+                        slots.append({"kind": "chart", "tab": tabs[ci]})
+                elif k == "tool":
+                    key = str(it.get("key") or "")
+                    if key in known_tools:
+                        slots.append({"kind": "tool", "key": key})
+                elif k == "home":
+                    slots.append({"kind": "home", "name": "新标签页"})
+        except Exception:
+            slots = []
+        for t in tabs:
+            if not any(s.get("kind") == "chart" and s.get("tab") is t
+                       for s in slots):
+                slots.append({"kind": "chart", "tab": t})
+        if not slots:
+            slots = [{"kind": "chart", "tab": tabs[0]}]
+        self._tab_slots = slots
+        active_tab = tabs[self.tab_idx]
+        chart_slot = next((i for i, s in enumerate(slots)
+                           if s.get("kind") == "chart"
+                           and s.get("tab") is active_tab), 0)
+        try:
+            want = int(getattr(self, "_chart_view_idx", 0) or 0)
+        except (TypeError, ValueError):
+            want = chart_slot
+        self._active_slot = want if 0 <= want < len(slots) else chart_slot
         self.panes = tabs[self.tab_idx]["panes"]
-        self.pane_idx = 0
+        self.pane_idx = max(0, min(int(tabs[self.tab_idx].get(
+            "active_pane", 0) or 0), len(self.panes) - 1))
         # pane0 复用构建期 canvas：把已建 trio 注入 pane0 状态
         p0 = self.panes[0]
         for cv in p0["chart_keys"]:
@@ -32597,8 +33482,42 @@ class App:
         ent.bind("<Return>", lambda e: self._run_pane(p0, ent.get()))
         nm.bind("<Button-1>", lambda e: self._focus_pane(p0))
         p0["_pane_hdr"] = (hdr, ent, nm)
+        saved_pane = self.pane_idx
+        self.pane_idx = 0
         self._layout_panes()
         self._apply_focus(p0)
+        if saved_pane > 0 and saved_pane < len(self.panes):
+            self._apply_focus(self.panes[saved_pane])
+        # v7.5.92：行情图表式标签快捷键（输入框聚焦时不抢键）
+        def _tab_key(fn):
+            def _h(e=None):
+                try:
+                    w = e.widget if e is not None else None
+                    if w is not None and w.winfo_class() in (
+                            "Entry", "TEntry", "Text", "TCombobox",
+                            "Spinbox", "TSpinbox"):
+                        return None
+                except Exception:
+                    pass
+                try:
+                    fn()
+                except Exception:
+                    log.debug("标签快捷键失败(忽略)", exc_info=True)
+                return "break"
+            return _h
+        try:
+            self.root.bind("<Control-t>",
+                           _tab_key(self._open_home_tab), add="+")
+            self.root.bind("<Control-w>", _tab_key(
+                lambda: self._close_tab(self._active_slot)), add="+")
+            self.root.bind("<Control-Tab>", _tab_key(
+                lambda: self._cycle_tab(1)), add="+")
+            self.root.bind("<Control-Shift-Tab>", _tab_key(
+                lambda: self._cycle_tab(-1)), add="+")
+            self.root.bind("<F2>", _tab_key(
+                lambda: self._rename_tab(self._active_slot)), add="+")
+        except Exception:
+            log.debug("标签快捷键绑定失败(忽略)", exc_info=True)
         # 其余 pane 启动后台加载（错峰）
         for i, p in enumerate(self.panes[1:], 1):
             if p.get("symbol"):
@@ -32612,6 +33531,15 @@ class App:
                     self._safe_after(
                         800 + 200 * i,
                         lambda p=p, ti=ti: self._run_pane_bg_tab(p, ti))
+        # 恢复上次活动标签槽（工具/新标签页 → 延迟到主循环激活）
+        try:
+            if self._active_slot != chart_slot:
+                self._safe_after(0, lambda i=self._active_slot:
+                                 self._activate_slot(i, save=False))
+            else:
+                self._rebuild_tab_bar()
+        except Exception:
+            log.debug("恢复活动标签槽失败(忽略)", exc_info=True)
 
     def _run_pane_bg_tab(self, pane, ti):
         """非活动 tab 的 pane 启动加载：完成后只存 res 不渲染。"""
@@ -35757,6 +36685,13 @@ class App:
                     self._normalize_watch_order("cn")
                 self._last_code = cp.get("ui", "last", fallback="")
                 self._chart_tabs_raw = cp.get("ui", "chart_tabs", fallback="")
+                self._chart_slots_raw = cp.get("ui", "chart_view_tabs",
+                                               fallback="")
+                try:
+                    self._chart_view_idx = int(cp.get("ui", "chart_view_active",
+                                                      fallback="0"))
+                except (TypeError, ValueError):
+                    self._chart_view_idx = 0
                 try:
                     self._chart_tab_idx = int(cp.get("ui", "chart_tab",
                                                      fallback="0"))
@@ -35838,9 +36773,28 @@ class App:
             import json
             cp.set("ui", "chart_tabs", json.dumps(
                 [{"name": t["name"], "split": t["split"],
+                  "active": int(t.get("active_pane", 0) or 0),
                   "symbols": [p.get("symbol") or "" for p in t["panes"]]}
                  for t in getattr(self, "tabs", [])], ensure_ascii=False))
             cp.set("ui", "chart_tab", str(getattr(self, "tab_idx", 0)))
+            _slots_out = []
+            for _s in getattr(self, "_tab_slots", []) or []:
+                _k = _s.get("kind")
+                if _k == "chart":
+                    try:
+                        _ci = self.tabs.index(_s["tab"])
+                    except (ValueError, KeyError):
+                        continue
+                    _slots_out.append({"kind": "chart", "idx": _ci})
+                elif _k == "tool":
+                    _slots_out.append({"kind": "tool",
+                                       "key": _s.get("key") or ""})
+                elif _k == "home":
+                    _slots_out.append({"kind": "home"})
+            cp.set("ui", "chart_view_tabs",
+                   json.dumps(_slots_out, ensure_ascii=False))
+            cp.set("ui", "chart_view_active",
+                   str(int(getattr(self, "_active_slot", 0) or 0)))
         except Exception:
             pass
         cp.set("ui", "theme", self.settings["theme"])
@@ -36028,12 +36982,21 @@ class App:
     def _update_indices(self):
         if getattr(self, "compact", False) and not self.idx_labels:
             return              # 小屏：指数弹窗未打开时不拉取
+        if getattr(self, "_idx_busy", False):
+            return              # 网络慢时避免 30s 定时器叠加请求
+        self._idx_busy = True
         codes = [c for c, _ in INDEX_CODES]
 
         def fn():
             return fetch_batch_quotes(codes)
 
         def done(data, err):
+            self._idx_busy = False
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
             self.idx_data = data or {}
             for code, name in INDEX_CODES:
                 lp, lc = self.idx_labels[code]
@@ -36064,6 +37027,9 @@ class App:
         self._safe_after(30000, self._index_loop)
 
     def _update_sectors(self):
+        if getattr(self, "_sec_busy", False):
+            return              # 慢源失败重试中不重复排队（避免占满后台池）
+        self._sec_busy = True
         market = _CUR_MARKET[0] if _CUR_MARKET[0] in _MARKET_LABELS else "cn"
 
         def fn():
@@ -36082,8 +37048,18 @@ class App:
             return {"market": market, "rows": market_index_rows(market)}
 
         def done(payload, err):
+            self._sec_busy = False
             if getattr(self, "compact", False):
                 return              # 小屏无行业面板
+            cur_mk = (_CUR_MARKET[0]
+                      if _CUR_MARKET[0] in _MARKET_LABELS else "cn")
+            if cur_mk != market:
+                return              # 过期市场结果（已切到其它市场模式）
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
             st = self.sector_txt
             st.tag_config("up", foreground=UP)      # 涨：红
             st.tag_config("dn", foreground=DOWN)    # 跌：绿
@@ -39273,98 +40249,139 @@ class App:
         return (getattr(self, "_tools_tabs", {}) or {}).get(tab)
 
     def _open_tools_chart(self, tab_name):
-        """打开工具窗并直达某个图表大图标签页（大图作为标签页，不弹窗）。"""
+        """打开某个工具标签页（热力图/行业强度/多股同屏等）。"""
         self.open_tools(tab=tab_name)
 
     def _on_tools_tab_changed(self, _e=None):
-        """工具窗标签切换：懒加载图表页（热力图/行业强度/多股同屏）。"""
-        nb = getattr(self, "_tools_nb", None)
-        win = getattr(self, "_tools_win", None)
-        if nb is None or win is None:
-            return
-        try:
-            if not win.winfo_exists():
-                return
-            sel = str(nb.select())
-        except Exception:
+        """工具标签激活时懒加载图表页（热力图/行业强度/多股同屏）。"""
+        key = getattr(self, "_tools_active", "")
+        target = self._tools_tab_frame(key)
+        if target is None:
             return
         now = time.time()
+        sel = str(target)
         if getattr(self, "_tools_last_sel", None) == sel \
                 and now - float(getattr(self, "_tools_lazy_ts", 0.0) or 0.0) < 0.35:
             return
         self._tools_last_sel = sel
+        self._tools_lazy_ts = now
         fn = (getattr(self, "_tools_lazy_refresh", {}) or {}).get(sel)
         if fn:
-            self._tools_lazy_ts = now
             try:
                 fn(auto=True)
             except Exception:
-                log.debug("工具窗图表页懒加载失败", exc_info=True)
+                log.debug("工具标签页懒加载失败", exc_info=True)
 
     def open_tools(self, tab=None):
-        """打开/切到主窗口「工具」标签页（内嵌标签页，不再弹独立窗口）。
+        """打开工具/新标签页（v7.5.94：工具拆为顶层标签页）。
 
-        tab: 子页名（信号胜率/基本面/数据工具/策略工坊/热力图/行业强度/
-        多股同屏）或对应 Frame；首次打开构建并懒加载，再次调用复用状态。"""
-        host = getattr(self, "_tools_host", None)
-        if host is None:
-            self._build_tools_host()
-            host = getattr(self, "_tools_host", None)
-        if host is None:
+        tab=None → 打开新标签页（桌面行情式工具启动页）；
+        tab=工具名/子页 Frame → 打开对应工具标签页（已打开则复用）。"""
+        if tab is None:
+            self._open_home_tab()
             return
-        target = self._tools_tab_frame(tab)
-        if target is not None and getattr(self, "_tools_nb", None) is not None:
-            try:
-                self._tools_nb.select(target)
-            except Exception:
-                pass
-        self._show_center_view("tools")
-        try:
-            self._on_tools_tab_changed()
-        except Exception:
-            pass
-
-    def _show_center_view(self, view):
-        """主界面中部视图切换：chart=图表布局标签 / tools=工具标签页。"""
-        view = "tools" if view == "tools" else "chart"
-        if view == "tools":
+        key = None
+        if isinstance(tab, str):
+            key = tab
+        else:
             if getattr(self, "_tools_host", None) is None:
                 self._build_tools_host()
-            if getattr(self, "_tools_host", None) is None:
+            for k, f in (getattr(self, "_tools_tabs", {}) or {}).items():
+                if f is tab:
+                    key = k
+                    break
+        if key:
+            self._open_tool_tab(key)
+
+    def _build_home_host(self):
+        """新标签页（桌面行情式）：超级图表 + 工具卡片入口。"""
+        old = getattr(self, "_home_host", None)
+        try:
+            if old is not None and old.winfo_exists():
                 return
-            try:
-                self._chart_host.pack_forget()
-            except Exception:
-                pass
-            try:
-                if not self._tools_host.winfo_manager():
-                    self._tools_host.pack(fill="both", expand=True)
-            except Exception:
-                log.exception("显示工具标签页失败")
-                return
-        else:
-            try:
-                th = getattr(self, "_tools_host", None)
-                if th is not None and th.winfo_exists():
-                    th.pack_forget()
-            except Exception:
-                pass
-            try:
-                if not self._chart_host.winfo_manager():
-                    self._chart_host.pack(fill="both", expand=True)
-            except Exception:
-                pass
-        self._center_view = view
-        self._rebuild_tab_bar()
-        if view == "chart":
-            try:
-                self._layout_panes()
-            except Exception:
-                log.debug("切回图表布局失败", exc_info=True)
-            try:
-                self._safe_after(40, self._rerender)
-            except Exception:
-                pass
+        except Exception:
+            pass
+        host = tk.Frame(self._w_left, bg=DARK_BG)
+        self._home_host = host
+        wrap = tk.Frame(host, bg=DARK_BG)
+        wrap.pack(fill="both", expand=True, padx=26, pady=(18, 10))
+        tk.Label(wrap, text="新标签页", bg=DARK_BG, fg=TITLE_TXT,
+                 font=("Microsoft YaHei", 16, "bold")).pack(anchor="w")
+        tk.Label(wrap, text="选择工具标签页，或新建图表布局",
+                 bg=DARK_BG, fg=AXIS_TXT,
+                 font=("Microsoft YaHei", 9)).pack(anchor="w", pady=(2, 14))
+
+        def _mk_card(parent, title, desc, cmd, row, col, span=1,
+                     height=92, dashed=False):
+            card = tk.Frame(parent, bg=PANEL_BG,
+                            highlightbackground=(ACCENT if dashed else BORDER),
+                            highlightthickness=1, height=height,
+                            cursor="hand2")
+            card.grid(row=row, column=col, columnspan=span, sticky="nsew",
+                      padx=5, pady=5)
+            card.grid_propagate(False)
+            t = tk.Label(card, text=title, bg=PANEL_BG, fg=TITLE_TXT,
+                         font=("Microsoft YaHei", 10, "bold"), anchor="w")
+            t.pack(fill="x", padx=12, pady=(11, 2))
+            d = tk.Label(card, text=desc, bg=PANEL_BG, fg=AXIS_TXT,
+                         font=("Microsoft YaHei", 8), anchor="w",
+                         justify="left", wraplength=220)
+            d.pack(fill="x", padx=12)
+            widgets = (card, t, d)
+
+            def _enter(_e):
+                for w in widgets:
+                    try:
+                        w.configure(bg=BTN_HOVER)
+                    except Exception:
+                        pass
+
+            def _leave(_e):
+                for w in widgets:
+                    try:
+                        w.configure(bg=PANEL_BG)
+                    except Exception:
+                        pass
+
+            def _click(_e):
+                try:
+                    cmd()
+                except Exception:
+                    log.debug("新标签页卡片点击失败", exc_info=True)
+                return "break"
+
+            for w in widgets:
+                w.bind("<Button-1>", _click)
+                w.bind("<Enter>", _enter)
+                w.bind("<Leave>", _leave)
+            return card
+
+        top = tk.Frame(wrap, bg=DARK_BG)
+        top.pack(fill="x", pady=(0, 12))
+        for c in range(2):
+            top.grid_columnconfigure(c, weight=1, uniform="home_top")
+        _mk_card(top, "超级图表",
+                 "在当前新标签页打开图表，沿用当前标的",
+                 lambda: self._new_chart_tab(from_home=True), 0, 0,
+                 height=88, dashed=True)
+        _mk_card(top, "新建图表标签",
+                 "新建独立图表布局标签，可在顶部拖拽/分屏",
+                 lambda: self._new_chart_tab(), 0, 1, height=88)
+
+        grid = tk.Frame(wrap, bg=DARK_BG)
+        grid.pack(fill="both", expand=True)
+        cols = 2 if getattr(self, "compact", False) else 4
+        for c in range(cols):
+            grid.grid_columnconfigure(c, weight=1, uniform="home")
+        for n, (key, desc) in enumerate(self.TOOL_TAB_DEFS):
+            r, c = divmod(n, cols)
+            _mk_card(grid, key, desc,
+                     lambda k=key: self._open_tool_tab(k), r, c,
+                     height=92)
+        tk.Label(wrap, text="提示：顶部标签可拖拽排序；右键标签可重命名/关闭；"
+                            "Ctrl+T 新标签页，Ctrl+W 关闭，Ctrl+Tab 切换",
+                 bg=DARK_BG, fg=AXIS_TXT,
+                 font=("Microsoft YaHei", 8)).pack(anchor="w", pady=(10, 0))
 
     def _build_tools_host(self):
         res_ok = bool(self.res)
@@ -39387,13 +40404,14 @@ class App:
             ttk.Button(bar, text="更新缓存", command=self.refresh_cache
                        ).pack(side="left", padx=2)
 
-        nb = ttk.Notebook(win)
-        nb.pack(fill="both", expand=True, padx=8, pady=(4, 6))
-        self._tools_nb = nb
+        # v7.5.94：扁平页面容器（不再嵌套 Notebook 标签，每个工具是顶层标签）
+        pages = tk.Frame(win, bg=DARK_BG)
+        pages.pack(fill="both", expand=True, padx=8, pady=(4, 6))
+        self._tools_pages_host = pages
+        self._tools_nb = None
 
         # ── 胜率计算（收益曲线 + 全期/训练/验证 + IC 明细）──
-        f_bt = ttk.Frame(nb, padding=10)
-        nb.add(f_bt, text=" 信号胜率 ")
+        f_bt = ttk.Frame(pages, padding=10)
 
         bt_bar = ttk.Frame(f_bt)
         bt_bar.pack(side="bottom", fill="x")     # 先占底部，避免被 Text 挤没
@@ -40117,32 +41135,25 @@ class App:
         # 打开即算一次，省得用户再点
         win._bt_run = run_bt
         win._bt_done_key = None
-        self.root.after(80, run_bt)
 
         # ── 基本面（v6.2.1：历史财报关键数据 + 规则分析）──
-        f_fund = ttk.Frame(nb, padding=10)
-        nb.add(f_fund, text=" 基本面 ")
+        f_fund = ttk.Frame(pages, padding=10)
         self._build_fundamentals_tab(f_fund)
 
         # ── 数据工具（清洗/复权迁移 + 全库回填 + 每只股回测导出）──
-        f_data = ttk.Frame(nb, padding=10)
-        nb.add(f_data, text=" 数据工具 ")
+        f_data = ttk.Frame(pages, padding=10)
         self._tools_data_tab = f_data
         self._build_data_tools(f_data, win)
         # v7.0.1：策略工坊页签（按市场应用外部策略 + 可视化编辑器）
-        f_studio = ttk.Frame(nb, padding=6)
-        nb.add(f_studio, text=" 策略工坊 ")
+        f_studio = ttk.Frame(pages, padding=6)
         self._build_studio_frame(f_studio, self.root)
 
         # v7.5.86：大图标签页（热力图 / 行业强度 / 多股同屏）
-        f_heat = ttk.Frame(nb, padding=8)
-        nb.add(f_heat, text=" 热力图 ")
+        f_heat = ttk.Frame(pages, padding=8)
         heat_refresh = self._build_heatmap_page(f_heat, win)
-        f_strength = ttk.Frame(nb, padding=8)
-        nb.add(f_strength, text=" 行业强度 ")
+        f_strength = ttk.Frame(pages, padding=8)
         strength_refresh = self._build_strength_page(f_strength, win)
-        f_multi = ttk.Frame(nb, padding=6)
-        nb.add(f_multi, text=" 多股同屏 ")
+        f_multi = ttk.Frame(pages, padding=6)
         multi_refresh = self._build_multichart_page(f_multi, win)
 
         self._tools_tabs = {
@@ -40157,20 +41168,7 @@ class App:
         }
         self._tools_last_sel = None
         self._tools_lazy_ts = 0.0
-        nb.bind("<<NotebookTabChanged>>", self._on_tools_tab_changed)
 
-        # v7.5.84：Fuyao 最佳实践 4 页签在右侧栏「Fuyao盘面」
-        # v7.5.86：未分析股票时仅禁用「信号胜率」（按控件定位，不写死索引；
-        # 新加的图表标签页不依赖分析结果可直接打开）。
-        if not res_ok:
-            try:
-                nb.tab(f_bt, state="disabled")
-            except Exception:
-                pass
-            try:
-                nb.select(f_fund)
-            except Exception:
-                pass
 
     # ---------- 数据工具（清洗/回填/回测导出） ----------
 

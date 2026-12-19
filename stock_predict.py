@@ -193,7 +193,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.90"
+APP_VERSION = "7.5.94"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -2026,7 +2026,10 @@ def _db_rows(conn, code):
              "close": r[4], "vol": r[5] or 0.0} for r in rows]
     if sig is not None:
         if len(_ROWS_CACHE) >= _ROWS_CACHE_MAX:
-            _ROWS_CACHE.clear()
+            try:
+                _ROWS_CACHE.pop(next(iter(_ROWS_CACHE)), None)
+            except Exception:
+                _ROWS_CACHE.clear()
         _ROWS_CACHE[code] = (sig, out)
     return out
 

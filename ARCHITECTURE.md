@@ -324,6 +324,11 @@ A股 `limit-up-pool` 等接口周末默认自然日为空，故显式 `date_ms` 
 涉及 `daily_bars` 且不与其他表 join 的语句走 `data/stock_cache.duckdb`
 （2600 万行列存、主键 code,date），其余表仍走 SQLite；
 `stock_store.py` 缺失/未装 duckdb 时自动退回 SQLite，行为不变。
+**线程本地连接复用（v7.5.91）**：`DBRouter._duck_conn()` 不再每次
+`db_conn` 重新 connect/close（约 25ms/次），改为每线程首次打开并复用
+一个 DuckDB 连接（`_thread_duck`，首次 `ensure_schema`），`duck_owner()`
+命中缓存免锁；连接由线程/进程生命周期持有，`DBRouter.close()` 只关
+本次 SQLite 连接；`commit/rollback` 跳过复用连接（DuckDB autocommit）。
 **多进程单写锁（v7.5.88）**：DuckDB 文件锁为进程独占，`stock_store` 用
 `data/stock_cache.duckdb.lock`（`flock`/`msvcrt` 非阻塞，进程退出自动释放）
 仲裁所有权——首个进程取得锁后其 `DBRouter` 走 DuckDB；其余进程 `router()`
@@ -2345,6 +2350,10 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.94**<br>（2026-12-19） | **工具拆顶层标签页 + 新标签页启动页**：取消工具单标签+内嵌 Notebook，7 个工具各自为顶部标签（可切换/拖拽/关闭/复用）；`+`/`Ctrl+T`/工具栏「工具」打开 桌面行情式新标签页（超级图表/新建图表+工具卡片）；统一标签槽 `chart/tool/home` 混排与持久化；拖拽限制条内、拖出即取消不飞出；`APP_VERSION=7.5.94`，CLI 重新生成 |
+| **v7.5.93**<br>（2026-12-19） | **标签拖拽**：去掉 ‹ › 箭头，标签拖拽排序（插入指示线+边缘自动滚动+任意位移落位），空白处拖拽平移标签条；滚轮/快捷键/中键关闭/右键菜单保留；`APP_VERSION=7.5.93`，CLI 重新生成 |
+| **v7.5.92**<br>（2026-12-19） | **行情图表式标签页**：标签条 Canvas 横向滚动+箭头/滚轮（+、工具固定）；活动标签强调线/悬浮；文本改为布局名·标的并修复改名不显示；双击就地重命名、中键关闭、右键重命名/新建/左右移/关闭组；Ctrl+T/W/Tab/Shift+Tab/F2 快捷键（输入框不抢键）；标签记忆 `active_pane` 并持久化；`APP_VERSION=7.5.92`，CLI 重新生成 |
+| **v7.5.91**<br>（2026-12-19） | **运行速度 + UI 逻辑优化**：`stock_store.DBRouter` 线程本地复用 DuckDB 连接（100 次查询 2.5s→77ms）；`duck_owner` 热路径免锁；分屏 tick 按 pane 独立 busy+代际校验、仅时间变化不整图重绘；渐进样本池按 res 归属+代际号修切股卡基础预测；AI 事件轮询单定时器自适应 250/900ms；`_switch_rt` 安全降级；行业/指数刷新 busy 守卫+市场校验；`_ROWS_CACHE` 逐出最旧；`APP_VERSION=7.5.91`，CLI 重新生成 |
 | **v7.5.90**<br>（2026-12-19） | **消融默认 quant**：`LOCAL_ABLATION` 默认 `False`（ini 缺失 `local_ablation` 回落 0），默认仅消费 quant/导入结果，本地消融需显式开启；README/ARCHITECTURE/CHANGELOG 补齐 v7.5.87~89 说明并把个人路径/私有服务地址改为通用配置/占位符；`APP_VERSION=7.5.90`，CLI 重新生成 |
 | **v7.5.89**<br>（2026-12-19） | **消融策略自动选择**：设置→消融策略选择新增「自动选择」（`[predict] ablation_view=auto`），新增 `pick_auto_ablation(abl)` 按 recommend→风险偏好/auto→验证年化最高选档，`_show_strategy_result` 自动落策略缓存并重分析（免弹窗/弹表）；`_auto_reablation`/指数推荐统一复用；`APP_VERSION=7.5.89`，CLI 重新生成 |
 | **v7.5.88**<br>（2026-12-19） | **DuckDB 多进程锁冲突修复**：`stock_store` 增 `stock_cache.duckdb.lock` 进程单写锁（flock/msvcrt），首个进程拥有 DuckDB，其余进程 `router()` 自动回退 SQLite `daily_bars` 兼容表并提示 PID（不再弹 `Could not set lock` IO Error）；旧版占锁时中文提示并回退；`duck_status` 增 `mode`；迁移脚本被占用时退出提示；`APP_VERSION=7.5.88`，CLI 重新生成 |
