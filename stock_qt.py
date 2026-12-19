@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.6.0，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.6.1，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -55,25 +55,99 @@ MARKET_LABELS = {"cn": "A股", "hk": "港股", "us": "美股",
                  "futures": "期货", "crypto": "加密"}
 MINUTE_VIEWS = ("日K", "分时", "1分K", "5分K", "15分K", "30分K", "60分K")
 
-# 纯黑交易所风格（v7.5.98：纯黑底 + 深灰面板 + 红涨绿跌 + 金黄强调）
+# 旧版配色（v7.6.1：与 Tk 主题 THEMES/ini 完全同步；默认高对比纯黑）
 C_BG = "#000000"
-C_PANEL = "#0c0c0c"
-C_FIELD = "#141414"
-C_GRID = "#1c1c1c"
-C_BORDER = "#252525"
-C_HOVER = "#1d1d1d"
-C_AXIS = "#8b8b8b"
-C_TITLE = "#f5f5f5"
-C_UP = "#f6465d"
-C_DOWN = "#0ecb81"
-C_ACCENT = "#f0b90b"
-C_GOLD = "#f0b90b"
-C_PRED = "#ffffff"
-C_ORANGE = "#ff9f43"
-C_BLUE = "#4da3ff"
-C_PURPLE = "#c792ea"
-C_MA = {5: "#f0b90b", 10: "#4da3ff", 20: "#ff7ae0", 60: "#ffffff"}
-C_BOLL = {"up": "#e8c14a", "mid": "#d0a9f5", "low": "#e8c14a"}
+C_PANEL = "#0a0a0a"
+C_FIELD = "#111111"
+C_GRID = "#3a3a3a"
+C_GUIDE = "#6b6b6b"
+C_BORDER = "#ffffff"
+C_HOVER = "#2a2a2a"
+C_AXIS = "#ffffff"
+C_TITLE = "#ffffff"
+C_CROSS = "#ffff00"
+C_UP = "#ff2d2d"
+C_DOWN = "#00e676"
+C_ACCENT = "#ffee00"
+C_GOLD = "#ffee00"
+C_PRED = "#40c4ff"
+C_GHOST = "#ffffff"
+C_DRAW = "#00ffff"
+C_SEL = "#555500"
+C_LOG = "#000000"
+C_ORANGE = "#ffb000"
+C_BLUE = "#00b7ff"
+C_PURPLE = "#ff7ae0"
+C_MA = {5: "#ffb000", 10: "#00d4ff", 20: "#ff7ae0", 60: "#ffee00"}
+C_BOLL = {"up": "#ffee00", "mid": "#ff7ae0", "low": "#ffee00"}
+
+
+def load_palette_from_ini():
+    """按旧版 Tk 主题/自定义色（stock_gui.ini [ui]）同步 Qt 全局配色。"""
+    global C_BG, C_PANEL, C_FIELD, C_GRID, C_GUIDE, C_BORDER, C_HOVER
+    global C_AXIS, C_TITLE, C_CROSS, C_UP, C_DOWN, C_ACCENT, C_GOLD
+    global C_PRED, C_GHOST, C_DRAW, C_SEL, C_LOG, C_ORANGE, C_BLUE
+    global C_PURPLE, C_MA, C_BOLL
+    try:
+        cp = _read_ini()
+        theme = (cp.get("ui", "theme", fallback="contrast") or "contrast")
+        updown = (cp.get("ui", "updown", fallback="red_up") or "red_up")
+        sg = _sg()
+        t = dict(sg.THEMES.get(theme, sg.THEMES.get("contrast",
+                                                     sg.THEMES["dark"])))
+        if updown == "green_up":
+            t["UP"], t["DOWN"] = t["DOWN"], t["UP"]
+        C_BG = t.get("BG", "#000000")
+        C_PANEL = t.get("PANEL_BG", "#0a0a0a")
+        C_FIELD = t.get("FIELD_BG", "#111111")
+        C_GRID = t.get("GRID_C", "#3a3a3a")
+        C_GUIDE = t.get("GUIDE_C", "#6b6b6b")
+        C_BORDER = t.get("BORDER", "#ffffff")
+        C_HOVER = t.get("HOVER_BG", "#2a2a2a")
+        C_AXIS = t.get("AXIS_TXT", "#ffffff")
+        C_TITLE = t.get("TITLE_TXT", "#ffffff")
+        C_CROSS = t.get("CROSS_C", "#ffff00")
+        C_UP = t.get("UP", "#ff2d2d")
+        C_DOWN = t.get("DOWN", "#00e676")
+        C_ACCENT = t.get("ACCENT", "#ffee00")
+        C_GOLD = t.get("C_GOLD", "#ffee00")
+        C_PRED = t.get("PRED_C", "#40c4ff")
+        C_GHOST = t.get("TPRED_C", "#ffffff")
+        C_DRAW = t.get("DRAW_C", "#00ffff")
+        C_SEL = t.get("SEL_BG", "#555500")
+        C_LOG = t.get("LOG_BG", "#000000")
+        C_ORANGE = t.get("C_ORANGE", "#ffb000")
+        C_BLUE = t.get("C_BLUE", "#00b7ff")
+        C_PURPLE = t.get("C_PURPLE", "#ff7ae0")
+        mc = dict(t.get("MA_COLORS") or {})
+        C_MA = {5: mc.get(5, "#ffb000"), 10: mc.get(10, "#00d4ff"),
+                20: mc.get(20, "#ff7ae0"), 60: mc.get(60, "#ffee00")}
+        # 自定义颜色覆盖（与 Tk apply_theme 口径一致）
+        raw_ma = (cp.get("ui", "ma_colors", fallback="") or "").strip()
+        if raw_ma:
+            try:
+                for part in raw_ma.split(";"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        k = int(k)
+                        if k in C_MA:
+                            C_MA[k] = v.strip()
+            except Exception:
+                pass
+        bc = {"up": C_GOLD, "mid": C_PURPLE, "low": C_GOLD}
+        raw_bl = (cp.get("ui", "boll_colors", fallback="") or "").strip()
+        if raw_bl:
+            try:
+                for part in raw_bl.split(";"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        if k in bc:
+                            bc[k] = v.strip()
+            except Exception:
+                pass
+        C_BOLL = bc
+    except Exception:
+        pass
 
 
 def backend_name() -> str:
@@ -710,6 +784,51 @@ if QT_AVAILABLE:
                 self._paint_minute(p)
                 p.end()
                 return
+            # v7.6.1：静态场景缓存到 QPixmap，悬停十字光标/画线预览只做
+            # 位图拷贝 + 轻量覆盖层，不再每帧重画全部 K 线/指标。
+            key = (self._cache_key, W, H, self._cur_n(), self.pan,
+                   self.ind_name, self.show_n,
+                   tuple(sorted((int(k), bool(v))
+                                for k, v in self.show_ma.items())),
+                   bool(self.show_boll), bool(self.show_chips),
+                   bool(self.show_ai_lines), bool(self.show_auto_lines),
+                   len(self.user_lines or []), id(self.res))
+            pm = getattr(self, "_base_pm", None)
+            if pm is None or getattr(self, "_base_key", None) != key:
+                pm = QtGui.QPixmap(max(1, W), max(1, H))
+                pm.fill(QtGui.QColor(C_BG))
+                qp = QtGui.QPainter(pm)
+                qp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                self._paint_scene(qp, W, H)
+                qp.end()
+                self._base_pm = pm
+                self._base_key = key
+            g = self._geom
+            if not g:
+                p.end()
+                return
+            p.drawPixmap(0, 0, pm)
+            if self._draw is not None:
+                self._paint_preview(p, self._draw)
+            elif self._hover is not None:
+                hx, hy = self._hover
+                L, R, T = g["L"], g["R"], g["T"]
+                ph = g["price_h"]
+                if L <= hx <= W - R and T <= hy <= T + ph:
+                    p.setPen(QtGui.QPen(QtGui.QColor(C_CROSS), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawLine(int(hx), int(T), int(hx), int(T + ph))
+                    p.drawLine(int(L), int(hy), int(W - R), int(hy))
+                    pv = g["hi"] - (hy - T) / max(1e-9, ph) * g["span"]
+                    p.setPen(QtGui.QColor(C_TITLE))
+                    p.drawText(QtCore.QRectF(W - R, hy - 10, 64, 20),
+                               QtCore.Qt.AlignmentFlag.AlignLeft
+                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                               f"{pv:.2f}")
+            p.end()
+
+        def _paint_scene(self, p, W, H):
+            self._geom = None
             n = self._cur_n()
             L, R, T, B = 64, 72, 22, 20
             cap = max(10, int(max(240, W - L - R) // 2))
@@ -718,7 +837,6 @@ if QT_AVAILABLE:
             self.pan = pan
             v = self._get_view(n, pan)
             if not v or not v["bars"]:
-                p.end()
                 return
             bars = v["bars"]
             n_slots = int(v.get("n_slots") or len(bars))
@@ -766,7 +884,6 @@ if QT_AVAILABLE:
                 except Exception:
                     pass
             if not lows or not highs:
-                p.end()
                 return
             lo, hi = min(lows), max(highs)
             pad = max((hi - lo) * 0.06, 0.01)
@@ -874,7 +991,7 @@ if QT_AVAILABLE:
                 x = xs(i)
                 dstr = str(b.get("date") or "")
                 if dstr in ghost_lab:
-                    pen = QtGui.QPen(self._pen(C_PRED, 1))
+                    pen = QtGui.QPen(self._pen(C_GHOST, 1))
                     pen.setStyle(QtCore.Qt.PenStyle.DashLine)
                     p.setPen(pen)
                     p.drawLine(QtCore.QPointF(x, ymap(h)),
@@ -901,7 +1018,7 @@ if QT_AVAILABLE:
                 if 0 <= i_live < len(bars):
                     x = xs(i_live)
                     try:
-                        p.setPen(QtGui.QPen(QtGui.QColor(C_PRED), 1,
+                        p.setPen(QtGui.QPen(QtGui.QColor(C_GHOST), 1,
                                             QtCore.Qt.PenStyle.DashLine))
                         p.drawLine(QtCore.QPointF(x, ymap(td["high"])),
                                    QtCore.QPointF(x, ymap(td["low"])))
@@ -917,7 +1034,7 @@ if QT_AVAILABLE:
             # 预测分隔线
             if v.get("at_latest", True) and n_extras > 0 and n_real < len(bars):
                 xd = L + bw * n_real
-                p.setPen(QtGui.QPen(QtGui.QColor(C_PRED), 1,
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GHOST), 1,
                                     QtCore.Qt.PenStyle.DashLine))
                 p.drawLine(int(xd), int(T + 2), int(xd), int(H - B))
                 p.drawText(QtCore.QPointF(xd + 3, H - B - 4), "预测")
@@ -957,49 +1074,6 @@ if QT_AVAILABLE:
 
             # 画线（用户/AI/自动）
             self._paint_drawings(p, v, n_slots, xs, ymap, lo, hi)
-            if self._draw is not None:
-                self._paint_preview(p, self._draw)
-
-            # 指标副图
-            self._paint_indicator(p, ind_rect, v, n_slots, xs, bars)
-
-            # 现价标签 + 标题
-            pb_i = len(bars) - 1
-            while pb_i >= 0 and str(bars[pb_i].get("date")) in ghost_lab:
-                pb_i -= 1
-            if pb_i >= 0:
-                try:
-                    lastc = float(bars[pb_i]["close"])
-                    p.setPen(QtGui.QColor(C_ACCENT))
-                    p.drawText(QtCore.QPointF(max(L, xs(pb_i) - 20), T - 5),
-                               f"C:{lastc:.2f}")
-                except Exception:
-                    pass
-            st = self.res.get("strategy") or {}
-            q = self.res.get("quote") or {}
-            head = (f"{q.get('name') or ''} {self.res.get('full_code') or ''}"
-                    f"  {st.get('label') or '多维评分·稳健'}  K线 {n} 根")
-            if pan < 0:
-                head += f"  右侧未来留白 +{-pan}格"
-            p.setPen(QtGui.QColor(C_TITLE))
-            p.setFont(QtGui.QFont("Microsoft YaHei", 9, QtGui.QFont.Weight.Bold))
-            p.drawText(QtCore.QPointF(L, T - 6), head)
-
-            # 十字光标
-            if self._hover is not None and self._draw is None:
-                hx, hy = self._hover
-                if L <= hx <= W - R and T <= hy <= T + price_h:
-                    p.setPen(QtGui.QPen(QtGui.QColor(C_AXIS), 1,
-                                        QtCore.Qt.PenStyle.DashLine))
-                    p.drawLine(int(hx), int(T), int(hx), int(T + price_h))
-                    p.drawLine(int(L), int(hy), int(W - R), int(hy))
-                    pv = hi - (hy - T) / max(1e-9, price_h) * span
-                    p.setPen(QtGui.QColor(C_TITLE))
-                    p.drawText(QtCore.QRectF(W - R, hy - 10, 64, 20),
-                               QtCore.Qt.AlignmentFlag.AlignLeft
-                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
-                               f"{pv:.2f}")
-            p.end()
 
         def _paint_minute(self, p):
             d = self.minute_data or {}
@@ -1337,7 +1411,7 @@ if QT_AVAILABLE:
                     p.drawText(QtCore.QPointF(xa + 4, ya - 4), str(lab)[:16])
 
             for it in (self.user_lines or []):
-                draw_item(it, C_ACCENT, 1.4)
+                draw_item(it, C_DRAW, 1.4)
             ai = (self.res.get("ai_lines") or {}) if self.res else {}
             if self.show_ai_lines and ai:
                 for lv in ai.get("levels") or []:
@@ -1374,6 +1448,8 @@ if QT_AVAILABLE:
                         continue
                 for seg in auto.get("segs") or []:
                     draw_item(seg, C_ORANGE, 1.0)
+                for zn in auto.get("zones") or []:
+                    draw_item(zn, C_BLUE, 1.0)
 
         def _paint_preview(self, p, d):
             a, b = d["a"], d["b"]
@@ -1424,10 +1500,6 @@ if QT_AVAILABLE:
             self.ind_cb.setFixedWidth(74)
             self.ind_cb.currentTextChanged.connect(self._ind_changed)
             hdr.addWidget(self.ind_cb)
-            self.min_cb = QtWidgets.QComboBox()
-            self.min_cb.addItems(MINUTE_VIEWS)
-            self.min_cb.setFixedWidth(66)
-            hdr.addWidget(self.min_cb)
             lay.addLayout(hdr)
             self.chart = ChartWidget()
             lay.addWidget(self.chart, 1)
@@ -3120,6 +3192,7 @@ if QT_AVAILABLE:
                 _sg().set_market_pool(self._market_key)
             except Exception:
                 pass
+            load_palette_from_ini()
             self.setWindowTitle(
                 f"股票形态相似度预测工具 v{getattr(_sg(), 'APP_VERSION', '?')}"
                 f" · Qt渲染({_QT_BACKEND})")
@@ -3174,133 +3247,285 @@ if QT_AVAILABLE:
                 f"QTabBar::tab:hover{{background:{C_HOVER};}}"
                 f"QListWidget,QTableWidget,QTreeWidget,QTextBrowser{{"
                 f"background:{C_PANEL};border:1px solid {C_BORDER};"
-                f"alternate-background-color:#0f1824;}}"
+                f"alternate-background-color:{C_FIELD};}}"
                 f"QHeaderView::section{{background:{C_FIELD};color:{C_TITLE};"
                 f"border:1px solid {C_BORDER};padding:3px;}}"
                 f"QSplitter::handle{{background:{C_BORDER};}}"
+                f"QToolButton{{background:transparent;"
+                f"border:1px solid transparent;padding:1px;}}"
+                f"QToolButton:hover{{background:{C_HOVER};"
+                f"border:1px solid {C_BORDER};}}"
+                f"QToolButton:checked{{background:{C_FIELD};"
+                f"border:1px solid {C_ACCENT};}}"
                 f"QStatusBar{{background:{C_PANEL};color:{C_AXIS};}}")
 
+        def _icon_button(self, parent, kind, tip, checkable=False,
+                         color=None):
+            btn = QtWidgets.QToolButton()
+            btn.setIcon(self._make_icon(kind, color))
+            btn.setToolTip(tip)
+            btn.setAutoRaise(True)
+            btn.setCheckable(bool(checkable))
+            btn.setFixedSize(24, 24)
+            return btn
+
+        def _make_icon(self, kind, color=None):
+            pm = QtGui.QPixmap(22, 22)
+            pm.fill(QtCore.Qt.GlobalColor.transparent)
+            p = QtGui.QPainter(pm)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            col = QtGui.QColor(color or C_TITLE)
+            pen = QtGui.QPen(col, 1.5)
+            p.setPen(pen)
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+            if kind in ("line", "pencil"):
+                p.drawLine(5, 16, 16, 5)
+                if kind == "pencil":
+                    p.drawLine(16, 5, 18, 7)
+                    p.drawLine(5, 16, 4, 18)
+                p.setBrush(col)
+                p.drawEllipse(QtCore.QPointF(5, 16), 1.6, 1.6)
+                p.drawEllipse(QtCore.QPointF(16, 5), 1.6, 1.6)
+            elif kind == "hline":
+                p.drawLine(4, 11, 18, 11)
+                p.setBrush(col)
+                p.drawEllipse(QtCore.QPointF(11, 11), 2.0, 2.0)
+            elif kind == "rect":
+                p.drawRect(5, 6, 12, 10)
+            elif kind == "undo":
+                p.drawArc(5, 6, 12, 10, 30 * 16, 220 * 16)
+                p.drawLine(5, 7, 5, 12)
+                p.drawLine(5, 7, 10, 7)
+            elif kind == "clear":
+                p.drawLine(5, 6, 17, 18)
+                p.drawLine(17, 6, 5, 18)
+            elif kind == "auto":
+                p.drawPolyline(QtGui.QPolygonF([
+                    QtCore.QPointF(3, 15), QtCore.QPointF(8, 7),
+                    QtCore.QPointF(12, 14), QtCore.QPointF(18, 4)]))
+                p.setBrush(col)
+                p.drawEllipse(QtCore.QPointF(18, 4), 1.8, 1.8)
+            elif kind == "eye":
+                p.drawEllipse(QtCore.QRectF(3, 7, 16, 9))
+                p.setBrush(col)
+                p.drawEllipse(QtCore.QPointF(11, 11.5), 2.4, 2.4)
+            p.end()
+            return QtGui.QIcon(pm)
+
+        def _undo_user_line(self):
+            p = self.current_pane()
+            if not p or not p.code:
+                return
+            sg = _sg()
+            try:
+                data = sg._user_drawings_load()
+                arr = data.get(p.code) or []
+                if not arr:
+                    self.status_msg("当前股票没有手动画线")
+                    return
+                arr.pop()
+                if arr:
+                    data[p.code] = arr
+                else:
+                    data.pop(p.code, None)
+                sg._user_drawings_save(data)
+                if p.res is not None:
+                    p.res["user_lines"] = [dict(x) for x in arr]
+                p.chart.user_lines = list(arr)
+                p.chart._cache_key = None
+                p.chart.update()
+                self.status_msg("已撤销上一条手动画线")
+            except Exception as e:
+                self.status_msg("撤销失败: " + str(e))
+
+        def _clear_user_lines(self):
+            p = self.current_pane()
+            if not p or not p.code:
+                return
+            try:
+                sg = _sg()
+                data = sg._user_drawings_load()
+                data.pop(p.code, None)
+                sg._user_drawings_save(data)
+                p.chart.user_lines = []
+                if p.res is not None:
+                    p.res["user_lines"] = []
+                p.chart._cache_key = None
+                p.chart.update()
+                self.status_msg("已清空手动画线")
+            except Exception as e:
+                self.status_msg("清空失败: " + str(e))
+
+        def _toggle_auto_lines_visible(self, checked=None):
+            val = bool(self.btn_auto_eye.isChecked()) \
+                if checked is None else bool(checked)
+            for page in self._chart_pages:
+                for pane in page.panes:
+                    pane.chart.show_auto_lines = val
+                    pane.chart._cache_key = None
+                    pane.chart.update()
+            self.status_msg("自动线图层：" + ("显示" if val else "隐藏"))
+
+        def _sync_toolbar_from_pane(self):
+            p = self.current_pane()
+            if not p:
+                return
+            ch = p.chart
+            widgets = [self.n_spin] + list(self.ma_checks.values()) + [
+                self.chk_boll, self.chk_chips, self.chk_ailines,
+                self.btn_auto_eye]
+            for w in widgets:
+                try:
+                    w.blockSignals(True)
+                except Exception:
+                    pass
+            try:
+                self.n_spin.setValue(int(ch.show_n))
+                for nn, c in self.ma_checks.items():
+                    c.setChecked(bool(ch.show_ma.get(nn, True)))
+                self.chk_boll.setChecked(bool(ch.show_boll))
+                self.chk_chips.setChecked(bool(ch.show_chips))
+                self.chk_ailines.setChecked(bool(ch.show_ai_lines))
+                self.btn_auto_eye.setChecked(bool(ch.show_auto_lines))
+            finally:
+                for w in widgets:
+                    try:
+                        w.blockSignals(False)
+                    except Exception:
+                        pass
+            try:
+                p.ind_cb.setCurrentText(ch.ind_name)
+            except Exception:
+                pass
+
         def _build_ui(self):
-            # 顶部两行工具栏（与 Tk 主界面结构对应）
-            tb1 = QtWidgets.QToolBar()
-            tb1.setMovable(False)
-            self.addToolBar(tb1)
-            tb1.addWidget(QtWidgets.QLabel(" 代码 "))
+            # v7.6.1：紧凑单行工具栏（对齐旧版布局，去掉冗余 1/2/4 按钮和
+            # 第二行大按钮；分屏收进单个菜单，画线/自动线用图标按钮）
+            tb = QtWidgets.QToolBar()
+            tb.setMovable(False)
+            tb.setFloatable(False)
+            tb.setIconSize(QtCore.QSize(18, 18))
+            tb.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.PreventContextMenu)
+            self.addToolBar(tb)
+            tb.addWidget(QtWidgets.QLabel("代码:"))
             self.code_edit = QtWidgets.QLineEdit("600519")
-            self.code_edit.setFixedWidth(110)
+            self.code_edit.setFixedWidth(118)
             self.code_edit.returnPressed.connect(self._analyze_entry)
-            tb1.addWidget(self.code_edit)
+            tb.addWidget(self.code_edit)
             self.btn_run = QtWidgets.QPushButton("分析预测")
             self.btn_run.clicked.connect(self._analyze_entry)
-            tb1.addWidget(self.btn_run)
-            tb1.addSeparator()
-            tb1.addWidget(QtWidgets.QLabel("市场 "))
+            tb.addWidget(self.btn_run)
+            # 分屏：单个菜单按钮（不浪费工具栏空间）
+            self.btn_split = QtWidgets.QToolButton()
+            self.btn_split.setText("分屏")
+            self.btn_split.setPopupMode(
+                QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+            split_menu = QtWidgets.QMenu(self.btn_split)
+            for n, lab in ((1, "1 屏"), (2, "2 屏（左右）"),
+                           (4, "4 屏（2×2）")):
+                split_menu.addAction(lab, lambda n=n: self.set_split(n))
+            self.btn_split.setMenu(split_menu)
+            self.btn_split.setToolTip(
+                "分屏：1/2/4 屏（Ctrl+1/2/4），4屏默认自选前四")
+            tb.addWidget(self.btn_split)
+            tb.addSeparator()
+            # 画线工具图标组（直线/水平线/方框/撤销/清空/自动画线/自动线显隐）
+            self._draw_btns = {}
+            for kind, tip in (
+                    ("pencil", "直线工具：按下立即启用，主图左键拖拽连续画线"),
+                    ("hline", "水平线工具：价格锁定在起点"),
+                    ("rect", "方框工具：主图左键拖拽画方框")):
+                b = self._icon_button(tb, "line" if kind == "pencil" else kind,
+                                      tip, checkable=True)
+                b.clicked.connect(lambda _=False, k=kind, b=b:
+                                  self._arm_draw(k, b))
+                if kind == "pencil":
+                    self._btn_pencil = b
+                else:
+                    self._draw_btns[kind] = b
+                tb.addWidget(b)
+            tb.addSeparator()
+            b_undo = self._icon_button(tb, "undo",
+                                       "撤销最后一条手动画线（图上按 Delete）")
+            b_undo.clicked.connect(self._undo_user_line)
+            tb.addWidget(b_undo)
+            b_clear = self._icon_button(tb, "clear",
+                                        "清空当前股票全部手动画线")
+            b_clear.clicked.connect(self._clear_user_lines)
+            tb.addWidget(b_clear)
+            tb.addSeparator()
+            self.btn_auto = self._icon_button(
+                tb, "auto", "自动画线：脚本长周期多轮优化"
+                "（水平位/趋势/通道/区间）", color=C_ORANGE)
+            self.btn_auto.clicked.connect(self.auto_draw)
+            tb.addWidget(self.btn_auto)
+            self.btn_auto_eye = self._icon_button(
+                tb, "eye", "显示/隐藏自动画线图层", checkable=True)
+            self.btn_auto_eye.setChecked(True)
+            self.btn_auto_eye.toggled.connect(self._toggle_auto_lines_visible)
+            tb.addWidget(self.btn_auto_eye)
+            tb.addSeparator()
+            tb.addWidget(QtWidgets.QLabel("市场:"))
             self.market_cb = QtWidgets.QComboBox()
             self.market_cb.addItems(["A股", "港股", "美股", "期货", "加密"])
-            _inv = {v: k for k, v in MARKET_LABELS.items()}
+            self.market_cb.setFixedWidth(72)
             self.market_cb.setCurrentText(
                 MARKET_LABELS.get(self._market_key, "A股"))
             self.market_cb.currentTextChanged.connect(self._market_changed)
-            tb1.addWidget(self.market_cb)
-            tb1.addWidget(QtWidgets.QLabel("周期 "))
+            tb.addWidget(self.market_cb)
+            tb.addWidget(QtWidgets.QLabel("周期:"))
             self.period_cb = QtWidgets.QComboBox()
             self.period_cb.addItems(MINUTE_VIEWS)
+            self.period_cb.setFixedWidth(66)
             self.period_cb.currentTextChanged.connect(self._period_changed)
-            tb1.addWidget(self.period_cb)
-            tb1.addWidget(QtWidgets.QLabel("K线 "))
+            tb.addWidget(self.period_cb)
+            # 保留 K线数微调（紧凑）
             self.n_spin = QtWidgets.QSpinBox()
             self.n_spin.setRange(10, 800)
             self.n_spin.setValue(60)
             self.n_spin.setSingleStep(10)
+            self.n_spin.setFixedWidth(58)
+            self.n_spin.setToolTip("K线显示根数（滚轮缩放 10~800）")
             self.n_spin.valueChanged.connect(self._n_changed)
-            tb1.addWidget(self.n_spin)
-            tb1.addSeparator()
+            tb.addWidget(self.n_spin)
+            tb.addSeparator()
             self.ma_checks = {}
             for nn in (5, 20, 60):
                 c = QtWidgets.QCheckBox(f"MA{nn}")
                 c.setChecked(True)
                 c.toggled.connect(lambda v, k=nn: self._ma_toggled(k, v))
                 self.ma_checks[nn] = c
-                tb1.addWidget(c)
+                tb.addWidget(c)
             self.chk_boll = QtWidgets.QCheckBox("BOLL")
             self.chk_boll.toggled.connect(
                 lambda v: self._chart_flag("show_boll", v))
-            tb1.addWidget(self.chk_boll)
+            tb.addWidget(self.chk_boll)
             self.chk_chips = QtWidgets.QCheckBox("筹码峰")
             self.chk_chips.toggled.connect(
                 lambda v: self._chart_flag("show_chips", v))
-            tb1.addWidget(self.chk_chips)
+            tb.addWidget(self.chk_chips)
             self.chk_ailines = QtWidgets.QCheckBox("AI线")
             self.chk_ailines.setChecked(True)
             self.chk_ailines.toggled.connect(
                 lambda v: self._chart_flag("show_ai_lines", v))
-            tb1.addWidget(self.chk_ailines)
-            self.chk_autolines = QtWidgets.QCheckBox("自动线")
-            self.chk_autolines.setChecked(True)
-            self.chk_autolines.toggled.connect(
-                lambda v: self._chart_flag("show_auto_lines", v))
-            tb1.addWidget(self.chk_autolines)
-            self.ind_cb = QtWidgets.QComboBox()
-            self.ind_cb.addItems(IND_NAMES)
-            self.ind_cb.setCurrentText("MACD")
-            self.ind_cb.currentTextChanged.connect(self._ind_toolbar_changed)
-            tb1.addWidget(QtWidgets.QLabel(" 副图 "))
-            tb1.addWidget(self.ind_cb)
-            tb1.addSeparator()
-            for n, lab in ((1, "1屏"), (2, "2屏"), (4, "4屏")):
-                b = QtWidgets.QPushButton(lab)
-                b.clicked.connect(lambda _=False, n=n: self.set_split(n))
-                tb1.addWidget(b)
+            tb.addWidget(self.chk_ailines)
             self.tools_menu_btn = QtWidgets.QPushButton("工具")
             self.tools_menu_btn.clicked.connect(self._open_tools_menu)
-            tb1.addWidget(self.tools_menu_btn)
+            tb.addWidget(self.tools_menu_btn)
             self.btn_settings = QtWidgets.QPushButton("⚙设置")
             self.btn_settings.clicked.connect(self.open_settings)
-            tb1.addWidget(self.btn_settings)
-
-            tb2 = QtWidgets.QToolBar()
-            tb2.setMovable(False)
-            self.addToolBar(tb2)
-            for label, kind in (("直线", "line"), ("水平线", "hline"),
-                                ("方框", "rect")):
-                b = QtWidgets.QPushButton(label)
-                b.setCheckable(True)
-                b.clicked.connect(lambda _=False, k=kind, b=b:
-                                  self._arm_draw(k, b))
-                setattr(self, f"_draw_{kind}", b)
-                tb2.addWidget(b)
-            self.btn_auto = QtWidgets.QPushButton("自动画线")
-            self.btn_auto.clicked.connect(self.auto_draw)
-            tb2.addWidget(self.btn_auto)
-            b_copy = QtWidgets.QPushButton("复制报告")
-            b_copy.clicked.connect(self.copy_report)
-            tb2.addWidget(b_copy)
-            b_export = QtWidgets.QPushButton("导出报告")
-            b_export.clicked.connect(self.export_report)
-            tb2.addWidget(b_export)
-            b_picks = QtWidgets.QPushButton("每日荐股")
-            b_picks.clicked.connect(self.show_picks)
-            tb2.addWidget(b_picks)
-            b_samples = QtWidgets.QPushButton("样本明细")
-            b_samples.clicked.connect(self.show_samples)
-            tb2.addWidget(b_samples)
-            b_cache = QtWidgets.QPushButton("更新缓存")
-            b_cache.clicked.connect(self.update_cache)
-            tb2.addWidget(b_cache)
-            tb2.addSeparator()
+            tb.addWidget(self.btn_settings)
+            # 状态信息放 statusBar（节省一整行工具栏空间）
             self.info_lbl = QtWidgets.QLabel("输入代码如 002241 / 600519")
             self.info_lbl.setStyleSheet(f"color:{C_TITLE};")
-            tb2.addWidget(self.info_lbl)
-            spacer = QtWidgets.QWidget()
-            spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
-                                 QtWidgets.QSizePolicy.Policy.Preferred)
-            tb2.addWidget(spacer)
             self.progress_lbl = QtWidgets.QLabel("")
             self.progress_lbl.setStyleSheet(f"color:{C_ACCENT};")
-            tb2.addWidget(self.progress_lbl)
             self.hover_lbl = QtWidgets.QLabel("")
             self.hover_lbl.setStyleSheet(f"color:{C_ACCENT};")
-            tb2.addWidget(self.hover_lbl)
+            sb = self.statusBar()
+            sb.addWidget(self.info_lbl, 1)
+            sb.addPermanentWidget(self.progress_lbl)
+            sb.addPermanentWidget(self.hover_lbl)
 
             outer = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
             self.setCentralWidget(outer)
@@ -3438,6 +3663,13 @@ if QT_AVAILABLE:
                 a.triggered.connect(lambda _=False, k=key:
                                     self.open_tool_tab(k))
                 m_tools.addAction(a)
+            m_tools.addSeparator()
+            m_tools.addAction("复制报告", self.copy_report)
+            m_tools.addAction("导出报告", self.export_report)
+            m_tools.addAction("每日荐股 / 三档目标持仓", self.show_picks)
+            m_tools.addAction("样本明细", self.show_samples)
+            m_tools.addAction("更新缓存 / 数据工具",
+                              lambda: self.open_tool_tab("数据工具"))
             m_tools.addSeparator()
             m_tools.addAction("三档组合（当前目标持仓）",
                               lambda: self._run_report("三档组合", "tiers"))
@@ -3970,6 +4202,7 @@ if QT_AVAILABLE:
             p = self.current_pane()
             if not p:
                 return
+            self._sync_toolbar_from_pane()
             if p.res:
                 self._sync_res(p.res, p)
 
@@ -4143,6 +4376,7 @@ if QT_AVAILABLE:
             self._add_or_update_watch_quote(full, res.get("quote") or {})
             if pane is self.current_pane():
                 self._sync_res(res, pane)
+                self._sync_toolbar_from_pane()
             self.status_msg(f"K线已显示 {full} {time.strftime('%H:%M:%S')}")
             if res.get("quick"):
                 self._start_progressive(pane, res, gen)
@@ -4251,25 +4485,30 @@ if QT_AVAILABLE:
                 return
             p.load_code(code)
 
+        def _all_charts(self):
+            for page in self._chart_pages:
+                for pane in page.panes:
+                    yield pane.chart
+
         def _n_changed(self, val):
-            p = self.current_pane()
-            if p:
-                p.chart.show_n = max(10, min(800, int(val)))
-                p.chart._cache_key = None
-                p.chart.update()
-                self.on_chart_view()
+            n = max(10, min(800, int(val)))
+            for ch in self._all_charts():
+                ch.show_n = n
+                ch._cache_key = None
+                ch.update()
+            self.on_chart_view()
 
         def _ma_toggled(self, nn, v):
-            p = self.current_pane()
-            if p:
-                p.chart.show_ma[nn] = bool(v)
-                p.chart.update()
+            for ch in self._all_charts():
+                ch.show_ma[nn] = bool(v)
+                ch._cache_key = None
+                ch.update()
 
         def _chart_flag(self, attr, v):
-            p = self.current_pane()
-            if p:
-                setattr(p.chart, attr, bool(v))
-                p.chart.update()
+            for ch in self._all_charts():
+                setattr(ch, attr, bool(v))
+                ch._cache_key = None
+                ch.update()
 
         def _ind_toolbar_changed(self, name):
             p = self.current_pane()
@@ -4288,17 +4527,24 @@ if QT_AVAILABLE:
                 getattr(self, "_market_key", "cn")))
 
         def _arm_draw(self, kind, btn):
-            for k in ("line", "hline", "rect"):
-                b = getattr(self, f"_draw_{k}")
-                if k != kind:
-                    b.setChecked(False)
+            btns = dict(getattr(self, "_draw_btns", {}) or {})
+            if getattr(self, "_btn_pencil", None) is not None:
+                btns["pencil"] = self._btn_pencil
+            if btn.isChecked():
+                for k, b in btns.items():
+                    if b is not btn:
+                        b.setChecked(False)
             p = self.current_pane()
             if p:
-                want = kind if btn.isChecked() else None
+                tool = "line" if kind == "pencil" else kind
+                want = tool if btn.isChecked() else None
                 p.chart.set_tool(want)
                 if want:
+                    names = {"line": "直线", "hline": "水平线",
+                             "rect": "方框"}
                     self.status_msg(
-                        f"画线工具 {want} 已启用：在主图按住左键拖拽，右键菜单切换指标")
+                        f"画线工具 {names.get(want, want)} 已启用："
+                        "在主图按住左键拖拽，Esc 或再点图标退出")
 
         def on_chart_hover(self, text):
             self.hover_lbl.setText(text or "")
@@ -4485,8 +4731,7 @@ if QT_AVAILABLE:
                         self.watch.setItem(row, j, item)
                     else:
                         item.setText(v)
-                    if j == 3:
-                        item.setForeground(QtGui.QColor(col))
+                    item.setForeground(QtGui.QColor(col))
             except Exception:
                 pass
 
@@ -4545,10 +4790,19 @@ if QT_AVAILABLE:
                 self.status_msg("自动画线无结果")
                 return
             pane.res["auto_lines"] = out
+            pane.chart.show_auto_lines = True
+            try:
+                self.btn_auto_eye.blockSignals(True)
+                self.btn_auto_eye.setChecked(True)
+                self.btn_auto_eye.blockSignals(False)
+            except Exception:
+                pass
+            pane.chart._cache_key = None
             pane.chart.update()
-            self.status_msg(
+            self.log(
                 f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
-                f"{len(out.get('segs') or [])}趋势通道")
+                f"{len(out.get('segs') or [])}趋势通道 / "
+                f"{len(out.get('zones') or [])}区间")
 
         def copy_report(self):
             res = self.current_res()
@@ -4676,6 +4930,25 @@ if QT_AVAILABLE:
                 self.panel_ai._poll_timer.stop()
             except Exception:
                 pass
+            # v7.6.1：退出前收敛后台线程，避免 QThread 运行中被销毁导致 abort
+            for w in list(getattr(self, "_workers", []) or []):
+                try:
+                    w.requestInterruption()
+                except Exception:
+                    pass
+            for w in list(getattr(self, "_workers", []) or []):
+                try:
+                    if w.isRunning():
+                        w.wait(800)
+                except Exception:
+                    pass
+            for w in list(getattr(self, "_workers", []) or []):
+                try:
+                    if w.isRunning():
+                        w.terminate()
+                        w.wait(400)
+                except Exception:
+                    pass
             super().closeEvent(e)
 
 
