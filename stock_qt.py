@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.6.1，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.7.0，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import configparser
+import html as _html
 import os
 import sys
 import time
@@ -211,6 +212,67 @@ def _mix(c1, c2, t):
     return QtGui.QColor(int(a.red() + (b.red() - a.red()) * t),
                         int(a.green() + (b.green() - a.green()) * t),
                         int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+def _about_info_html():
+    sg = _sg()
+    ver = getattr(sg, "APP_VERSION", "?")
+    author = getattr(sg, "AUTHOR", "獨白")
+    email = getattr(sg, "AUTHOR_EMAIL", "kingrux106@gmail.com")
+    qq = getattr(sg, "AUTHOR_QQ", "2180287399")
+    disc = getattr(
+        sg, "DISCLAIMER",
+        "免责声明：本程序所有输出仅为历史数据的技术统计与研究用途，"
+        "不构成任何投资建议或收益承诺。股市有风险，据此操作盈亏自负。")
+    return (
+        f"<p><b>股票形态相似度预测工具</b><br>版本：v{_html.escape(str(ver))}（2026-12）<br>"
+        f"Qt 渲染后端：{_html.escape(_QT_BACKEND or '-')}</p>"
+        "<p><b>【免责声明】</b><br>"
+        "本程序所有内容（包括但不限于K线、指标、形态相似度统计预测、AI分析）"
+        "仅为历史数据的技术统计与个人学习研究用途，不构成任何投资建议或收益承诺。"
+        "股票有风险，据此操作产生的盈亏与后果由使用者自行承担。"
+        "请遵守所在地区法律法规，理性投资。<br>"
+        f"<span style='color:#888'>{_html.escape(str(disc))}</span></p>"
+        "<p>————————————<br>"
+        f"作者：{_html.escape(str(author))}<br>"
+        f"邮箱：{_html.escape(str(email))}<br>"
+        f"QQ：{_html.escape(str(qq))}</p>")
+
+
+def _sm_brand_pixmap(width=520):
+    """仅探测到外接 sm70x 系列时返回 (series, QPixmap|None)。"""
+    try:
+        sg = _sg()
+        series = list(sg.sm70x_series() or [])
+    except Exception:
+        return [], None
+    if not series:
+        return [], None
+    home = os.path.expanduser("~")
+    try:
+        desktop = _sg().desktop_dir()
+    except Exception:
+        desktop = os.path.join(home, "桌面")
+    paths = [
+        os.path.join(HERE, "assets", "smlogo.png"),
+        os.path.join(desktop, "smlogo.png"),
+        os.path.join(home, "桌面", "smlogo.png"),
+        os.path.join(home, "Desktop", "smlogo.png"),
+        os.path.join(home, "图片", "smlogo.png"),
+        os.path.join(home, "Pictures", "smlogo.png"),
+        os.path.join(HERE, "smlogo.png"),
+    ]
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        pm = QtGui.QPixmap(path)
+        if pm.isNull():
+            continue
+        if pm.width() > width:
+            pm = pm.scaledToWidth(
+                width, QtCore.Qt.TransformationMode.SmoothTransformation)
+        return series, pm
+    return series, None
 
 
 if QT_AVAILABLE:
@@ -1707,114 +1769,815 @@ if QT_AVAILABLE:
             self.lay.addLayout(self.body, 1)
 
 
+    class BacktestCurve(QtWidgets.QWidget):
+        """收益/回撤曲线：训练段画净值，验证段只显示底色与分界。"""
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.bt = None
+            self.side = "总共"
+            self.setMinimumHeight(300)
+
+        def set_data(self, bt, side="总共"):
+            self.bt = bt
+            self.side = side or "总共"
+            self.update()
+
+        def _side_bt(self):
+            bt = self.bt or {}
+            key = {"总共": "combined", "多头": "long",
+                   "空头": "short"}.get(self.side, "combined")
+            return bt.get(key) or (bt if self.side == "总共" else None)
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            W, H = max(480, self.width()), max(240, self.height())
+            p.fillRect(0, 0, self.width(), self.height(),
+                       QtGui.QColor(C_BG))
+            m = self._side_bt()
+            if not self.bt or not m or not m.get("curve"):
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 9))
+                txt = ("该市场未开启做空，无空头曲线"
+                       if self.side == "空头" else "信号不足，无收益曲线")
+                p.drawText(12, 24, txt)
+                p.end()
+                return
+            L, R, T, B = 56, 58, 20, 16
+            h_eq = int((H - T - B) * 0.68)
+            h_dd = (H - T - B) - h_eq - 14
+            y0_dd = T + h_eq + 14
+            curve = list(m.get("curve") or [])
+            n = len(curve)
+            si = int(m.get("split_i") or n)
+            si = max(1, min(n, si))
+            show = curve[:si]
+            try:
+                lo = min(min(show), 1.0)
+                hi = max(max(show), 1.0)
+                pad = max((hi - lo) * 0.08, 0.02)
+                lo, hi = lo - pad, hi + pad
+
+                def xm(i):
+                    return L + (W - L - R) * (i / max(n - 1, 1))
+
+                def ym(v):
+                    return T + (hi - v) / max(1e-9, hi - lo) * h_eq
+
+                # 验证集区域
+                if si < n:
+                    xs_ = xm(si)
+                    p.fillRect(QtCore.QRectF(xs_, T, W - R - xs_, H - B - T),
+                               QtGui.QColor(C_PANEL))
+                    pen = QtGui.QPen(QtGui.QColor(C_GOLD), 1,
+                                     QtCore.Qt.PenStyle.DashLine)
+                    p.setPen(pen)
+                    p.drawLine(int(xs_), T, int(xs_), H - B)
+                    p.setFont(QtGui.QFont("Microsoft YaHei", 8))
+                    p.setPen(QtGui.QColor(C_GOLD))
+                    p.drawText(int(L + 6), T + 12,
+                               f"训练集 {int(si * 100 / n)}%（显示净值）")
+                    p.setPen(QtGui.QColor(C_PRED))
+                    p.drawText(int(xs_ + 6), T + 12,
+                               f"验证集 {100 - int(si * 100 / n)}%（不显示净值）")
+                # 网格/净值刻度
+                p.setFont(QtGui.QFont("Consolas", 8))
+                for k in range(5):
+                    v = lo + (hi - lo) * k / 4
+                    yy = ym(v)
+                    pen = QtGui.QPen(QtGui.QColor(C_GRID), 1,
+                                     QtCore.Qt.PenStyle.DashLine)
+                    p.setPen(pen)
+                    p.drawLine(int(L), int(yy), int(W - R), int(yy))
+                    p.setPen(QtGui.QColor(C_AXIS))
+                    p.drawText(QtCore.QRectF(0, yy - 7, L - 6, 14),
+                               QtCore.Qt.AlignmentFlag.AlignRight
+                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                               f"{v:.2f}")
+                # 净值曲线
+                x_end_tr = xm(max(si - 1, 0))
+                path = QtGui.QPainterPath()
+                for i, v in enumerate(show):
+                    pt = QtCore.QPointF(xm(i), ym(v))
+                    if i == 0:
+                        path.moveTo(pt)
+                    else:
+                        path.lineTo(pt)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GOLD), 2))
+                p.drawPath(path)
+                # 爆仓重置标注
+                for d in (m.get("detail") or []):
+                    if not d.get("reset"):
+                        continue
+                    xi = d.get("exit_i")
+                    if xi is None or not (0 <= xi < si):
+                        continue
+                    xr = xm(xi)
+                    p.setPen(QtGui.QPen(QtGui.QColor(C_DOWN), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawLine(int(xr), T + 2, int(xr), T + h_eq)
+                    p.setPen(QtGui.QColor(C_DOWN))
+                    p.drawText(int(xr + 3), int(T + h_eq - 4), "爆仓重置")
+                # 交易点（训练段，信号过多省略）
+                sig_pts = [s for s in (self.bt.get("_signals") or [])
+                           if 0 <= s[0] < si]
+                if len(sig_pts) <= 300:
+                    for s_i, _day, s_t, _txt in sig_pts:
+                        col = C_UP if s_t == "BUY" else C_DOWN
+                        p.setBrush(QtGui.QColor(col))
+                        p.setPen(QtCore.Qt.PenStyle.NoPen)
+                        p.drawEllipse(QtCore.QPointF(xm(s_i),
+                                                     T + h_eq - 2), 2, 2)
+                # 回撤子图
+                peak = 0.0
+                dds = []
+                for v in show:
+                    peak = max(peak, v)
+                    dds.append(v / peak - 1 if peak > 0 else 0.0)
+                dd_lo = min(min(dds), -0.01)
+                for k in range(3):
+                    v = dd_lo * k / 2
+                    yy = y0_dd + (0 - v) / max(1e-9, 0 - dd_lo) * h_dd
+                    p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawLine(int(L), int(yy), int(W - R), int(yy))
+                    p.setPen(QtGui.QColor(C_AXIS))
+                    p.drawText(QtCore.QRectF(0, yy - 7, L - 6, 14),
+                               QtCore.Qt.AlignmentFlag.AlignRight
+                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                               f"{v * 100:.1f}%")
+                dd_path = QtGui.QPainterPath()
+                dd_path.moveTo(L, y0_dd)
+                for i, v in enumerate(dds):
+                    dd_path.lineTo(xm(i),
+                                   y0_dd + (0 - v) / max(1e-9, 0 - dd_lo) * h_dd)
+                dd_path.lineTo(x_end_tr, y0_dd)
+                dd_path.closeSubpath()
+                p.setPen(QtGui.QPen(QtGui.QColor(C_DOWN), 1))
+                p.setBrush(QtGui.QColor(C_DOWN).darker(180))
+                p.drawPath(dd_path)
+                peak_t = 0.0
+                mdd_t = 0.0
+                for v in show:
+                    peak_t = max(peak_t, v)
+                    if peak_t > 0:
+                        mdd_t = min(mdd_t, v / peak_t - 1)
+                _sh = "" if self.side == "总共" else self.side
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 9,
+                                      QtGui.QFont.Weight.Bold))
+                p.drawText(int(L), T - 6,
+                           f"{_sh}训练集净值（起始=1.0） 期末 {show[-1]:.3f} "
+                           f"({(show[-1] - 1) * 100:+.1f}%)  "
+                           f"{_sh}训练最大回撤 {mdd_t * 100:.1f}%")
+                p.setPen(QtGui.QColor(C_DOWN))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 8,
+                                      QtGui.QFont.Weight.Bold))
+                p.drawText(int(L), int(y0_dd - 9), f"{_sh}训练集回撤")
+                rows_ = self.bt.get("_rows") or []
+                if rows_:
+                    p.setPen(QtGui.QColor(C_AXIS))
+                    p.setFont(QtGui.QFont("Microsoft YaHei", 8))
+                    p.drawText(
+                        QtCore.QRectF(L, T - 20, W - L - R, 16),
+                        QtCore.Qt.AlignmentFlag.AlignRight,
+                        f"区间 {rows_[0].get('date','')} ~ "
+                        f"{rows_[-1].get('date','')}")
+            except Exception:
+                pass
+            p.end()
+
+
     class SignalWinPage(ToolPage):
         def __init__(self, main):
             super().__init__(main, "信号胜率",
-                             "当前策略回测 · 收益曲线指标 · 交易明细（与 Tk 同引擎）")
+                             "当前策略回测 · 收益曲线 · 交易明细（与 Tk 同引擎；"
+                             "选中标签自动计算，策略变化自动重算）")
+            self.main = main
             self.btn = QtWidgets.QPushButton("计算胜率/收益曲线")
-            self.btn.clicked.connect(self.run)
-            self.top.addWidget(self.btn)
+            self.btn.clicked.connect(lambda: self.run(force=True))
+            self.btn_export = QtWidgets.QPushButton("导出回测")
+            self.btn_export.clicked.connect(self.export_bt)
+            self.btn_rerun = QtWidgets.QPushButton("重选策略(全部组合)")
+            self.btn_rerun.clicked.connect(lambda: self.main._rerun_strategy())
+            for w in (self.btn, self.btn_export, self.btn_rerun):
+                self.top.addWidget(w)
             self.top.addStretch(1)
-            self.out = QtWidgets.QTextBrowser()
-            self.body.addWidget(self.out, 1)
+            self._bt_last = None
+            self._bt_busy = False
+            self._bt_req_key = None
+            self._bt_done_key = None
+            self._det_rows = []
+            self._det_sort = [None, False]
 
-        def run(self):
+            self.nb = QtWidgets.QTabWidget()
+            self.body.addWidget(self.nb, 1)
+
+            # ---- 汇总页 ----
+            f_sum = QtWidgets.QWidget()
+            sl = QtWidgets.QVBoxLayout(f_sum)
+            sl.setContentsMargins(4, 4, 4, 4)
+            dirbar = QtWidgets.QHBoxLayout()
+            dirbar.addWidget(QtWidgets.QLabel("方向"))
+            self.dir_cb = QtWidgets.QComboBox()
+            self.dir_cb.addItems(["总共", "多头", "空头"])
+            self.dir_cb.setFixedWidth(80)
+            self.dir_cb.currentTextChanged.connect(self._render_views)
+            dirbar.addWidget(self.dir_cb)
+            hint = QtWidgets.QLabel(
+                "方向下拉切换图表/明细；汇总看上方三向  ·  融资/杠杆在 设置→交易/融资")
+            hint.setStyleSheet(f"color:{C_AXIS};")
+            dirbar.addWidget(hint, 1)
+            sl.addLayout(dirbar)
+            self.curve = BacktestCurve()
+            sl.addWidget(self.curve)
+            self.out = QtWidgets.QPlainTextEdit()
+            self.out.setReadOnly(True)
+            self.out.setFont(QtGui.QFont("Microsoft YaHei", 10))
+            self.out.setStyleSheet(
+                f"QPlainTextEdit{{background:{C_PANEL};color:{C_TITLE};"
+                f"border:1px solid {C_BORDER};}}")
+            self.out.setPlaceholderText("先分析一只股票，再计算信号胜率")
+            sl.addWidget(self.out, 1)
+            self.nb.addTab(f_sum, " 汇总 ")
+
+            # ---- 交易明细页 ----
+            f_det = QtWidgets.QWidget()
+            dl = QtWidgets.QVBoxLayout(f_det)
+            dl.setContentsMargins(4, 4, 4, 4)
+            dtop = QtWidgets.QHBoxLayout()
+            dtop.addWidget(QtWidgets.QLabel("筛选"))
+            self.seg_cb = QtWidgets.QComboBox()
+            self.seg_cb.addItems(["全部", "全期", "训练集", "验证集"])
+            self.seg_cb.setFixedWidth(82)
+            self.seg_cb.currentTextChanged.connect(self._render_detail)
+            dtop.addWidget(self.seg_cb)
+            self.stat_lbl = QtWidgets.QLabel(
+                "先点【计算胜率/收益曲线】生成交易明细")
+            self.stat_lbl.setStyleSheet(f"color:{C_AXIS};")
+            dtop.addWidget(self.stat_lbl, 1)
+            dl.addLayout(dtop)
+            self.det_tbl = QtWidgets.QTableWidget(0, 11)
+            self.det_tbl.setHorizontalHeaderLabels(
+                ["向", "段", "#", "买入日", "买入价", "卖出日", "卖出价",
+                 "杠杆", "价格收益", "杠杆收益", "原因"])
+            self.det_tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.det_tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.det_tbl.setAlternatingRowColors(True)
+            self.det_tbl.verticalHeader().setVisible(False)
+            hdr = self.det_tbl.horizontalHeader()
+            hdr.setSectionResizeMode(
+                QtWidgets.QHeaderView.ResizeMode.Interactive)
+            hdr.setStretchLastSection(True)
+            widths = (32, 56, 40, 92, 72, 92, 72, 54, 74, 78, 110)
+            for i, wd in enumerate(widths):
+                self.det_tbl.setColumnWidth(i, wd)
+            hdr.sectionClicked.connect(self._sort_detail)
+            dl.addWidget(self.det_tbl, 1)
+            self.nb.addTab(f_det, " 交易明细 ")
+
+        # ---- 数据/格式化 ----
+        @staticmethod
+        def _fmt_pct(v, sign=False):
+            if v is None:
+                return "-"
+            try:
+                return f"{float(v) * 100:+.1f}%" if sign \
+                    else f"{float(v) * 100:.1f}%"
+            except Exception:
+                return "-"
+
+        @staticmethod
+        def _fmt_px(v):
+            return "-" if v is None else f"{float(v):.2f}"
+
+        @staticmethod
+        def _side_bt(bt, side):
+            key = {"总共": "combined", "多头": "long",
+                   "空头": "short"}.get(side or "总共", "combined")
+            return (bt or {}).get(key) or (bt if (side or "总共") == "总共"
+                                           else None)
+
+        def _cur_key(self, res=None):
+            res = res or self.main.current_res()
+            if not res:
+                return None
+            sg = _sg()
+            fn = getattr(sg, "_strat_sig", None)
+            try:
+                sig = fn(res.get("strategy") or {}) if callable(fn) \
+                    else repr(res.get("strategy"))
+            except Exception:
+                sig = repr(res.get("strategy"))
+            return (res.get("full_code"), sig)
+
+        def auto_run(self, res=None):
+            res = res or self.main.current_res()
+            if not res:
+                self._bt_last = None
+                self._bt_done_key = None
+                if not self.out.toPlainText().strip() or (
+                        "后台计算中" not in self.out.toPlainText()):
+                    self.out.setPlainText(
+                        "\n  请先【分析预测】一只股票，再计算信号胜率。\n"
+                        "  （分析完成后本页会自动计算，无需重开工具窗）")
+                self._det_rows = []
+                self._render_views()
+                return
+            key = self._cur_key(res)
+            if key is None or key == self._bt_done_key or self._bt_busy:
+                return
+            self.run(force=False)
+
+        def run(self, force=True):
             res = self.main.current_res()
             if not res:
-                self.out.setPlainText("请先分析一只股票")
+                self.out.setPlainText(
+                    "请先【分析预测】一只股票，再计算信号胜率。\n"
+                    "（分析完成后本页会自动计算，无需重开工具窗）")
                 return
+            if self._bt_busy:
+                return
+            key = self._cur_key(res)
+            if not force and key == self._bt_done_key:
+                return
+            self._bt_busy = True
+            self._bt_req_key = key
             self.btn.setEnabled(False)
-            self.out.setPlainText("后台计算中...")
+            self.out.setPlainText(
+                "\n  后台计算中…（重信号策略首次需全市场模型复算，"
+                "约1~3分钟，期间界面可正常使用）")
+            self.curve.set_data(None, self.dir_cb.currentText())
+            code = res.get("full_code")
+            sg = _sg()
+            strat = res.get("strategy") or {}
+            rp = (strat.get("params")
+                  or sg.CFG.RISK_PARAMS.get(res.get("risk_mode"))
+                  or sg.CFG.risk_params())
 
             def work(prog):
-                sg = _sg()
-                rows = list(res["disp_rows"])
-                if res.get("has_live") and rows:
-                    rows = rows[:-1]
-                if len(rows) > sg.ABL_BARS:
-                    rows = rows[-sg.ABL_BARS:]
-                strat = res.get("strategy") or {}
-                rp = (strat.get("params")
-                      or sg.CFG.RISK_PARAMS.get(res.get("risk_mode"))
-                      or sg.CFG.risk_params())
                 try:
-                    ind = (sg.get_stock_info(res["full_code"]) or {}).get(
-                        "industry") or ""
-                except Exception:
-                    ind = ""
-                sigs = sg.strategy_signals_full(rows, strat, ind,
-                                                full=res["full_code"])
-                return sg.backtest_signals(rows, sigs, rp=rp,
-                                           full=res["full_code"])
+                    sg2 = _sg()
+                    rows_bt = list(res.get("disp_rows") or [])
+                    try:
+                        fresh = sg2.get_daily(code)
+                        if fresh and len(fresh) >= 30:
+                            rows_bt = fresh
+                    except Exception:
+                        pass
+                    if res.get("has_live") and rows_bt:
+                        rows_bt = rows_bt[:-1]
+                    if len(rows_bt) > sg2.ABL_BARS:
+                        rows_bt = rows_bt[-sg2.ABL_BARS:]
+                    try:
+                        ind = (sg2.get_stock_info(code) or {}).get(
+                            "industry") or ""
+                    except Exception:
+                        ind = ""
+                    sig_use = sg2.strategy_signals_full(
+                        rows_bt, strat, ind, full=code)
+                    bt = sg2.backtest_signals(rows_bt, sig_use, rp=rp,
+                                              full=code)
+                    if bt:
+                        bt["_signals"] = sig_use
+                        bt["_rows"] = rows_bt
+                        bt["_fresh"] = True
+                    return bt, rows_bt
+                except Exception as e:
+                    return None, str(e)
 
             w = Worker(work)
             w.progress.connect(self.main.status_msg)
             w.result.connect(self._done)
-            w.error.connect(self._fail)
+            w.finished.connect(lambda: setattr(self, "_bt_busy", False))
             w.finished.connect(lambda: self.btn.setEnabled(True))
             self.main._keep_worker(w)
             w.start()
 
-        def _done(self, bt):
-            if not bt:
-                self.out.setPlainText("该策略在回测窗口内没有可回测交易（信号不足）")
+        def _done(self, pack):
+            bt, extra = pack
+            cur = self.main.current_res()
+            if not cur:
                 return
-            lines = ["策略回测结果（全期/训练/验证三口径）"]
-            for k, label in (("full", "全期"), ("train", "训练集"),
-                             ("val", "验证集")):
-                m = bt.get(k) if isinstance(bt.get(k), dict) else None
-                if not m:
-                    continue
-                lines.append(
-                    f"\n[{label}] 交易 {m.get('trades','-')} 笔 · "
-                    f"已平仓 {m.get('closed','-')} · "
-                    f"胜率 {((m.get('winrate') or 0)*100):.1f}% · "
-                    f"区间收益 {((m.get('total') or 0)*100):+.1f}% · "
-                    f"年化 {((m.get('ann') or 0)*100):+.1f}% · "
-                    f"最大回撤 {((m.get('mdd') or 0)*100):.1f}% · "
-                    f"盈亏比 {m.get('profit_loss',0):.2f}")
-            det = bt.get("trades_detail") or {}
-            rows = det.get("full") if isinstance(det, dict) else None
-            if rows:
-                lines.append("\n交易明细（全期，最近 40 笔）：")
-                for trow in rows[-40:]:
-                    try:
-                        lines.append(
-                            f"  {trow.get('entry_date')} {trow.get('entry_px')} "
-                            f"→ {trow.get('exit_date') or '持仓'} "
-                            f"{trow.get('exit_px')}  "
-                            f"{float(trow.get('ret') or 0)*100:+.2f}%  "
-                            f"{trow.get('reason') or ''}")
-                    except Exception:
-                        continue
-            self.out.setPlainText("\n".join(lines))
+            if self._cur_key(cur) != self._bt_req_key:
+                self.run(force=True)
+                return
+            if isinstance(extra, str) and bt is None and not isinstance(
+                    extra, list):
+                # work 内异常（rows_bt 不可能是 str）
+                self.out.setPlainText("计算失败：" + extra)
+                return
+            rows_bt = extra if isinstance(extra, list) else list(
+                cur.get("disp_rows") or [])
+            bt = bt or {}
+            if bt and rows_bt:
+                bt["_rows"] = bt.get("_rows") or rows_bt
+            self._bt_last = bt or {}
+            self._bt_done_key = self._bt_req_key
+            self._write_summary(bt, rows_bt, cur)
+            self._render_views()
 
-        def _fail(self, msg):
-            self.out.setPlainText("计算失败：" + msg)
+        def _write_summary(self, bt, rows_bt, res):
+            sg = _sg()
+            strat = res.get("strategy") or {}
+            rp = (strat.get("params")
+                  or sg.CFG.RISK_PARAMS.get(res.get("risk_mode"))
+                  or sg.CFG.risk_params())
+            L = []
+            lbl = strat.get("label") or strat.get("algo") or "默认"
+            win = (f"{rows_bt[0]['date']} ~ {rows_bt[-1]['date']}"
+                   if rows_bt else "-")
+            L.append(f"  当前策略：{lbl}（{win}，{len(rows_bt)} 根）")
+            if not bt or bt.get("winrate") is None and not bt.get("trades"):
+                if bt.get("_combined_none") or not bt:
+                    L.append(
+                        "该策略在近1000根窗口内没有可回测交易（信号不足）")
+                    self.out.setPlainText("\n".join(L))
+                    return
+            sig_use = bt.get("_signals") or []
+
+            def _seg(title, m, extra="", n_sig=None):
+                if not m:
+                    if n_sig == 0:
+                        why = "该段无信号"
+                    elif n_sig is not None:
+                        why = f"该段 {n_sig} 个信号，但未形成可回测交易"
+                    else:
+                        why = "信号不足"
+                    L.append(f"\n  ── {title} ──{extra}\n  {why}")
+                    return
+                L.append(
+                    f"\n  ── {title} ──{extra}"
+                    f"{'  （现生成）' if m.get('_fresh') or bt.get('_fresh') else ''}\n"
+                    f"  交易 {m.get('trades', 0)} 次（已平仓 {m.get('closed', 0)}）  "
+                    f"胜率 {self._fmt_pct(m.get('winrate'))}"
+                    f"（{m.get('wins', 0)}/{m.get('closed', 0)}）\n"
+                    f"  区间收益 {self._fmt_pct(m.get('total'), True)}  "
+                    f"年化 {self._fmt_pct(m.get('ann'), True)}  "
+                    f"最大回撤 {self._fmt_pct(m.get('mdd'))}\n"
+                    f"  盈亏比 {float(m.get('profit_loss') or 0):.2f}  "
+                    f"均盈 {self._fmt_pct(m.get('avg_win'), True)}  "
+                    f"均亏 {self._fmt_pct(m.get('avg_loss'), True)}\n"
+                    f"  杠杆后 盈亏比 {float(m.get('profit_loss_lev') or 0):.2f}  "
+                    f"均盈 {self._fmt_pct(m.get('avg_win_lev'), True)}  "
+                    f"均亏 {self._fmt_pct(m.get('avg_loss_lev'), True)}  "
+                    f"实际杠杆 均{float(m.get('avg_lev') or 1):.1f}x/"
+                    f"高{float(m.get('max_lev') or 1):.1f}x"
+                    + (f"  爆仓 {m.get('liq_count', 0)} 笔（净值已重置）"
+                       if m.get("liq_count") else "")
+                    + (f"  回撤{m.get('maxdd', 0):g}%平仓 "
+                       f"{m.get('dd_count')} 笔"
+                       if m.get("dd_count") else ""))
+
+            def _side_line(name, x):
+                if not x:
+                    return f"  {name}: 未开启（设置→交易/融资 可开）"
+                return (f"  {name}: 全期 {self._fmt_pct(x.get('total'), True)}  "
+                        f"年化 {self._fmt_pct(x.get('ann'), True)}  "
+                        f"胜率 {self._fmt_pct(x.get('winrate'))}"
+                        f"（{x.get('wins', 0)}/{x.get('closed', 0)}）"
+                        f"  交易 {x.get('trades', 0)}"
+                        f"  实际杠杆 {float(x.get('avg_lev') or 1):.1f}x"
+                        + (f"  爆仓 {x.get('liq_count')} 笔（已重置）"
+                           if x.get("liq_count") else "")
+                        + (f"  回撤{x.get('maxdd', 0):g}%平仓 "
+                           f"{x.get('dd_count')} 笔"
+                           if x.get("dd_count") else ""))
+
+            _adp = bt.get("adaptive")
+            _trd = bt.get("trend")
+            L.append("方向汇总（融资 %s，杠杆 %gx%s%s）：" % (
+                "开" if bt.get("finance") else "关",
+                float(bt.get("leverage") or 1.0),
+                (f"，置信杠杆 {bt.get('conf_lo', 0.55):g}→"
+                 f"{bt.get('conf_hi', 0.60):g}" if _adp else ""),
+                ("，加密 MA60 闸门" if _trd else "")))
+            L.append(_side_line("多头", bt.get("long")))
+            L.append(_side_line("空头", bt.get("short")))
+            L.append(_side_line("总共", bt.get("combined") or bt))
+            if bt.get("winrate") is None:
+                L.append("该策略在近1000根窗口内没有可回测交易（信号不足）")
+            else:
+                rows_ = bt.get("_rows") or res.get("disp_rows") or []
+                si = bt.get("split_i")
+                _seg("全期（无手续费）", bt,
+                     f"  {rows_[0]['date']} ~ {rows_[-1]['date']}"
+                     if rows_ else "")
+                if bt.get("floating") is not None:
+                    fd = (bt.get("detail") or [{}])[-1]
+                    L.append(
+                        f"  未平仓浮盈 价格 "
+                        f"{self._fmt_pct(bt['floating'], True)}"
+                        f"  杠杆后 {self._fmt_pct(fd.get('ret_lev'), True)}")
+                if si and rows_:
+                    n_tr = len([s for s in sig_use if s[0] < si])
+                    _seg("训练集", bt.get("train"),
+                         f"  {rows_[0]['date']} ~ {rows_[si - 1]['date']}",
+                         n_sig=n_tr)
+                    _seg("验证集", bt.get("val"),
+                         f"  {rows_[si]['date']} ~ {rows_[-1]['date']}",
+                         n_sig=len(sig_use) - n_tr)
+                ics = []
+                for h, k in ((1, "ic1"), (5, "ic5")):
+                    ic, nic = (bt.get(k) or (None, 0))
+                    ics.append(
+                        f"IC(T+{h})={'%.3f' % ic if ic is not None else '-'}"
+                        f"(n={nic})")
+                L.append("\n  ── 信号质量 ──\n  " + "  ".join(ics))
+                fwd = bt.get("fwd") or {}
+                for typ, name in (("BUY", "买入信号后"),
+                                  ("SELL", "卖出信号后")):
+                    rec = fwd.get(typ) or {}
+                    parts = []
+                    for h in (1, 5):
+                        n_, avg, up = rec.get(h, (0, None, None))
+                        if avg is None:
+                            parts.append(f"T+{h} 无样本")
+                        else:
+                            parts.append(
+                                f"T+{h} 均值{avg * 100:+.2f}% "
+                                f"上涨{up * 100:.0f}%(n={n_})")
+                    L.append(f"  {name}: " + "  ".join(parts))
+                try:
+                    exit_note = sg._bt_exit_note(rp)
+                except Exception:
+                    exit_note = "-"
+                L.append(
+                    "\n  提示：多头/空头/总共同信号、同风险参数；"
+                    "总=反转系统（多空不叠加），\n"
+                    "  多头=BUY开/SELL平，空头=SELL开/BUY平；"
+                    "融资关闭时杠杆按 1 倍；\n"
+                    "  v7.5.8 逐笔=价格收益×实际杠杆，含 0.5% 维持保证金爆仓"
+                    "（净值重置为1并标注）；\n"
+                    "  自适应=quant 置信度杠杆 1+(上限-1)×((概率-低)/(高-低))；\n"
+                    "  回测按满仓权益计算；K线悬停的「调仓至X成」是 quant 单票基准建议；\n"
+                    "  爆仓后净值重置，区间收益=最近一段、最大回撤含重置前；\n"
+                    "  回撤平仓：仅 crypto，权益从峰值回撤达到设置%时"
+                    "平仓（可继续开仓）；\n"
+                    f"  用所选策略信号，T日收盘信号/T+1成交，"
+                    f"退出规则: {exit_note}；\n"
+                    "  训练/验证按 val=max(200,n/4) 切分，验证集不参与选型。")
+            self.out.setPlainText("\n".join(L))
+            self.out.verticalScrollBar().setValue(0)
+
+        def _render_views(self, *_a):
+            side = self.dir_cb.currentText()
+            bt = self._bt_last or {}
+            self.curve.set_data(bt if bt else None, side)
+            self._fill_detail(bt, side)
+
+        def _fill_detail(self, bt, side):
+            self._det_rows = []
+            m0 = self._side_bt(bt, side)
+            for seg, m in (("全期", m0),
+                           ("训练集", (m0 or {}).get("train")),
+                           ("验证集", (m0 or {}).get("val"))):
+                for i, d in enumerate(((m or {}).get("detail") or []), 1):
+                    tag = ("open" if d.get("reason") == "持仓中" else
+                           ("win" if (d.get("ret_lev") or 0) > 0 else "loss"))
+                    self._det_rows.append({
+                        "side": d.get("side") or "",
+                        "seg": seg, "n": i,
+                        "ed": d.get("entry_date") or "-",
+                        "ep": d.get("entry_px"),
+                        "xd": d.get("exit_date"),
+                        "xp": d.get("exit_px"),
+                        "ret": d.get("ret"),
+                        "ret_lev": d.get("ret_lev"),
+                        "lev": d.get("lev"),
+                        "reason": d.get("reason") or "",
+                        "tag": tag})
+            self._render_detail()
+
+        def _sort_detail(self, col):
+            keymap = ("side", "seg", "n", "ed", "ep", "xd", "xp",
+                      "lev", "ret", "ret_lev", "reason")
+            if col < 0 or col >= len(keymap):
+                return
+            col_key = keymap[col]
+            if self._det_sort[0] == col_key:
+                self._det_sort[1] = not self._det_sort[1]
+            else:
+                self._det_sort = [col_key, False]
+            self._render_detail()
+
+        def _render_detail(self, *_a):
+            segf = self.seg_cb.currentText()
+            rows = [r for r in self._det_rows
+                    if segf == "全部" or r["seg"] == segf]
+            col = self._det_sort[0]
+            if col:
+                def _key(r):
+                    v = r.get(col)
+                    return (1, "") if v is None else (0, v)
+                try:
+                    rows = sorted(rows, key=_key,
+                                  reverse=self._det_sort[1])
+                except TypeError:
+                    pass
+            self.det_tbl.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                vals = [
+                    r.get("side", ""), r["seg"], str(r["n"]), r["ed"],
+                    self._fmt_px(r["ep"]), r["xd"] or "—",
+                    self._fmt_px(r["xp"]),
+                    "-" if r.get("lev") is None
+                    else f"{float(r['lev']):.1f}x",
+                    "-" if r["ret"] is None
+                    else f"{float(r['ret']) * 100:+.2f}%",
+                    "-" if r.get("ret_lev") is None
+                    else f"{float(r['ret_lev']) * 100:+.2f}%",
+                    r["reason"]]
+                color = (C_ACCENT if r["tag"] == "open" else
+                         (C_UP if r["tag"] == "win" else C_DOWN))
+                for j, v in enumerate(vals):
+                    item = QtWidgets.QTableWidgetItem(v)
+                    item.setForeground(QtGui.QColor(color))
+                    if j in (2, 4, 6, 7, 8, 9):
+                        item.setTextAlignment(
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                    self.det_tbl.setItem(i, j, item)
+            n_win = len([r for r in rows
+                         if (r.get("ret_lev") or 0) > 0])
+            n_cl = len([r for r in rows if r["reason"] != "持仓中"])
+            self.stat_lbl.setText(
+                f"{segf}: {len(rows)} 笔（已平 {n_cl}，胜 {n_win}）"
+                f"｜点列头排序")
+
+        def export_bt(self):
+            bt = self._bt_last
+            if not bt:
+                QtWidgets.QMessageBox.information(
+                    self, "导出", "请先计算胜率/收益曲线")
+                return
+            import json
+            r = self.main.current_res() or {}
+            strat = r.get("strategy") or {}
+            rows_ = bt.get("_rows") or r.get("disp_rows") or []
+            curve = bt.get("curve") or []
+            peak = 0.0
+            dds = []
+            for v in curve:
+                peak = max(peak, v)
+                dds.append((v / peak - 1) if peak > 0 else 0.0)
+            sg = _sg()
+            try:
+                params = strat.get("params") or sg.CFG.risk_params()
+            except Exception:
+                params = strat.get("params") or {}
+            payload = {
+                "kind": "gui_backtest",
+                "version": getattr(sg, "APP_VERSION", ""),
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "code": r.get("full_code"),
+                "name": (r.get("quote") or {}).get("name", ""),
+                "strategy": {"label": strat.get("label", "默认·未消融"),
+                             "algo": strat.get("algo"),
+                             "mode": strat.get("mode"), "params": params},
+                "range": [rows_[0]["date"], rows_[-1]["date"]] if rows_
+                else [],
+                "split_i": bt.get("split_i"),
+                "adj": "mul_qfq_sina",
+                "data_end": rows_[-1]["date"] if rows_ else "",
+                "full": {k: v for k, v in bt.items()
+                         if k not in ("curve", "trades_list", "trades_lev",
+                                      "train", "val", "_signals", "_rows",
+                                      "detail", "long", "short", "combined")},
+                "sides": {
+                    s: {k: v for k, v in (bt.get(s) or {}).items()
+                        if k not in ("curve", "trades_list", "trades_lev",
+                                     "train", "val", "detail")}
+                    for s in ("long", "short", "combined")},
+                "train": bt.get("train"), "val": bt.get("val"),
+                "trades_detail": {
+                    "full": bt.get("detail") or [],
+                    "train": (bt.get("train") or {}).get("detail") or [],
+                    "val": (bt.get("val") or {}).get("detail") or []},
+                "ic1": bt.get("ic1"), "ic5": bt.get("ic5"),
+                "fwd": bt.get("fwd"),
+                "curve_dates": [x["date"] for x in rows_],
+                "curve": curve, "drawdown": dds,
+                "signals": [[s[0], s[1], s[2], s[3]]
+                            for s in (bt.get("_signals")
+                                      or r.get("signals") or [])],
+            }
+            try:
+                gdir = os.path.join(os.path.dirname(
+                    os.path.abspath(getattr(sg, "DB_PATH", HERE))),
+                    "research", "gui_backtests")
+                os.makedirs(gdir, exist_ok=True)
+                gp = os.path.join(
+                    gdir, f"gui_{r.get('full_code','')}_"
+                          f"{time.strftime('%Y%m%d_%H%M%S')}.json")
+                with open(gp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, default=str)
+            except Exception:
+                pass
+            fn, _flt = QtWidgets.QFileDialog.getSaveFileName(
+                self, "导出回测",
+                os.path.join(HERE, f"回测_{r.get('full_code','')}_"
+                                   f"{time.strftime('%Y%m%d')}.txt"),
+                "文本报告 (*.txt);;净值曲线CSV (*.csv);;JSON数据 (*.json)")
+            if not fn:
+                return
+
+            def _curve_lines():
+                return [f"{(rows_[i]['date'] if i < len(rows_) else '')},"
+                        f"{v:.6f},{dds[i]:.6f}\n"
+                        for i, v in enumerate(curve)]
+
+            def _detail_lines():
+                out = []
+                for seg, m in (("全期", bt), ("训练集", bt.get("train")),
+                               ("验证集", bt.get("val"))):
+                    for i, d in enumerate((m or {}).get("detail") or [], 1):
+                        px = ("" if d.get("exit_px") is None
+                              else format(d["exit_px"], ".4f"))
+                        out.append(
+                            f"{seg},{i},{d.get('entry_date') or ''},"
+                            f"{format(d.get('entry_px') or 0, '.4f')},"
+                            f"{d.get('exit_date') or ''},{px},"
+                            f"{format(d.get('ret') or 0, '.6f')},"
+                            f"{d.get('reason') or ''}\n")
+                return out
+
+            try:
+                if fn.lower().endswith(".csv"):
+                    with open(fn, "w", encoding="utf-8-sig",
+                              newline="") as f:
+                        f.write("date,net_value,drawdown\n")
+                        f.writelines(_curve_lines())
+                elif fn.lower().endswith(".json"):
+                    with open(fn, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False, indent=1,
+                                  default=str)
+                else:
+                    head = (
+                        "=" * 60 + "\n单股回测（信号胜率）\n"
+                        f"股票: {r.get('full_code','')}  "
+                        f"策略: {strat.get('label', '默认·未消融')}\n"
+                        f"参数: {params}\n"
+                        f"区间: {payload['range']}\n"
+                        f"作者：{getattr(sg, 'AUTHOR', '')}  "
+                        f"邮箱：{getattr(sg, 'AUTHOR_EMAIL', '')}  "
+                        f"QQ：{getattr(sg, 'AUTHOR_QQ', '')}\n"
+                        f"{getattr(sg, 'DISCLAIMER', '')}\n" + "=" * 60 + "\n")
+                    with open(fn, "w", encoding="utf-8") as f:
+                        f.write(head)
+                        f.write(self.out.toPlainText().rstrip() + "\n")
+                        f.write("\n-- 交易明细(段,序,买入日,买入价,卖出日,"
+                                "卖出价,收益,原因) --\n")
+                        f.writelines(_detail_lines())
+                        f.write("\n-- 净值曲线数据(日期,净值,回撤) --\n")
+                        f.writelines(_curve_lines())
+                self.main.status_msg(
+                    f"已导出: {fn}（副本存 research/gui_backtests/）")
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "导出失败", str(e))
 
 
     class FundamentalsPage(ToolPage):
         def __init__(self, main):
             super().__init__(main, "基本面信息",
-                             "历史财报关键指标与规则分析（东财 F10）")
+                             "历史财报关键指标与规则分析（东财 F10 · 最多 12 期 · "
+                             "6 小时缓存 · 多源容灾+熔断）")
+            res = main.current_res() or {}
             self.code = QtWidgets.QLineEdit()
             self.code.setMaximumWidth(120)
             self.code.setPlaceholderText("代码")
+            try:
+                cur = (res.get("full_code") or
+                       (main.current_pane().code if main.current_pane()
+                        else ""))
+                if cur:
+                    self.code.setText(cur)
+            except Exception:
+                pass
             self.btn = QtWidgets.QPushButton("抓取财报并分析")
             self.btn.clicked.connect(self.fetch)
+            self.code.returnPressed.connect(self.fetch)
             self.top.addWidget(QtWidgets.QLabel("代码"))
             self.top.addWidget(self.code)
             self.top.addWidget(self.btn)
             self.top.addStretch(1)
-            self.tbl = QtWidgets.QTableWidget(0, 12)
-            self.tbl.setHorizontalHeaderLabels(
-                ["报告期", "营收(亿)", "营收同比%", "净利(亿)",
-                 "净利同比%", "扣非同比%", "EPS", "ROE%",
-                 "毛利率%", "净利率%", "负债率%", "公告日"])
+            self.cols = ("报告期", "公告日", "营收(亿)", "营收同比", "净利(亿)",
+                         "净利同比", "扣非同比", "EPS", "EPS同比", "ROE",
+                         "毛利率", "净利率", "负债率")
+            self.tbl = QtWidgets.QTableWidget(0, len(self.cols))
+            self.tbl.setHorizontalHeaderLabels(list(self.cols))
+            self.tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl.verticalHeader().setVisible(False)
+            self.tbl.horizontalHeader().setStretchLastSection(True)
             self.body.addWidget(self.tbl, 1)
             self.txt = QtWidgets.QTextBrowser()
-            self.txt.setMaximumHeight(160)
-            self.body.addWidget(self.txt)
+            self.txt.setStyleSheet(
+                f"QTextBrowser{{background:{C_PANEL};color:{C_TITLE};"
+                f"border:1px solid {C_BORDER};}}")
+            self.body.addWidget(self.txt, 1)
 
         def _cur_code(self):
             c = self.code.text().strip()
@@ -1823,23 +2586,37 @@ if QT_AVAILABLE:
             p = self.main.current_pane()
             return p.code if p else ""
 
+        @staticmethod
+        def _fmt(v, div=1.0, pct=False):
+            if not isinstance(v, (int, float)):
+                return "-"
+            return f"{v:+.1f}%" if pct else f"{v / div:,.2f}"
+
         def fetch(self):
             code = self._cur_code()
             if not code:
                 self.txt.setPlainText("请先输入代码或分析一只股票")
                 return
+            try:
+                code = _sg().normalize_code(code)
+            except Exception as e:
+                self.txt.setPlainText("代码无效：" + str(e))
+                return
             self.btn.setEnabled(False)
+            self.txt.setPlainText(
+                f"正在抓取 {code} 历史财报关键数据（东财 F10）...")
 
             def work(prog):
                 sg = _sg()
-                full = sg.normalize_code(code)
-                rows = sg.fetch_f10_metrics(full, periods=8)
-                return full, rows, sg.fundamentals_summary(full, rows)
+                rows = sg.fetch_f10_metrics(code, periods=12)
+                return code, rows, sg.fundamentals_summary(code, rows)
 
             w = Worker(work)
             w.progress.connect(self.main.status_msg)
             w.result.connect(self._done)
-            w.error.connect(lambda e: self.txt.setPlainText("获取失败：" + e))
+            w.error.connect(lambda e: self.txt.setPlainText(
+                f"抓取失败：{e}\n（数据源失败会自动熔断，稍后可重试；"
+                "新上市/非上市公司可能没有历史财报）"))
             w.finished.connect(lambda: self.btn.setEnabled(True))
             self.main._keep_worker(w)
             w.start()
@@ -1847,24 +2624,31 @@ if QT_AVAILABLE:
         def _done(self, pack):
             full, rows, summary = pack
             self.code.setText(full)
-            self.tbl.setRowCount(len(rows))
-            for i, r in enumerate(rows[:8]):
+            rows = rows or []
+            self.tbl.setRowCount(min(len(rows), 12))
+            for i, r in enumerate(rows[:12]):
                 vals = [
-                    str(r.get("date_name") or r.get("notice") or "")[:10],
-                    f"{(r.get('rev') or 0)/1e8:.2f}",
-                    f"{r.get('rev_yoy') or 0:.2f}",
-                    f"{(r.get('np') or 0)/1e8:.2f}",
-                    f"{r.get('np_yoy') or 0:.2f}",
-                    f"{r.get('kf_yoy') or 0:.2f}",
-                    f"{r.get('eps') or 0:.3f}",
-                    f"{r.get('roe') or 0:.2f}",
-                    f"{r.get('gm') or 0:.2f}",
-                    f"{r.get('nm') or 0:.2f}",
-                    f"{r.get('debt') or 0:.2f}",
-                    str(r.get("notice") or "")[:10],
+                    str(r.get("date_name") or r.get("rtype") or "-"),
+                    str(r.get("notice") or "-")[:10],
+                    self._fmt(r.get("rev"), 1e8),
+                    self._fmt(r.get("rev_yoy"), pct=True),
+                    self._fmt(r.get("np"), 1e8),
+                    self._fmt(r.get("np_yoy"), pct=True),
+                    self._fmt(r.get("kf_yoy"), pct=True),
+                    self._fmt(r.get("eps")),
+                    self._fmt(r.get("eps_yoy"), pct=True),
+                    self._fmt(r.get("roe"), pct=True),
+                    self._fmt(r.get("gm"), pct=True),
+                    self._fmt(r.get("nm"), pct=True),
+                    self._fmt(r.get("debt"), pct=True),
                 ]
                 for j, val in enumerate(vals):
-                    self.tbl.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+                    item = QtWidgets.QTableWidgetItem(val)
+                    if j >= 2:
+                        item.setTextAlignment(
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                    self.tbl.setItem(i, j, item)
             self.txt.setPlainText(summary or "")
 
 
@@ -1873,9 +2657,12 @@ if QT_AVAILABLE:
             super().__init__(main, "数据工具",
                              "代码表/自选缓存/quant消融/ETF 同步（后台执行）")
             btns = [
+                ("开始一键全量回测", self.main._run_full_backtest),
+                ("打开回测仪表盘", self.main._open_dashboard),
+                ("同步 quant 消融", self._sync_quant),
+                ("应用推荐档到全部策略缓存", self._apply_quant_all),
                 ("刷新A股代码表", self._refresh_codes),
                 ("更新自选缓存", self._prefetch_watch),
-                ("同步 quant 消融", self._sync_quant),
                 ("ETF 代码表+回填", self._etf_sync),
                 ("清除过期策略缓存", self._clear_strat_cache),
             ]
@@ -1934,6 +2721,48 @@ if QT_AVAILABLE:
                 return f"代码表{n}只，回填{st}"
             self._run("ETF同步", work)
 
+        def _apply_quant_all(self):
+            import json
+            path = os.path.join(HERE, "research", "ablation_gui_cache.json")
+            if not os.path.isfile(path):
+                QtWidgets.QMessageBox.warning(
+                    self, "应用 quant 消融",
+                    "还没有 quant 消融缓存，请先点「同步 quant 消融」")
+                return
+
+            def work(prog):
+                sg = _sg()
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                n = 0
+                with sg.db_conn(commit=True) as conn:
+                    for code, c in (d.get("codes") or {}).items():
+                        rec = (c or {}).get("recommend") or "稳健"
+                        pref = getattr(sg.CFG, "RISK_MODE", "")
+                        if pref in sg.ABLATION_MODES and pref in (
+                                (c or {}).get("mode_candidates") or {}):
+                            rec = pref
+                        picked = ((c or {}).get("mode_candidates")
+                                  or {}).get(rec)
+                        if not picked:
+                            continue
+                        picked = dict(picked)
+                        picked.pop("_stale", None)
+                        va = picked.get("val")
+                        if isinstance(va, dict) and va.get("trades") == 0:
+                            va["trades"] = None
+                        picked["ts"] = time.time()
+                        sg._set_meta(conn, sg._strat_key(code),
+                                     json.dumps(picked, ensure_ascii=False))
+                        n += 1
+                try:
+                    sg.db_conn  # noop
+                except Exception:
+                    pass
+                return n
+
+            self._run("应用推荐档到全部策略缓存", work)
+
         def _clear_strat_cache(self):
             def work(p):
                 sg = _sg()
@@ -1961,10 +2790,17 @@ if QT_AVAILABLE:
             self.mkt.addItems([MARKET_LABELS[k] for k in MARKET_LABELS])
             self.bind_btn = QtWidgets.QPushButton("绑定到市场")
             self.bind_btn.clicked.connect(self.bind_market)
+            self.unbind_btn = QtWidgets.QPushButton("解绑市场")
+            self.unbind_btn.clicked.connect(self.unbind_market)
+            self.act_btn = QtWidgets.QPushButton("启用外部策略")
+            self.act_btn.clicked.connect(self.activate_sel)
+            self.deact_btn = QtWidgets.QPushButton("恢复自动消融")
+            self.deact_btn.clicked.connect(self.deactivate)
             self.del_btn = QtWidgets.QPushButton("删除选中")
             self.del_btn.clicked.connect(self.delete_sel)
             for w in (self.refresh_btn, self.imp_btn, self.mkt,
-                      self.bind_btn, self.del_btn):
+                      self.bind_btn, self.unbind_btn, self.act_btn,
+                      self.deact_btn, self.del_btn):
                 self.top.addWidget(w)
             self.top.addStretch(1)
             self.info = QtWidgets.QLabel("")
@@ -2025,6 +2861,42 @@ if QT_AVAILABLE:
                 self.refresh()
             except Exception as e:
                 QtWidgets.QMessageBox.warning(self, "绑定失败", str(e))
+
+        def unbind_market(self):
+            mk = list(MARKET_LABELS.keys())[self.mkt.currentIndex()]
+            try:
+                _sg().studio_bind_market(mk, "")
+                self.refresh()
+                self.main.status_msg(
+                    f"已解绑{MARKET_LABELS.get(mk, mk)}市场策略")
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "解绑失败", str(e))
+
+        def _save_active(self, slug):
+            try:
+                sg = _sg()
+                sg.CFG.STUDIO_ACTIVE = slug or ""
+                cp = _read_ini()
+                if not cp.has_section("studio"):
+                    cp.add_section("studio")
+                cp.set("studio", "active", slug or "")
+                _write_ini_atomic(cp)
+                self.refresh()
+                self.main.status_msg(
+                    "已启用外部策略" if slug else "已恢复自动消融（内置策略）")
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "保存失败", str(e))
+
+        def activate_sel(self):
+            slug = self._slug()
+            if not slug:
+                QtWidgets.QMessageBox.information(
+                    self, "提示", "先选择一个策略")
+                return
+            self._save_active(slug)
+
+        def deactivate(self):
+            self._save_active("")
 
         def delete_sel(self):
             slug = self._slug()
@@ -2254,19 +3126,57 @@ if QT_AVAILABLE:
 
     class MultiChartCanvas(QtWidgets.QWidget):
         openCode = Signal(str)
+        hoverText = Signal(str)
 
         def __init__(self, parent=None):
             super().__init__(parent)
             self.data = []
             self.boxes = []
+            self.zoom = 60
+            self.sel = 0
+            self._hover = None
             self.setMinimumSize(500, 300)
+            self.setMouseTracking(True)
 
         def set_data(self, data):
             self.data = data or []
+            self._hover = None
             self.update()
+
+        @staticmethod
+        def _sma(vals, n):
+            out = [None] * len(vals)
+            s = 0.0
+            for i, v in enumerate(vals):
+                s += v
+                if i >= n:
+                    s -= vals[i - n]
+                if i >= n - 1:
+                    out[i] = s / n
+            return out
+
+        def _geom_for(self, i, W, H):
+            n = len(self.data)
+            cols = 1 if n == 1 else 2
+            rows = 1 if n <= 2 else 2
+            gap = 4
+            tw = (W - gap * (cols + 1)) / cols
+            th = (H - gap * (rows + 1)) / rows
+            r, c = divmod(i, cols)
+            x, y = gap + c * (tw + gap), gap + r * (th + gap)
+            L, R, T, B = 8.0, 8.0, 22.0, 16.0
+            inner_h = max(40.0, th - T - B)
+            vol_h = inner_h * 0.22
+            price_h = inner_h - vol_h - 4.0
+            py0 = y + T
+            py1 = py0 + price_h
+            vol_y0 = py1 + 4.0
+            vol_y1 = y + th - B
+            return x, y, tw, th, L, R, T, B, price_h, vol_y0, vol_y1
 
         def paintEvent(self, _e):
             p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
             p.fillRect(self.rect(), QtGui.QColor(C_BG))
             W, H = self.width(), self.height()
             n = len(self.data)
@@ -2277,14 +3187,9 @@ if QT_AVAILABLE:
                            "点击「刷新」加载自选A股多股同屏")
                 p.end()
                 return
-            cols = 1 if n == 1 else 2
-            rows = 1 if n <= 2 else 2
-            gap = 4
-            tw = (W - gap * (cols + 1)) / cols
-            th = (H - gap * (rows + 1)) / rows
             for i, item in enumerate(self.data):
-                r, c = divmod(i, cols)
-                x, y = gap + c * (tw + gap), gap + r * (th + gap)
+                (x, y, tw, th, L, R, T, B, price_h,
+                 vol_y0, vol_y1) = self._geom_for(i, W, H)
                 rect = QtCore.QRectF(x, y, tw, th)
                 self.boxes.append((rect, item.get("code", "")))
                 p.fillRect(rect, QtGui.QColor(C_PANEL))
@@ -2293,65 +3198,256 @@ if QT_AVAILABLE:
                 rows_d = item.get("rows") or []
                 name = item.get("name") or item.get("code", "")
                 p.setPen(QtGui.QColor(C_TITLE))
-                p.setFont(QtGui.QFont("Microsoft YaHei", 8, QtGui.QFont.Weight.Bold))
-                p.drawText(QtCore.QPointF(x + 6, y + 14),
-                           f"{item.get('code','')} {name}"[:22])
+                p.setFont(QtGui.QFont("Microsoft YaHei", 8,
+                                      QtGui.QFont.Weight.Bold))
+                p.drawText(QtCore.QPointF(x + 8, y + 14),
+                           f"{item.get('code','')} {name}"[:26])
                 if not rows_d:
                     p.setPen(QtGui.QColor(C_AXIS))
                     p.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter,
                                item.get("err") or "无日K数据")
                     continue
-                closes = [float(b.get("close") or 0) for b in rows_d]
-                hi = max(closes)
-                lo = min(closes)
-                if hi <= lo:
-                    hi = lo + 1
-                px0, px1 = x + 8, x + tw - 8
-                py0, py1 = y + 22, y + th - 16
-                path = QtGui.QPainterPath()
-                for k, cl in enumerate(closes):
-                    xx = px0 + (px1 - px0) * k / max(1, len(closes) - 1)
-                    yy = py0 + (hi - cl) / (hi - lo) * (py1 - py0)
-                    if k == 0:
-                        path.moveTo(xx, yy)
-                    else:
-                        path.lineTo(xx, yy)
-                col = C_UP if closes[-1] >= closes[0] else C_DOWN
-                p.setPen(QtGui.QPen(QtGui.QColor(col), 1.5))
-                p.drawPath(path)
-                p.drawText(QtCore.QPointF(x + tw - 76, y + 14),
-                           f"{closes[-1]:.2f}")
+                zoom = max(20, min(160, int(self.zoom)))
+                start = max(0, len(rows_d) - zoom)
+                bars = rows_d[start:]
+                px0, px1 = x + L, x + tw - R
+                py0, py1 = y + T, y + T + price_h
+                lows, highs = [], []
+                for b in bars:
+                    try:
+                        lows.append(float(b["low"]))
+                        highs.append(float(b["high"]))
+                    except Exception:
+                        continue
+                closes = [float(b.get("close") or 0) for b in bars]
+                ma5 = self._sma(closes, 5)
+                ma20 = self._sma(closes, 20)
+                if not lows or not highs:
+                    continue
+                lo, hi = min(lows), max(highs)
+                pad = max((hi - lo) * 0.05, 0.01)
+                lo, hi = lo - pad, hi + pad
+                span = max(1e-9, hi - lo)
+                nb = max(1, len(bars))
+                bw = (px1 - px0) / nb
+                ymap = lambda v: py0 + (hi - float(v)) / span * price_h
+                for k in range(3):
+                    v = lo + (hi - lo) * k / 2
+                    yy = ymap(v)
+                    p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawLine(int(px0), int(yy), int(px1), int(yy))
+                    p.setPen(QtGui.QColor(C_AXIS))
+                    p.setFont(QtGui.QFont("Consolas", 7))
+                    p.drawText(QtCore.QRectF(px0 - 2, yy - 7, 44, 14),
+                               QtCore.Qt.AlignmentFlag.AlignRight
+                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                               f"{v:.2f}")
+                p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+                vmax = max([1.0] + [float(b.get("vol") or 0)
+                                    for b in bars])
+                for j, b in enumerate(bars):
+                    try:
+                        o = float(b["open"]); c = float(b["close"])
+                        h = float(b["high"]); l = float(b["low"])
+                    except Exception:
+                        continue
+                    col = C_UP if c >= o else C_DOWN
+                    xc = px0 + (j + 0.5) * bw
+                    p.setPen(QtGui.QPen(QtGui.QColor(col), 1))
+                    p.drawLine(int(xc), int(ymap(h)), int(xc), int(ymap(l)))
+                    y1, y2 = sorted((ymap(o), ymap(c)))
+                    if y2 - y1 < 1:
+                        y2 = y1 + 1
+                    p.fillRect(QtCore.QRectF(xc - max(1.0, bw * 0.3), y1,
+                                             max(1.0, bw * 0.6), y2 - y1),
+                               QtGui.QColor(col))
+                    v = float(b.get("vol") or 0)
+                    if v > 0:
+                        vh = max(1.0, v / vmax * max(6, vol_y1 - vol_y0))
+                        p.fillRect(QtCore.QRectF(xc - max(1.0, bw * 0.3),
+                                                 vol_y1 - vh,
+                                                 max(1.0, bw * 0.6), vh),
+                                   QtGui.QColor(col))
+                p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                for arr, colr in ((ma5, C_MA.get(5, C_ORANGE)),
+                                  (ma20, C_MA.get(20, C_BLUE))):
+                    path = QtGui.QPainterPath()
+                    started = False
+                    for j, v in enumerate(arr):
+                        if v is None:
+                            continue
+                        pt = QtCore.QPointF(px0 + (j + 0.5) * bw, ymap(v))
+                        if not started:
+                            path.moveTo(pt); started = True
+                        else:
+                            path.lineTo(pt)
+                    if not path.isEmpty():
+                        p.setPen(QtGui.QPen(QtGui.QColor(colr), 1))
+                        p.drawPath(path)
+                try:
+                    last = closes[-1]
+                    prev = closes[-2] if len(closes) > 1 else last
+                    chg = (last / prev - 1) * 100 if prev else 0
+                    p.setPen(QtGui.QColor(C_UP if chg >= 0 else C_DOWN))
+                    p.setFont(QtGui.QFont("Consolas", 8,
+                                          QtGui.QFont.Weight.Bold))
+                    p.drawText(QtCore.QRectF(x + tw - 160, y + 2, 152, 16),
+                               QtCore.Qt.AlignmentFlag.AlignRight
+                               | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                               f"{last:.2f} ({chg:+.2f}%)")
+                except Exception:
+                    pass
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(QtGui.QFont("Consolas", 7))
+                p.drawText(QtCore.QPointF(px0 + 2, y + th - 4),
+                           f"{len(rows_d)}根 · {bars[0].get('date','')[5:]}"
+                           f"~{bars[-1].get('date','')[5:]}")
+                # 十字光标/读数
+                if self._hover and i == self._hover[0]:
+                    hx, hy = self._hover[1], self._hover[2]
+                    if px0 <= hx <= px1 and py0 <= hy <= py1:
+                        idx = int((hx - px0) / max(1e-9, bw))
+                        idx = max(0, min(len(bars) - 1, idx))
+                        xc = px0 + (idx + 0.5) * bw
+                        p.setPen(QtGui.QPen(QtGui.QColor(C_CROSS), 1,
+                                            QtCore.Qt.PenStyle.DashLine))
+                        p.drawLine(int(xc), int(py0), int(xc), int(vol_y1))
+                        p.drawLine(int(px0), int(hy), int(px1), int(hy))
+                        b = bars[idx]
+                        try:
+                            txt = (f"{b.get('date')} 开{float(b['open']):.2f} "
+                                   f"高{float(b['high']):.2f} "
+                                   f"低{float(b['low']):.2f} "
+                                   f"收{float(b['close']):.2f}")
+                            p.setPen(QtGui.QColor(C_TITLE))
+                            p.setFont(QtGui.QFont("Consolas", 8))
+                            p.drawText(QtCore.QPointF(px0 + 4, py0 + 12),
+                                       txt)
+                        except Exception:
+                            pass
             p.end()
 
-        def mouseDoubleClickEvent(self, e):
+        def _hit(self, pos):
+            for i, (r, code) in enumerate(self.boxes):
+                if r.contains(pos):
+                    return i, code
+            return None, None
+
+        def mouseMoveEvent(self, e):
             pos = e.position()
-            for r, code in self.boxes:
-                if r.contains(pos) and code:
-                    self.openCode.emit(code)
-                    return
+            i, _code = self._hit(pos)
+            if i is None:
+                self._hover = None
+                self.hoverText.emit(
+                    "滚轮缩放小图 · 悬停看 OHLC 十字光标 · 单击选中 · "
+                    "双击/主图打开")
+                self.update()
+                return
+            item = self.data[i]
+            W, H = self.width(), self.height()
+            (x, y, tw, th, L, R, T, B, price_h,
+             vol_y0, vol_y1) = self._geom_for(i, W, H)
+            self._hover = (i, pos.x(), pos.y())
+            rows_d = item.get("rows") or []
+            self.sel = i
+            if rows_d:
+                zoom = max(20, min(160, int(self.zoom)))
+                start = max(0, len(rows_d) - zoom)
+                bars = rows_d[start:]
+                px0, px1 = x + L, x + tw - R
+                bw = (px1 - px0) / max(1, len(bars))
+                if px0 <= pos.x() <= px1:
+                    idx = int((pos.x() - px0) / max(1e-9, bw))
+                    idx = max(0, min(len(bars) - 1, idx))
+                    b = bars[idx]
+                    try:
+                        c = float(b["close"])
+                        o = float(b["open"])
+                        h = float(b["high"]); l = float(b["low"])
+                        v = float(b.get("vol") or 0)
+                        prev = (float(bars[idx - 1]["close"]) if idx > 0
+                                else c)
+                        chg = (c / prev - 1) * 100 if prev else 0
+                        self.hoverText.emit(
+                            f"{item.get('code','')} {item.get('name','')}  "
+                            f"{b.get('date')}  开{o:.2f} 高{h:.2f} 低{l:.2f} "
+                            f"收{c:.2f} ({chg:+.2f}%)  量{v:.0f}  "
+                            f"共{len(rows_d)}根")
+                    except Exception:
+                        pass
+            self.update()
+
+        def leaveEvent(self, _e):
+            self._hover = None
+            self.hoverText.emit(
+                "滚轮缩放小图 · 悬停看 OHLC 十字光标 · 单击选中 · "
+                "双击/主图打开")
+            self.update()
+
+        def wheelEvent(self, e):
+            i, _ = self._hit(e.position())
+            if i is None:
+                return
+            self.sel = i
+            d = e.angleDelta().y()
+            self.zoom = max(25, min(160, self.zoom + (-10 if d > 0 else 10)))
+            self.update()
+            e.accept()
+
+        def mousePressEvent(self, e):
+            i, _ = self._hit(e.position())
+            if i is not None:
+                self.sel = i
+                self.update()
+
+        def mouseDoubleClickEvent(self, e):
+            i, code = self._hit(e.position())
+            if i is not None and code:
+                self.openCode.emit(code)
 
 
     class MultiChartPage(ToolPage):
         def __init__(self, main):
             super().__init__(main, "多股同屏",
-                             "1/2/4 屏自选A股日K对比，双击打开主图")
+                             "1/2/4 屏自选A股日K对比（缩放/十字光标/双击打开主图）")
             self.count_cb = QtWidgets.QComboBox()
-            self.count_cb.addItems(["1屏", "2屏", "4屏"])
+            self.count_cb.addItems(["1大图", "2屏", "4屏"])
             self.count_cb.setCurrentIndex(2)
+            self.count_cb.currentTextChanged.connect(
+                lambda _t: self._count_changed())
             self.btn = QtWidgets.QPushButton("刷新")
             self.btn.clicked.connect(self.refresh)
             self.prev_btn = QtWidgets.QPushButton("◀ 上页")
             self.next_btn = QtWidgets.QPushButton("下一页 ▶")
             self.prev_btn.clicked.connect(lambda: self.page(-1))
             self.next_btn.clicked.connect(lambda: self.page(1))
+            self.open_btn = QtWidgets.QPushButton("主图打开")
+            self.open_btn.clicked.connect(self._open_selected)
             for w in (QtWidgets.QLabel("数量"), self.count_cb,
-                      self.prev_btn, self.next_btn, self.btn):
+                      self.prev_btn, self.next_btn, self.open_btn, self.btn):
                 self.top.addWidget(w)
             self.top.addStretch(1)
             self.offset = 0
+            self.stat = QtWidgets.QLabel(
+                "自选A股多股同屏 · 首次打开自动加载本地日K")
+            self.stat.setStyleSheet(f"color:{C_AXIS};")
+            self.top.addWidget(self.stat)
             self.canvas = MultiChartCanvas()
             self.canvas.openCode.connect(main.open_code)
+            self.canvas.hoverText.connect(self.stat.setText)
             self.body.addWidget(self.canvas, 1)
+
+        def _count_changed(self):
+            self.offset = 0
+            self.refresh()
+
+        def _open_selected(self):
+            i = self.canvas.sel
+            if 0 <= i < len(self.canvas.data):
+                code = self.canvas.data[i].get("code")
+                if code:
+                    self.main.open_code(code)
 
         def page(self, d):
             n = (1, 2, 4)[self.count_cb.currentIndex()]
@@ -2367,11 +3463,15 @@ if QT_AVAILABLE:
             codes = _load_ini_codes()
             if not codes:
                 self.canvas.set_data([])
+                self.stat.setText("自选池（A股）为空：先在左侧添加自选股")
                 return
             if self.offset > max(0, len(codes) - n):
                 self.offset = 0
             use = codes[self.offset:self.offset + n]
             self.btn.setEnabled(False)
+            self.stat.setText(
+                f"自选A股 {len(codes)} 只 · 显示 {self.offset + 1}-"
+                f"{self.offset + len(use)} · {len(use)} 图 · 日K · 加载中...")
 
             def work(prog):
                 sg = _sg()
@@ -2383,18 +3483,26 @@ if QT_AVAILABLE:
                         item["code"] = full
                         info = sg.get_stock_info(full) or {}
                         item["name"] = info.get("name") or c
-                        item["rows"] = sg.get_daily(full, min_bars=60) or []
+                        rows = sg.get_daily(full, min_bars=60) or []
+                        item["rows"] = rows[-220:] if rows else []
                     except Exception as e:
                         item["err"] = str(e)[:60]
                     out.append(item)
                 return out
 
             w = Worker(work)
-            w.result.connect(self.canvas.set_data)
+            w.result.connect(self._done)
             w.error.connect(lambda e: self.main.status_msg("多股同屏失败: " + e))
             w.finished.connect(lambda: self.btn.setEnabled(True))
             self.main._keep_worker(w)
             w.start()
+
+        def _done(self, data):
+            self.canvas.set_data(data)
+            self.stat.setText(
+                f"自选A股 {len(data)} 图 · 日K · 更新 "
+                f"{time.strftime('%H:%M:%S')} · 滚轮缩放 · 悬停 OHLC · "
+                "双击/主图打开")
 
 
     class DrawingGuidePage(ToolPage):
@@ -2557,6 +3665,994 @@ if QT_AVAILABLE:
                       lambda: _sg().fetch_fuyao_watchlist_anomaly(codes), fmt)
 
 
+    # ---------------- 右侧栏内置插件（Qt 原生，与 Tk 插件数据文件互通） ----------------
+    def _plugin_data_path(name):
+        d = os.path.join(HERE, "plugins", "_data")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, name)
+
+    class ClockPanel(QtWidgets.QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(4, 4, 4, 4)
+            self.tb = QtWidgets.QTextBrowser()
+            self.tb.setStyleSheet(
+                f"QTextBrowser{{background:{C_PANEL};border:0;}}")
+            lay.addWidget(self.tb, 1)
+            self._timer = QtCore.QTimer(self)
+            self._timer.setInterval(30000)
+            self._timer.timeout.connect(self.refresh)
+            self._timer.start()
+            self.refresh()
+
+        def refresh(self):
+            try:
+                sg = _sg()
+                try:
+                    from plugins.market_clock import SESSIONS, _next_event
+                except Exception:
+                    SESSIONS = {
+                        "cn": ("A股", "09:30-11:30 / 13:00-15:00"),
+                        "hk": ("港股", "09:30-12:00 / 13:00-16:00"),
+                        "us": ("美股", "21:30-次日05:00（夏令21:30起）"),
+                        "futures": ("期货", "09:00-15:00 / 21:00-次日02:30"),
+                        "crypto": ("加密", "7×24（UTC 日切）")}
+                    _next_event = lambda mk: None
+                L = [f"<div style='color:{C_ACCENT};font-weight:bold'>"
+                     "市场时钟（北京时间）</div>"]
+                for mk, (label, sess) in SESSIONS.items():
+                    op = sg._market_live_session(mk)
+                    ev = _next_event(mk)
+                    ev_txt = ""
+                    if ev:
+                        name, mins = ev
+                        if mins is not None and mins >= 0:
+                            ev_txt = f"  {name} {mins // 60}时{mins % 60:02d}分后"
+                    col = C_UP if op else C_AXIS
+                    L.append(
+                        f"<span style='color:{col}'>"
+                        f"{'●' if op else '○'} {_html.escape(str(label))} "
+                        f"{'交易中' if op else '休市'}"
+                        f"{_html.escape(ev_txt)}</span><br>"
+                        f"<span style='color:{C_AXIS}'>    "
+                        f"{_html.escape(str(sess))}</span>")
+                L.append(f"<span style='color:{C_AXIS}'>时段为常规近似，"
+                         "节假日以交易所公告为准</span>")
+                self.tb.setHtml("<br>".join(L))
+            except Exception as e:
+                self.tb.setPlainText("市场时钟失败: " + str(e))
+
+    class PositionCalcPanel(QtWidgets.QWidget):
+        def __init__(self, main):
+            super().__init__()
+            self.main = main
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(4, 4, 4, 4)
+            ttl = QtWidgets.QLabel("仓位计算（风险定仓）")
+            ttl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            lay.addWidget(ttl)
+            form = QtWidgets.QFormLayout()
+            self.ed = {}
+            for key, lab, dft in (
+                    ("capital", "总资金", "1000000"),
+                    ("risk", "单笔风险%", "1.0"),
+                    ("entry", "入场价", ""),
+                    ("stop", "止损价", ""),
+                    ("target", "目标价(可空)", "")):
+                ed = QtWidgets.QLineEdit(dft)
+                self.ed[key] = ed
+                form.addRow(lab, ed)
+            lay.addLayout(form)
+            row = QtWidgets.QHBoxLayout()
+            b = QtWidgets.QPushButton("计算")
+            b.clicked.connect(self.calc)
+            b2 = QtWidgets.QPushButton("入场价=现价")
+            b2.clicked.connect(self.fill_px)
+            row.addWidget(b)
+            row.addWidget(b2)
+            row.addStretch(1)
+            lay.addLayout(row)
+            self.out = QtWidgets.QTextBrowser()
+            self.out.setStyleSheet(
+                f"QTextBrowser{{background:{C_LOG};border:0;}}")
+            lay.addWidget(self.out, 1)
+            note = QtWidgets.QLabel(
+                "股数 = 资金×风险% ÷ |入场−止损|；A股整手取整")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            lay.addWidget(note)
+            self.fill_px()
+
+        def fill_px(self):
+            res = self.main.current_res() or {}
+            px = (res.get("quote") or {}).get("price")
+            if px:
+                self.ed["entry"].setText(f"{float(px):g}")
+
+        def on_res(self, res):
+            self.fill_px()
+
+        def calc(self):
+            def fv(key):
+                try:
+                    return float(self.ed[key].text().strip())
+                except Exception:
+                    return None
+            cap, risk = fv("capital"), fv("risk")
+            entry, stop, target = fv("entry"), fv("stop"), fv("target")
+            lines = []
+            if not cap or cap <= 0 or risk is None or risk <= 0:
+                lines.append("请填写有效的总资金与风险%")
+            elif not entry or entry <= 0 or not stop or stop <= 0:
+                lines.append("请填写有效的入场价与止损价")
+            elif abs(entry - stop) < 1e-9:
+                lines.append("入场价与止损价不能相同")
+            else:
+                risk_amt = cap * risk / 100.0
+                per_share = abs(entry - stop)
+                vol = risk_amt / per_share
+                code = ((self.main.current_res() or {}).get("full_code")
+                        or (self.main.current_pane().code
+                            if self.main.current_pane() else ""))
+                if code[:2] in ("sh", "sz", "bj"):
+                    vol = int(vol // 100) * 100
+                amt = vol * entry
+                lines.append(f"单笔风险额  {risk_amt:,.0f}")
+                lines.append(f"每股风险    {per_share:.3f}")
+                lines.append(f"建议股数    {vol:,.0f}")
+                lines.append(
+                    f"建仓金额    {amt:,.0f}（{amt / cap * 100:.1f}% 仓位）")
+                lines.append(
+                    f"止损亏损    {(entry - stop) * vol:,.0f}"
+                    f"（{(entry - stop) / entry * 100:+.2f}%）")
+                if target and target > 0:
+                    rr = abs(target - entry) / per_share
+                    lines.append(f"盈亏比 R:R  {rr:.2f} : 1")
+                    lines.append(
+                        f"目标盈利    {(target - entry) * vol:,.0f}"
+                        f"（{(target - entry) / entry * 100:+.2f}%）")
+                    if rr < 2:
+                        lines.append("⚠ R:R < 2，赔率偏低，谨慎参与")
+                if amt > cap:
+                    lines.append("⚠ 建仓金额超过总资金（需融资或降风险%）")
+            self.out.setPlainText("\n".join(lines))
+
+    class PriceAlertPanel(QtWidgets.QWidget):
+        def __init__(self, main):
+            super().__init__()
+            self.main = main
+            self.path = _plugin_data_path("price_alerts.json")
+            self.alerts = []
+            self._load()
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(4, 4, 4, 4)
+            ttl = QtWidgets.QLabel("价格提醒")
+            ttl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            lay.addWidget(ttl)
+            row = QtWidgets.QHBoxLayout()
+            self.code = QtWidgets.QLineEdit()
+            self.code.setPlaceholderText("代码(空=当前)")
+            self.op = QtWidgets.QComboBox()
+            self.op.addItems(["≥", "≤"])
+            self.op.setFixedWidth(50)
+            self.price = QtWidgets.QLineEdit()
+            self.price.setPlaceholderText("目标价")
+            self.price.setFixedWidth(76)
+            b = QtWidgets.QPushButton("添加")
+            b.clicked.connect(self.add)
+            for w in (self.code, self.op, self.price, b):
+                row.addWidget(w)
+            lay.addLayout(row)
+            note = QtWidgets.QLabel(
+                "代码留空=当前分析标的；触发后一次性失效，可重新添加")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            lay.addWidget(note)
+            self.tbl = QtWidgets.QTableWidget(0, 3)
+            self.tbl.setHorizontalHeaderLabels(["标的", "条件", "状态"])
+            self.tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl.verticalHeader().setVisible(False)
+            self.tbl.horizontalHeader().setStretchLastSection(True)
+            self.tbl.setColumnWidth(0, 110)
+            self.tbl.setColumnWidth(1, 80)
+            lay.addWidget(self.tbl, 1)
+            bf = QtWidgets.QHBoxLayout()
+            bd = QtWidgets.QPushButton("删除选中")
+            bd.clicked.connect(self.delete_sel)
+            br = QtWidgets.QPushButton("重新武装")
+            br.clicked.connect(self.rearm)
+            bf.addWidget(bd)
+            bf.addWidget(br)
+            bf.addStretch(1)
+            lay.addLayout(bf)
+            self.refresh()
+
+        def _load(self):
+            try:
+                import json
+                with open(self.path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, list):
+                    self.alerts = [a for a in d if isinstance(a, dict)
+                                   and a.get("code") and a.get("price")]
+            except Exception:
+                self.alerts = []
+
+        def _save(self):
+            try:
+                import json
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.alerts, f, ensure_ascii=False)
+                os.replace(tmp, self.path)
+            except Exception:
+                pass
+
+        def add(self):
+            res = self.main.current_res() or {}
+            code = self.code.text().strip() or res.get("full_code") or ""
+            if not code:
+                QtWidgets.QMessageBox.information(
+                    self, "价格提醒", "请先分析股票或填写代码")
+                return
+            try:
+                px = float(self.price.text().strip())
+            except Exception:
+                QtWidgets.QMessageBox.warning(
+                    self, "价格提醒", "目标价需为数字")
+                return
+            if px <= 0:
+                return
+            name = ((res.get("quote") or {}).get("name")
+                    if res.get("full_code") == code else "") or code
+            self.alerts.append({
+                "code": code, "name": name, "op": self.op.currentText(),
+                "price": px, "hit": False,
+                "created": time.strftime("%Y-%m-%d %H:%M")})
+            self._save()
+            self.refresh()
+            self.main.status_msg(
+                f"已添加提醒：{code} {self.op.currentText()} {px:g}")
+
+        def delete_sel(self):
+            rows = sorted({i.row() for i in self.tbl.selectedIndexes()},
+                          reverse=True)
+            for i in rows:
+                if 0 <= i < len(self.alerts):
+                    del self.alerts[i]
+            self._save()
+            self.refresh()
+
+        def rearm(self):
+            for i in {i.row() for i in self.tbl.selectedIndexes()}:
+                if 0 <= i < len(self.alerts):
+                    self.alerts[i]["hit"] = False
+            self._save()
+            self.refresh()
+
+        def refresh(self):
+            self.tbl.setRowCount(len(self.alerts))
+            for i, a in enumerate(self.alerts):
+                vals = [f"{a.get('name') or a.get('code')}",
+                        f"{a.get('op')} {float(a.get('price') or 0):g}",
+                        "已触发" if a.get("hit") else "监控中"]
+                col = C_UP if a.get("hit") else C_TITLE
+                for j, v in enumerate(vals):
+                    item = QtWidgets.QTableWidgetItem(v)
+                    item.setForeground(QtGui.QColor(col))
+                    self.tbl.setItem(i, j, item)
+
+        def check(self, code, px):
+            if not code or not px:
+                return
+            fired = []
+            for a in self.alerts:
+                if a.get("hit") or a["code"] != code:
+                    continue
+                try:
+                    ok = (float(px) >= float(a["price"])
+                          if a.get("op") == "≥"
+                          else float(px) <= float(a["price"]))
+                except Exception:
+                    ok = False
+                if ok:
+                    a["hit"] = True
+                    a["hit_ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    fired.append(a)
+            if fired:
+                self._save()
+                self.refresh()
+                msgs = "\n".join(
+                    f"{a['code']} 现价 {float(px):g} {a.get('op')} "
+                    f"目标 {float(a['price']):g}" for a in fired)
+                self.main.status_msg("🔔 价格提醒触发：" + msgs)
+                try:
+                    QtWidgets.QApplication.beep()
+                except Exception:
+                    pass
+                QtWidgets.QMessageBox.information(
+                    self, "价格提醒 🔔", msgs)
+
+        def on_res(self, res):
+            res = res or {}
+            self.check(res.get("full_code"),
+                       (res.get("quote") or {}).get("price"))
+            self.refresh()
+
+    def _pt_market(code):
+        s = (code or "").lower()
+        if s.startswith("crypto"):
+            return "crypto"
+        if s[:2] in ("hk", "us"):
+            return s[:2]
+        if s.startswith("fu"):
+            return "futures"
+        return "cn"
+
+    class PaperTradingPanel(QtWidgets.QWidget):
+        MARKETS = {"cn": "A股", "hk": "港股", "us": "美股",
+                   "futures": "期货", "crypto": "加密"}
+        DEFAULT_CAPITAL = 1_000_000.0
+
+        def __init__(self, main):
+            super().__init__()
+            self.main = main
+            self.path = _plugin_data_path("paper_trading.json")
+            self.data = {"accounts": {}}
+            self.last_px = {}
+            self._load()
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(4, 4, 4, 4)
+            head = QtWidgets.QHBoxLayout()
+            ttl = QtWidgets.QLabel("模拟交易")
+            ttl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            head.addWidget(ttl)
+            head.addStretch(1)
+            self.acc_lbl = QtWidgets.QLabel("")
+            self.acc_lbl.setStyleSheet(f"color:{C_AXIS};")
+            head.addWidget(self.acc_lbl)
+            lay.addLayout(head)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("数量"))
+            self.vol = QtWidgets.QLineEdit("100")
+            self.vol.setFixedWidth(80)
+            row.addWidget(self.vol)
+            for txt, frac in (("25%", 0.25), ("50%", 0.5), ("全仓", 0.98)):
+                b = QtWidgets.QPushButton(txt)
+                b.clicked.connect(lambda _=False, f=frac: self.quick_vol(f))
+                row.addWidget(b)
+            row.addStretch(1)
+            lay.addLayout(row)
+            brow = QtWidgets.QHBoxLayout()
+            bb = QtWidgets.QPushButton("买入")
+            bb.setStyleSheet(
+                f"background:{C_UP};color:#ffffff;font-weight:bold;")
+            bb.clicked.connect(lambda: self.trade("BUY"))
+            bs = QtWidgets.QPushButton("卖出")
+            bs.setStyleSheet(
+                f"background:{C_DOWN};color:#ffffff;font-weight:bold;")
+            bs.clicked.connect(lambda: self.trade("SELL"))
+            brow.addWidget(bb, 1)
+            brow.addWidget(bs, 1)
+            lay.addLayout(brow)
+            self.sum_lbl = QtWidgets.QLabel("")
+            self.sum_lbl.setWordWrap(True)
+            lay.addWidget(self.sum_lbl)
+            self.tbl = QtWidgets.QTableWidget(0, 5)
+            self.tbl.setHorizontalHeaderLabels(
+                ["持仓", "数量", "成本", "现价", "浮盈"])
+            self.tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl.verticalHeader().setVisible(False)
+            self.tbl.horizontalHeader().setStretchLastSection(True)
+            lay.addWidget(self.tbl, 1)
+            otl = QtWidgets.QLabel("最近委托")
+            otl.setStyleSheet(f"color:{C_AXIS};")
+            lay.addWidget(otl)
+            self.orders = QtWidgets.QPlainTextEdit()
+            self.orders.setReadOnly(True)
+            self.orders.setMaximumHeight(110)
+            lay.addWidget(self.orders)
+            foot = QtWidgets.QHBoxLayout()
+            bset = QtWidgets.QPushButton("本金/重置")
+            bset.clicked.connect(self.settings)
+            foot.addWidget(bset)
+            foot.addStretch(1)
+            fl = QtWidgets.QLabel("模拟撮合·按现价即时成交·含基础费率")
+            fl.setStyleSheet(f"color:{C_AXIS};font-size:10px;")
+            foot.addWidget(fl)
+            lay.addLayout(foot)
+            self.refresh()
+
+        def _load(self):
+            try:
+                import json
+                with open(self.path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and isinstance(d.get("accounts"), dict):
+                    self.data = d
+            except Exception:
+                pass
+
+        def _save(self):
+            try:
+                import json
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False)
+                os.replace(tmp, self.path)
+            except Exception:
+                pass
+
+        def _acc(self, market):
+            accs = self.data.setdefault("accounts", {})
+            if market not in accs:
+                accs[market] = {
+                    "capital": self.DEFAULT_CAPITAL,
+                    "cash": self.DEFAULT_CAPITAL,
+                    "positions": {}, "orders": [], "realized": 0.0}
+            return accs[market]
+
+        @staticmethod
+        def _fee(market, amount, side):
+            if market == "cn":
+                fee = max(5.0, amount * 0.00025)
+                if side == "SELL":
+                    fee += amount * 0.0005
+                return fee
+            return amount * 0.0002
+
+        def _cur(self):
+            res = self.main.current_res()
+            if not res:
+                return None, "", 0.0
+            code = res.get("full_code") or ""
+            q = res.get("quote") or {}
+            px = self.last_px.get(code) or q.get("price") or 0
+            try:
+                px = float(px)
+            except Exception:
+                px = 0.0
+            return res, code, px
+
+        def quick_vol(self, frac):
+            res, code, px = self._cur()
+            if not res or not code or not px:
+                return
+            acc = self._acc(_pt_market(code))
+            vol = acc["cash"] * frac / px
+            if _pt_market(code) == "cn":
+                vol = int(vol // 100) * 100
+            self.vol.setText(f"{vol:g}")
+
+        def trade(self, side):
+            res, code, px = self._cur()
+            if not res or not code:
+                QtWidgets.QMessageBox.information(
+                    self, "模拟交易", "请先分析一只股票")
+                return
+            if px <= 0:
+                QtWidgets.QMessageBox.warning(self, "模拟交易", "无有效现价")
+                return
+            try:
+                vol = float(self.vol.text().strip())
+            except Exception:
+                vol = 0
+            if vol <= 0:
+                QtWidgets.QMessageBox.warning(self, "模拟交易", "请输入数量")
+                return
+            mk = _pt_market(code)
+            acc = self._acc(mk)
+            pos = acc["positions"].get(code)
+            amt = px * vol
+            fee = self._fee(mk, amt, side)
+            if side == "BUY":
+                if amt + fee > acc["cash"]:
+                    QtWidgets.QMessageBox.warning(
+                        self, "模拟交易",
+                        f"现金不足：需 {amt + fee:,.0f}，"
+                        f"可用 {acc['cash']:,.0f}")
+                    return
+                acc["cash"] -= amt + fee
+                if pos:
+                    tv = pos["volume"] + vol
+                    pos["avg_cost"] = (pos["avg_cost"] * pos["volume"]
+                                       + amt + fee) / tv
+                    pos["volume"] = tv
+                else:
+                    name = (res.get("quote") or {}).get("name") or code
+                    acc["positions"][code] = {
+                        "name": name, "volume": vol,
+                        "avg_cost": (amt + fee) / vol}
+            else:
+                if not pos or pos["volume"] < vol:
+                    QtWidgets.QMessageBox.warning(
+                        self, "模拟交易", "持仓不足")
+                    return
+                pnl = (px - pos["avg_cost"]) * vol - fee
+                acc["cash"] += amt - fee
+                acc["realized"] = acc.get("realized", 0.0) + pnl
+                pos["volume"] -= vol
+                if pos["volume"] <= 1e-9:
+                    del acc["positions"][code]
+            acc["orders"].insert(0, {
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"), "code": code,
+                "side": side, "price": px, "volume": vol,
+                "fee": round(fee, 2)})
+            acc["orders"] = acc["orders"][:200]
+            self.last_px[code] = px
+            self._save()
+            self.refresh()
+            self.main.status_msg(
+                f"模拟{'买入' if side == 'BUY' else '卖出'} {code} "
+                f"{vol:g} @ {px:.2f}（{self.MARKETS[mk]}账户）")
+
+        def settings(self):
+            res, code, _px = self._cur()
+            mk = _pt_market(code) if code else "cn"
+            acc = self._acc(mk)
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle(f"{self.MARKETS[mk]}模拟账户")
+            lay = QtWidgets.QVBoxLayout(dlg)
+            lay.addWidget(QtWidgets.QLabel(
+                f"账户：{self.MARKETS[mk]}（分市场独立）"))
+            ed = QtWidgets.QLineEdit(f"{float(acc.get('capital') or 0):g}")
+            lay.addWidget(ed)
+            row = QtWidgets.QHBoxLayout()
+            b1 = QtWidgets.QPushButton("调整本金")
+            b2 = QtWidgets.QPushButton("重置账户")
+            row.addWidget(b1)
+            row.addWidget(b2)
+            lay.addLayout(row)
+
+            def apply(reset=False):
+                try:
+                    cap = float(ed.text().strip())
+                except Exception:
+                    return
+                if cap <= 0:
+                    return
+                if reset:
+                    self.data["accounts"][mk] = {
+                        "capital": cap, "cash": cap, "positions": {},
+                        "orders": [], "realized": 0.0}
+                else:
+                    diff = cap - acc["capital"]
+                    acc["capital"] = cap
+                    acc["cash"] += diff
+                self._save()
+                self.refresh()
+                dlg.accept()
+
+            b1.clicked.connect(lambda: apply(False))
+            b2.clicked.connect(lambda: apply(True))
+            dlg.exec()
+
+        def refresh(self):
+            res = self.main.current_res() or {}
+            code = res.get("full_code") or ""
+            mk = _pt_market(code) if code else "cn"
+            acc = self._acc(mk)
+            self.acc_lbl.setText(f"{self.MARKETS[mk]}账户")
+            mv = 0.0
+            poss = list(acc["positions"].items())
+            self.tbl.setRowCount(len(poss))
+            for i, (pc, pos) in enumerate(poss):
+                px = self.last_px.get(pc) or pos["avg_cost"]
+                pnl = (px - pos["avg_cost"]) * pos["volume"]
+                mv += px * pos["volume"]
+                vals = [pos.get("name") or pc,
+                        f"{float(pos['volume']):g}",
+                        f"{float(pos['avg_cost']):.2f}",
+                        f"{float(px):.2f}", f"{pnl:+,.0f}"]
+                col = C_UP if pnl >= 0 else C_DOWN
+                for j, v in enumerate(vals):
+                    item = QtWidgets.QTableWidgetItem(v)
+                    item.setForeground(QtGui.QColor(col))
+                    self.tbl.setItem(i, j, item)
+            equity = acc["cash"] + mv
+            cap = float(acc.get("capital") or 1)
+            self.sum_lbl.setText(
+                f"净值 {equity:,.0f}  现金 {acc['cash']:,.0f}\n"
+                f"已实现 {acc.get('realized', 0):+,.0f}  "
+                f"总收益 {(equity / cap - 1) * 100:+.2f}%")
+            self.orders.setPlainText("\n".join(
+                f"{o.get('ts','')[5:]} "
+                f"{'买' if o.get('side') == 'BUY' else '卖'} "
+                f"{o.get('code')} {float(o.get('volume') or 0):g}"
+                f"@{float(o.get('price') or 0):.2f}"
+                for o in (acc.get("orders") or [])[:30]))
+
+        def on_res(self, res):
+            code = (res or {}).get("full_code")
+            px = ((res or {}).get("quote") or {}).get("price")
+            if code and px:
+                self.last_px[code] = px
+            self.refresh()
+
+        def on_tick(self, code, quote):
+            if code and quote and quote.get("price"):
+                self.last_px[code] = quote["price"]
+            self.refresh()
+
+    class TradeLogPanel(QtWidgets.QWidget):
+        ACCOUNTS = (("live", "实盘"), ("sim", "模拟"))
+        MK_NAMES = {"cn": "A股", "hk": "港股", "us": "美股",
+                    "futures": "期货", "crypto": "加密"}
+
+        def __init__(self, main):
+            super().__init__()
+            self.main = main
+            self.rpath = _plugin_data_path("trade_records.json")
+            self.spath = _plugin_data_path("trade_settings.json")
+            self.records = []
+            self.settings = {
+                "commission": 0.00025, "min_commission": 5.0,
+                "stamp_tax": 0.001, "transfer_fee": 0.00001,
+                "slippage": 0.0, "capital_live": 0.0,
+                "capital_sim": 1000000.0, "view_mode": "live"}
+            self.last_price = {}
+            self._load()
+            lay = QtWidgets.QVBoxLayout(self)
+            lay.setContentsMargins(4, 4, 4, 4)
+            head = QtWidgets.QHBoxLayout()
+            ttl = QtWidgets.QLabel("交易记录")
+            ttl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            head.addWidget(ttl)
+            head.addStretch(1)
+            for txt, fn in (("添加记录", self.add_dialog),
+                            ("删除选中", self.delete_sel),
+                            ("本金", self.set_capital)):
+                b = QtWidgets.QPushButton(txt)
+                b.setStyleSheet("padding:2px 6px;font-size:11px;")
+                b.clicked.connect(fn)
+                head.addWidget(b)
+            lay.addLayout(head)
+            arow = QtWidgets.QHBoxLayout()
+            self.acc_lbl = QtWidgets.QLabel("账本：")
+            self.acc_lbl.setStyleSheet(f"color:{C_AXIS};")
+            arow.addWidget(self.acc_lbl)
+            self.acc_btns = {}
+            for key, lab in self.ACCOUNTS:
+                b = QtWidgets.QPushButton(lab)
+                b.setCheckable(True)
+                b.clicked.connect(lambda _=False, k=key:
+                                  self.switch_acc(k))
+                arow.addWidget(b)
+                self.acc_btns[key] = b
+            arow.addStretch(1)
+            lay.addLayout(arow)
+            self.pos_lbl = QtWidgets.QLabel("持仓：无")
+            self.pos_lbl.setWordWrap(True)
+            self.pos_lbl.setStyleSheet("font-size:11px;")
+            lay.addWidget(self.pos_lbl)
+            self.cap_lbl = QtWidgets.QLabel("")
+            self.cap_lbl.setWordWrap(True)
+            self.cap_lbl.setStyleSheet("font-size:11px;")
+            lay.addWidget(self.cap_lbl)
+            self.tbl = QtWidgets.QTableWidget(0, 8)
+            self.tbl.setHorizontalHeaderLabels(
+                ["日期", "代码", "名称", "类型", "价格", "数量", "费用", "盈亏"])
+            self.tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl.verticalHeader().setVisible(False)
+            self.tbl.horizontalHeader().setStretchLastSection(True)
+            lay.addWidget(self.tbl, 1)
+            self.sum_lbl = QtWidgets.QLabel("")
+            self.sum_lbl.setWordWrap(True)
+            self.sum_lbl.setStyleSheet("font-size:11px;")
+            lay.addWidget(self.sum_lbl)
+            self.refresh()
+
+        def _load(self):
+            try:
+                import json
+                if os.path.exists(self.rpath):
+                    with open(self.rpath, encoding="utf-8") as f:
+                        self.records = json.load(f) or []
+                for r in self.records:
+                    if not r.get("account"):
+                        r["account"] = "cn:live"
+                    elif ":" not in r["account"]:
+                        r["account"] = "cn:" + r["account"]
+            except Exception:
+                self.records = []
+            try:
+                import json
+                if os.path.exists(self.spath):
+                    with open(self.spath, encoding="utf-8") as f:
+                        self.settings.update(json.load(f) or {})
+            except Exception:
+                pass
+
+        def _save_records(self):
+            try:
+                import json
+                tmp = self.rpath + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.records, f, ensure_ascii=False)
+                os.replace(tmp, self.rpath)
+            except Exception:
+                pass
+
+        def _save_settings(self):
+            try:
+                import json
+                tmp = self.spath + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.settings, f, ensure_ascii=False)
+                os.replace(tmp, self.spath)
+            except Exception:
+                pass
+
+        def _cur_code(self):
+            res = self.main.current_res() or {}
+            return res.get("full_code") or ""
+
+        def _view_acc(self):
+            mk = _pt_market(self._cur_code())
+            what = self.settings.get("view_mode", "live")
+            if ":" in what:
+                mk2, mode = what.split(":", 1)
+                return f"{mk2}:{mode}"
+            return f"{mk}:{what}"
+
+        def _recs(self, acc):
+            out = [r for r in self.records if r.get("account") == acc]
+            return sorted(out, key=lambda r: str(r.get("date") or ""))
+
+        def _hold_pnl(self, acc):
+            out, hold = {}, {}
+            for rec in self._recs(acc):
+                code = rec.get("code", "")
+                vol = int(rec.get("volume", 0) or 0)
+                price = float(rec.get("price", 0) or 0)
+                fee = float(rec.get("fee", 0) or 0)
+                h = hold.setdefault(code, {"vol": 0, "cost": 0.0,
+                                            "name": rec.get("name", "")})
+                if rec.get("type") == "SELL":
+                    if h["vol"] > 0:
+                        avg = h["cost"] / h["vol"]
+                        q = min(vol, h["vol"])
+                        out[id(rec)] = (price - avg) * q - fee
+                        h["vol"] -= q
+                        h["cost"] -= avg * q
+                else:
+                    h["vol"] += vol
+                    h["cost"] += price * vol + fee
+            return hold, out
+
+        def _capital(self, acc):
+            _, mode = acc.split(":", 1)
+            mk = _pt_market(self._cur_code())
+            return float(self.settings.get(
+                f"cap_{mk}_{mode}",
+                self.settings.get("capital_live", 0.0) if mode == "live"
+                else self.settings.get("capital_sim", 1000000.0)) or 0.0)
+
+        def switch_acc(self, mode):
+            self.settings["view_mode"] = mode
+            self._save_settings()
+            self.refresh()
+
+        def refresh(self):
+            acc = self._view_acc()
+            mk, mode = acc.split(":", 1)
+            self.acc_lbl.setText(
+                f"账本（{self.MK_NAMES.get(mk, mk)}·"
+                f"{dict(self.ACCOUNTS).get(mode, '')}）：")
+            for k, b in self.acc_btns.items():
+                b.setChecked(k == mode)
+            recs = self._recs(acc)
+            hold, pnl_map = self._hold_pnl(acc)
+            win_c, loss_c = ((C_UP, C_DOWN) if mk == "cn"
+                             else (C_DOWN, C_UP))
+            self.tbl.setRowCount(len(recs))
+            for i, rec in enumerate(reversed(recs)):
+                pnl = pnl_map.get(id(rec))
+                vals = [str(rec.get("date", "")), str(rec.get("code", "")),
+                        str(rec.get("name", "")),
+                        "买" if rec.get("type") == "BUY" else "卖",
+                        str(rec.get("price", "")),
+                        str(rec.get("volume", "")),
+                        str(rec.get("fee", "")),
+                        "" if pnl is None else f"{pnl:+,.2f}"]
+                col = (win_c if pnl is not None and pnl > 0 else
+                       loss_c if pnl is not None and pnl < 0 else C_TITLE)
+                for j, v in enumerate(vals):
+                    item = QtWidgets.QTableWidgetItem(v)
+                    item.setForeground(QtGui.QColor(col))
+                    self.tbl.setItem(i, j, item)
+            # 持仓
+            items = []
+            tot_mv = tot_cost = 0.0
+            for code, p in sorted(hold.items()):
+                if p["vol"] <= 0:
+                    continue
+                avg = p["cost"] / p["vol"]
+                px = self.last_price.get(code) or 0.0
+                if px:
+                    mv = px * p["vol"]
+                    pnl = (px - avg) * p["vol"]
+                    items.append(
+                        f"{p['name'] or code}({code[-6:]}) {p['vol']}股 "
+                        f"成本{avg:.2f} 现价{px:.2f} {pnl:+.0f}元")
+                    tot_mv += mv
+                    tot_cost += avg * p["vol"]
+                else:
+                    items.append(
+                        f"{p['name'] or code}({code[-6:]}) {p['vol']}股 "
+                        f"成本{avg:.2f}")
+            if tot_cost:
+                items.append(
+                    f"— 合计市值{tot_mv:,.0f} 浮盈{tot_mv - tot_cost:+,.0f}")
+            self.pos_lbl.setText("持仓：" + (" | ".join(items) if items
+                                           else "无"))
+            cap = self._capital(acc)
+            cash = cap
+            for r in recs:
+                amt = float(r.get("price") or 0) * float(
+                    r.get("volume") or 0)
+                fee = float(r.get("fee") or 0)
+                cash += (-amt - fee) if r.get("type") == "BUY" else (amt - fee)
+            mv = sum((self.last_price.get(c)
+                      or (p["cost"] / p["vol"] if p["vol"] else 0)) * p["vol"]
+                     for c, p in hold.items() if p["vol"] > 0)
+            total = cash + mv
+            if cap <= 0:
+                self.cap_lbl.setText(
+                    f"{self.MK_NAMES.get(mk, mk)}·{dict(self.ACCOUNTS)[mode]}"
+                    "本金：未设置（点“本金”填写）")
+            else:
+                self.cap_lbl.setText(
+                    f"{self.MK_NAMES.get(mk, mk)}·{dict(self.ACCOUNTS)[mode]}"
+                    f" | 本金 ¥{cap:,.0f} | 现金 ¥{cash:,.0f} | "
+                    f"持仓市值 ¥{mv:,.0f} | 总资产 ¥{total:,.0f} "
+                    f"({total - cap:+,.0f}, {(total / cap - 1) * 100:+.2f}%)")
+            tot_buy = sum(float(r.get("volume") or 0) * float(
+                r.get("price") or 0) for r in recs
+                if r.get("type") == "BUY")
+            tot_sell = sum(float(r.get("volume") or 0) * float(
+                r.get("price") or 0) for r in recs
+                if r.get("type") == "SELL")
+            tot_fee = sum(float(r.get("fee") or 0) for r in recs)
+            realized = sum(pnl_map.values())
+            self.sum_lbl.setText(
+                f"累计买入：{tot_buy:.0f}元 | 累计卖出：{tot_sell:.0f}元 | "
+                f"累计费用：{tot_fee:.2f}元 | 已实现盈亏：{realized:+,.2f}元 | "
+                f"记录 {len(recs)} 笔")
+
+        def add_dialog(self):
+            res = self.main.current_res() or {}
+            code0 = res.get("full_code") or ""
+            name0 = (res.get("quote") or {}).get("name") or code0
+            px0 = (res.get("quote") or {}).get("price") or ""
+            acc = self._view_acc()
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle(
+                f"添加交易记录（{dict(self.ACCOUNTS).get(acc.split(':')[-1], '')}）")
+            f = QtWidgets.QFormLayout(dlg)
+            ed_date = QtWidgets.QLineEdit(time.strftime("%Y-%m-%d"))
+            ed_code = QtWidgets.QLineEdit(code0)
+            ed_name = QtWidgets.QLineEdit(name0)
+            cb_type = QtWidgets.QComboBox()
+            cb_type.addItems(["买入", "卖出"])
+            ed_price = QtWidgets.QLineEdit(str(px0))
+            ed_vol = QtWidgets.QLineEdit("100")
+            ed_fee = QtWidgets.QLineEdit("")
+            ed_fee.setPlaceholderText("留空=按费率自动计算")
+            for lab, w in (("日期", ed_date), ("代码", ed_code),
+                           ("名称", ed_name), ("类型", cb_type),
+                           ("价格", ed_price), ("数量", ed_vol),
+                           ("费用", ed_fee)):
+                f.addRow(lab, w)
+            row = QtWidgets.QHBoxLayout()
+            ok = QtWidgets.QPushButton("保存")
+            cancel = QtWidgets.QPushButton("取消")
+            row.addWidget(ok)
+            row.addWidget(cancel)
+            f.addRow(row)
+
+            def accept():
+                try:
+                    code = _sg().normalize_code(ed_code.text().strip())
+                except Exception:
+                    code = ed_code.text().strip()
+                if not code:
+                    return
+                try:
+                    price = float(ed_price.text().strip())
+                    vol = int(float(ed_vol.text().strip()))
+                except Exception:
+                    return
+                if price <= 0 or vol <= 0:
+                    return
+                typ = "BUY" if cb_type.currentIndex() == 0 else "SELL"
+                mk = _pt_market(code)
+                acc2 = f"{mk}:{acc.split(':', 1)[-1]}"
+                if typ == "SELL":
+                    hold, _ = self._hold_pnl(acc2)
+                    if hold.get(code, {}).get("vol", 0) < vol:
+                        QtWidgets.QMessageBox.warning(
+                            self, "交易记录", "卖出不可超持仓")
+                        return
+                if ed_fee.text().strip():
+                    try:
+                        fee = float(ed_fee.text().strip())
+                    except Exception:
+                        fee = 0.0
+                else:
+                    st = self.settings
+                    amount = price * vol
+                    fee = max(amount * float(st.get("commission", 0.00025)),
+                              float(st.get("min_commission", 5.0)))
+                    if typ == "SELL" and mk == "cn":
+                        fee += amount * float(st.get("stamp_tax", 0.001))
+                    if mk == "cn" and code.startswith("sh"):
+                        fee += amount * float(st.get("transfer_fee", 0.00001))
+                    fee += amount * float(st.get("slippage", 0.0) or 0.0)
+                    fee = round(fee, 2)
+                self.records.append({
+                    "date": ed_date.text().strip(),
+                    "code": code, "name": ed_name.text().strip(),
+                    "type": typ, "price": price, "volume": vol,
+                    "fee": fee, "account": acc2})
+                self._save_records()
+                self.refresh()
+                dlg.accept()
+
+            ok.clicked.connect(accept)
+            cancel.clicked.connect(dlg.reject)
+            dlg.exec()
+
+        def delete_sel(self):
+            ros = sorted({i.row() for i in self.tbl.selectedIndexes()},
+                         reverse=True)
+            acc = self._view_acc()
+            recs = list(reversed(self._recs(acc)))
+            hit = [recs[i] for i in ros if 0 <= i < len(recs)]
+            if not hit:
+                return
+            for rec in hit:
+                try:
+                    self.records.remove(rec)
+                except ValueError:
+                    pass
+            self._save_records()
+            self.refresh()
+
+        def set_capital(self):
+            acc = self._view_acc()
+            mk, mode = acc.split(":", 1)
+            cur = self._capital(acc)
+            val, ok = QtWidgets.QInputDialog.getDouble(
+                self, "本金", f"输入{self.MK_NAMES.get(mk, mk)}"
+                f"{dict(self.ACCOUNTS).get(mode, '')}账本总资产（元）",
+                cur, 0.0, 1e12, 2)
+            if not ok:
+                return
+            self.settings[f"cap_{mk}_{mode}"] = float(val)
+            self._save_settings()
+            self.refresh()
+
+        def on_res(self, res):
+            code = (res or {}).get("full_code")
+            px = ((res or {}).get("quote") or {}).get("price")
+            if code and px:
+                self.last_price[code] = px
+            self.refresh()
+
+        def on_tick(self, code, quote):
+            if code and quote and quote.get("price"):
+                self.last_price[code] = quote["price"]
+            self.refresh()
+
     # ---------------- 右侧栏面板 ----------------
     class PredictionPanel(QtWidgets.QWidget):
         def __init__(self, parent=None):
@@ -2564,8 +4660,22 @@ if QT_AVAILABLE:
             lay = QtWidgets.QVBoxLayout(self)
             lay.setContentsMargins(0, 0, 0, 0)
             self.tb = QtWidgets.QTextBrowser()
+            self.tb.setOpenExternalLinks(False)
+            self.tb.setStyleSheet(
+                f"QTextBrowser{{background:{C_PANEL};color:{C_TITLE};"
+                f"border:0;padding:2px;}}")
             lay.addWidget(self.tb)
-            self.tb.setHtml("<p style='color:#7f8ea1'>分析一只股票后显示预测参考</p>")
+            self.tb.setHtml(
+                f"<p style='color:{C_AXIS}'>分析一只股票后显示预测参考</p>")
+
+        @staticmethod
+        def _fn(v, d=2):
+            try:
+                if v is None:
+                    return "-"
+                return f"{float(v):.{d}f}"
+            except Exception:
+                return "-"
 
         def set_res(self, res):
             if not res:
@@ -2573,66 +4683,337 @@ if QT_AVAILABLE:
             try:
                 sg = _sg()
                 q = res.get("quote") or {}
-                st = res.get("strategy") or {}
+                st = res.get("strategy")
                 tp = res.get("t_pred") or {}
                 pred = res.get("pred") or {}
+                ind = res.get("ind") or {}
                 L = []
-                L.append(f"<h3 style='color:#ffd34d'>■ 当前策略</h3>"
-                         f"<p>{st.get('label') or '多维评分·稳健(默认·未消融)'}</p>")
-                L.append(f"<h4>■ {res.get('t_pred_label', '今日(T)收盘预测')}</h4>")
+
+                def p(txt, color=None, bold=False):
+                    col = color or C_TITLE
+                    b = "font-weight:bold;" if bold else ""
+                    L.append(f"<div style='color:{col};{b}'>"
+                             f"{_html.escape(str(txt))}</div>")
+
+                def h(txt, color=None):
+                    col = color or C_ACCENT
+                    L.append(
+                        f"<div style='color:{col};font-weight:bold;"
+                        f"margin-top:5px;'>{_html.escape(str(txt))}</div>")
+
+                def tag(txt, color):
+                    p(txt, color)
+
+                # 当前策略
+                if st:
+                    h("■ 当前策略: " + str(st.get("label") or "?"))
+                else:
+                    h("■ 当前策略: 多维评分·稳健(默认·未消融)")
+                    p("  (工具→重选策略 可运行多算法消融回测)", C_AXIS)
+                h("■ " + str(res.get("t_pred_label", "今日(T)收盘预测"))
+                  + "  [锚定" + str(res.get("anchor", "今开")) + "]")
                 cl = tp.get("cl") or {}
+                hi = tp.get("hi") or {}
+                lo = tp.get("lo") or {}
                 for pp in (10, 50, 90):
-                    if pp in cl:
-                        L.append(f"<p>P{pp}: 收 {cl[pp]:.2f}  "
-                                 f"高 {tp.get('hi', {}).get(pp, '-')}  "
-                                 f"低 {tp.get('lo', {}).get(pp, '-')}</p>")
-                L.append(f"<p>上行概率 {float(tp.get('up_prob') or 0)*100:.0f}%  "
-                         f"样本 {res.get('src_n', '-')}/{len(res.get('samples') or [])}</p>")
-                L.append(f"<p>大盘 {res.get('idx_chg_today')} · "
-                         f"量比 {res.get('vr_now')} · 板块 "
-                         f"{res.get('sector_name') or '-'} "
-                         f"{res.get('sector_chg_today')}</p>")
-                L.append(f"<h4>■ {res.get('next_label', '次日(T+1)')}预测</h4>")
-                if pred:
-                    L.append(f"<p>开 {pred.get('open')} 高 {pred.get('high')} "
-                             f"低 {pred.get('low')} 收 {pred.get('close')}</p>")
-                multi = res.get("multi_pred") or []
-                if multi:
-                    L.append("<h4>■ 多日预测</h4><table border=1 cellspacing=0 "
-                             "cellpadding=2 style='border-color:#26384d'>"
-                             "<tr><th>周期</th><th>收</th><th>高</th><th>低</th>"
-                             "<th>上行%</th></tr>")
-                    for mp in multi:
-                        L.append(
-                            f"<tr><td>{mp.get('label')}</td>"
-                            f"<td>{mp.get('price_cl')}</td>"
-                            f"<td>{mp.get('price_hi')}</td>"
-                            f"<td>{mp.get('price_lo')}</td>"
-                            f"<td>{float(mp.get('up_prob') or 0)*100:.0f}</td></tr>")
-                    L.append("</table>")
+                    try:
+                        p(f"  P{pp}: 收{float(cl[pp]):.2f}  "
+                          f"高{float(hi[pp]):.2f} 低{float(lo[pp]):.2f}")
+                    except Exception:
+                        p(f"  P{pp}: 收- 高- 低-")
+                prob_txt = ""
+                try:
+                    prob_txt = getattr(sg, "_up_prob_tag", lambda _t: "")(tp) \
+                        if callable(getattr(sg, "_up_prob_tag", None)) else ""
+                except Exception:
+                    prob_txt = ""
+                p(f"  上行概率 {float(tp.get('up_prob') or 0)*100:.0f}%"
+                  f"{prob_txt}  样本 {res.get('src_n', '-')}/"
+                  f"{len(res.get('samples') or [])}")
+
+                # T+5 累计预测
+                t5 = res.get("t5_pred")
+                if t5:
+                    c5 = t5.get("cl") or {}
+                    try:
+                        tag(f"  T+5: P50 {float(c5[50]):.2f}  区间 "
+                            f"{float(c5[25]):.2f}~{float(c5[75]):.2f}  上行"
+                            f"{float(t5.get('up_prob') or 0)*100:.0f}%"
+                            + ("(analog)" if tp.get("prob_source") else ""),
+                            C_PRED)
+                    except Exception:
+                        pass
+
+                # 置信度
+                confidence = tp.get("confidence")
+                if confidence:
+                    try:
+                        sc = float(confidence.get("score") or 0)
+                        med = float(getattr(getattr(sg, "CFG", None),
+                                            "MEDIUM_CONFIDENCE_SCORE", 0.7))
+                        low = float(getattr(getattr(sg, "CFG", None),
+                                            "LOW_CONFIDENCE_SCORE", 0.5))
+                        ccol = C_UP if sc >= med else (
+                            C_ACCENT if sc >= low else C_DOWN)
+                    except Exception:
+                        ccol = C_AXIS
+                    tag(f"  预测置信度: {confidence.get('level', '-')}"
+                        f"(评分{self._fn(confidence.get('score'))})  "
+                        f"样本{confidence.get('total_samples', 0)}只  "
+                        f"层级{confidence.get('active_levels', 0)}/3", ccol)
+                else:
+                    p("  预测置信度: 未启用", C_AXIS)
+
+                idx_v = res.get("idx_chg_today")
+                vr_v = res.get("vr_now")
+                idx_txt = (f"{float(idx_v):+.2f}%"
+                           if idx_v is not None else "未知")
+                vr_txt = (f"{float(vr_v):.2f}"
+                          f"({res.get('cur_regime') or '-'})"
+                          if vr_v is not None else "-")
+                p(f"  大盘 {idx_txt} | 量能 {vr_txt}")
+                if res.get("sector_name"):
+                    sec_v = res.get("sector_chg_today")
+                    sec_txt = (f"{float(sec_v):+.2f}%"
+                               if sec_v is not None else "-")
+                    p(f"  板块 {res['sector_name']} {sec_txt}")
+                an = res.get("analog")
+                if an and an.get("trigger"):
+                    ac = {"BUY": C_UP, "SELL": C_DOWN}.get(
+                        an.get("verdict"), C_ACCENT)
+                    tag(f"  异动相似({an.get('event_date')}·第"
+                        f"{an.get('elapsed')}日): {an.get('verdict')} "
+                        f"n={an.get('n', 0)}"
+                        + (f" {an.get('advice')}" if an.get("advice") else ""),
+                        ac)
+                if res.get("filter_note"):
+                    p(f"  筛选: {res['filter_note']}", C_AXIS)
+                lv = res.get("levels") or []
+                if len(lv) > 1:
+                    p("  分层上行概率: " + " | ".join(
+                        f"{x.get('label')}"
+                        f"{float(x.get('up_prob') or 0)*100:.0f}%"
+                        f"(n={x.get('n')})" for x in lv), C_AXIS)
+                if res.get("pool_note"):
+                    p(f"  {res['pool_note']}", C_AXIS)
+                if res.get("has_live") and res.get("clamped"):
+                    p(f"  [实时修正] 盘中已实现 高"
+                      f"{self._fn(res.get('live_high'))} "
+                      f"低{self._fn(res.get('live_low'))}", C_PRED)
+
+                h("■ " + str(res.get("next_label", "次日(T+1)")) + "预测")
+                p(f"  开{self._fn(pred.get('open'))}  "
+                  f"收{self._fn(pred.get('close'))}")
+                p(f"  高{self._fn(pred.get('high'))}  "
+                  f"低{self._fn(pred.get('low'))}")
+
+                # 筹码参考
                 cp = res.get("chips")
                 if cp:
-                    L.append(f"<h4>■ 筹码参考</h4><p>平均成本 {cp.get('avg_cost')} "
-                             f"获利盘 {float(cp.get('profit') or 0)*100:.0f}% "
-                             f"90%区间 {cp.get('p5')}~{cp.get('p95')}</p>")
+                    h("■ 筹码参考")
+                    p(f"  平均成本 {self._fn(cp.get('avg_cost'))} | "
+                      f"现价 {self._fn(cp.get('cur'))}")
+                    prof = float(cp.get("profit") or 0)
+                    ctag = ("获利盘沉重·获利抛压大" if prof > 0.7 else
+                            "获利盘稀少·套牢盘为主" if prof < 0.3 else
+                            "筹码较均衡")
+                    p(f"  获利盘 {prof*100:.0f}%（{ctag}）")
+                    if cp.get("p5") and cp.get("p95"):
+                        p(f"  90%筹码区间 {self._fn(cp.get('p5'))} ~ "
+                          f"{self._fn(cp.get('p95'))}")
+                    lv_txt = []
+                    if cp.get("sup"):
+                        lv_txt.append(f"支撑 {self._fn(cp.get('sup'))}")
+                    if cp.get("res"):
+                        lv_txt.append(f"压力 {self._fn(cp.get('res'))}")
+                    if lv_txt:
+                        p("  " + " | ".join(lv_txt))
+
+                # 布林带
+                def _last(arr):
+                    try:
+                        return next((x for x in reversed(arr or [])
+                                     if x is not None), None)
+                    except Exception:
+                        return None
+
+                bl_up = _last(ind.get("boll_up"))
+                bl_mid = _last(ind.get("boll_mid"))
+                bl_low = _last(ind.get("boll_low"))
+                if None not in (bl_up, bl_mid, bl_low):
+                    try:
+                        bn = sg.INDP("BOLL_N")
+                        bk = float(sg.INDP("BOLL_K"))
+                    except Exception:
+                        bn, bk = 20, 2.0
+                    h(f"■ 布林带({bn},{bk:g})")
+                    p(f"  上轨 {float(bl_up):.2f} | 中轨 {float(bl_mid):.2f} | "
+                      f"下轨 {float(bl_low):.2f}")
+                    cur_px = float(q.get("price") or 0)
+                    pos = ("上轨上方·超买" if cur_px > float(bl_up) else
+                           "下轨下方·超卖" if cur_px < float(bl_low) else
+                           "带内")
+                    p(f"  现价 {cur_px:.2f} 位于{pos}")
+
+                # ADX/DMI
+                adx = _last(ind.get("adx"))
+                pdi = _last(ind.get("pdi"))
+                mdi = _last(ind.get("mdi"))
+                if None not in (adx, pdi, mdi):
+                    try:
+                        an_n = sg.INDP("ADX_N")
+                        adx_th = float(sg.INDP("ADX_TH"))
+                    except Exception:
+                        an_n, adx_th = 14, 20.0
+                    h(f"■ ADX/DMI({an_n})")
+                    status = ("（强趋势）" if float(adx) >= 25 else
+                              "（趋势形成）" if float(adx) >= adx_th else
+                              "（无趋势·震荡）")
+                    p(f"  ADX {float(adx):.0f}{status} | +DI "
+                      f"{float(pdi):.0f} vs -DI {float(mdi):.0f}"
+                      + (" 多头占优" if float(pdi) > float(mdi)
+                         else " 空头占优"))
+
+                # 综合评估(买卖点)
                 act = res.get("action")
                 if act:
-                    L.append(f"<h4>■ 综合评估 {act.get('score', 0):+d} "
-                             f"{act.get('verdict', '')}</h4><p>"
-                             + "<br>".join(f"[{'信号'}] {a} {n}"
-                                           for a, sc, n in (act.get("items") or []))
-                             + "</p>")
-                sigs = res.get("signals") or []
-                if sigs:
-                    L.append("<h4>■ 最近买卖信号</h4>")
-                    for item in sigs[-8:]:
+                    h("■ 综合评估(买卖点)")
+                    if act.get("band_note"):
+                        p("  ◆ " + str(act["band_note"]), C_AXIS)
+                    for lab, sc, note in act.get("items") or []:
+                        mark = "+" if sc > 0 else ("-" if sc < 0 else "·")
+                        col = C_UP if sc > 0 else (C_DOWN if sc < 0 else C_AXIS)
+                        p(f"  [{mark}] {lab} {note}", col)
+                    try:
+                        score = int(act.get("score", 0))
+                    except Exception:
+                        score = 0
+                    tag(f"  合计 {score:+d} → {act.get('verdict', '')}",
+                        C_ACCENT)
+
+                # 多日预测
+                multi = res.get("multi_pred")
+                if multi:
+                    h("■ 多日预测趋势"
+                      + ("（T+1上行概率取sm701，其余analog）"
+                         if tp.get("prob_source") else ""))
+                    p("  （最高/最低=1..N日路径累计 P75/P25，非单日振幅）",
+                      C_AXIS)
+                    rows_html = []
+                    for mp in multi:
                         try:
-                            _, day, typ, txt = item
-                            col = C_UP if typ == "BUY" else C_DOWN
-                            L.append(f"<p style='color:{col}'>"
-                                     f"{day} [{typ}] {txt}</p>")
+                            rows_html.append(
+                                "<tr>"
+                                f"<td>{_html.escape(str(mp.get('label','')))}</td>"
+                                f"<td align='right'>{float(mp.get('price_cl')):.2f}</td>"
+                                f"<td align='right'>{float(mp.get('price_hi')):.2f}</td>"
+                                f"<td align='right'>{float(mp.get('price_lo')):.2f}</td>"
+                                f"<td align='right'>{float(mp.get('up_prob') or 0)*100:.0f}%</td>"
+                                f"<td align='right'>{float(mp.get('cum_cl') or 0)*100:+.1f}%</td>"
+                                "</tr>")
                         except Exception:
                             continue
+                    if rows_html:
+                        L.append(
+                            "<table width='100%' cellspacing='0' "
+                            "cellpadding='1' style='border-collapse:collapse;"
+                            "font-size:11px;'>"
+                            "<tr style='color:" + C_ACCENT + "'>"
+                            "<th align='left'>周期</th><th align='right'>收盘</th>"
+                            "<th align='right'>最高</th><th align='right'>最低</th>"
+                            "<th align='right'>上行%</th><th align='right'>累计涨跌</th>"
+                            "</tr>" + "".join(rows_html) + "</table>")
+
+                # 相似历史参考日期
+                samples = res.get("samples") or []
+                h("■ 相似历史参考日期")
+                try:
+                    ww = sg.W_WINDOW
+                except Exception:
+                    ww = getattr(sg, "W_WINDOW", "-")
+                try:
+                    topk = sg.TOPK
+                    ctop = getattr(getattr(sg, "CFG", None),
+                                   "CANDIDATE_TOPK", "-")
+                except Exception:
+                    topk, ctop = "-", "-"
+                p(f"(近{ww}日形态匹配 候选{ctop}→筛选{topk})", C_AXIS)
+                if samples:
+                    srows = []
+                    gap_today = res.get("gap_today") or 0
+                    for smp in samples:
+                        try:
+                            n1_cl = smp.get("n1_cl")
+                            chg1 = (float(n1_cl) * 100
+                                    if n1_cl is not None else 0.0)
+                            n1_date = smp.get("n1_date", "N/A")
+                            mark = ("*" if abs((smp.get("gap") or 0) * 100
+                                               - gap_today) <= 1.0 else "")
+                            weight = float(smp.get("weight", 1.0))
+                            sim = float(smp.get("similarity_score", 0))
+                            col = C_UP if chg1 >= 0 else C_DOWN
+                            srows.append(
+                                "<tr>"
+                                f"<td>{_html.escape(str(smp.get('t_date','')))}</td>"
+                                f"<td>{_html.escape(str(n1_date))}</td>"
+                                f"<td align='right' style='color:{col}'>"
+                                f"{chg1:+.1f}% {mark}</td>"
+                                f"<td align='right'>{weight:.2f}</td>"
+                                f"<td align='right'>{sim:.2f}</td></tr>")
+                        except Exception:
+                            continue
+                    L.append(
+                        "<table width='100%' cellspacing='0' cellpadding='1' "
+                        "style='border-collapse:collapse;font-size:10px;'>"
+                        "<tr style='color:" + C_ACCENT + "'>"
+                        "<th align='left'>T日</th><th align='left'>T+1日</th>"
+                        "<th align='right'>次日涨跌</th><th align='right'>权重</th>"
+                        "<th align='right'>相似度</th></tr>"
+                        + "".join(srows) + "</table>")
+                p("* = 开盘缺口与今日接近  | 权重基于相似度/时间/质量  | "
+                  "相似度越低越相似", C_AXIS)
+
+                L.append("<hr style='border:0;border-top:1px solid "
+                         + C_AXIS + ";'>" if False else
+                         f"<div style='color:{C_AXIS}'>────────────"
+                         "──────────</div>")
+                h("■ 最近买卖信号")
+                sigs = res.get("signals") or []
+                if not sigs:
+                    p("  近期无", C_AXIS)
+                for item in list(reversed(sigs[-6:])):
+                    try:
+                        _, day, typ, txt = item
+                        col = C_UP if typ == "BUY" else C_DOWN
+                        tag(f"  {day} [{'买' if typ == 'BUY' else '卖'}] "
+                            f"{txt}", col)
+                    except Exception:
+                        continue
+                bt = res.get("bt_stats")
+                if bt:
+                    h("■ 回测统计（样本内全部信号）")
+                    p(f"  总交易 {bt.get('trades', '-')} 笔 | 已平仓 "
+                      f"{bt.get('closed', '-')} 笔 | 盈利 {bt.get('wins', '-')} 笔")
+                    if bt.get("winrate") is not None:
+                        p(f"  胜率 {float(bt.get('winrate') or 0)*100:.1f}% | "
+                          f"区间收益 {float(bt.get('total') or 0)*100:+.1f}%"
+                          f" | 年化收益 {float(bt.get('ann') or 0)*100:+.1f}%"
+                          f" | 最大回撤 {float(bt.get('mdd') or 0)*100:.1f}%")
+                    if bt.get("floating") is not None:
+                        p(f"  未平仓浮盈 "
+                          f"{float(bt.get('floating') or 0)*100:+.1f}%")
+                p("提示：前复权价统计推断，", C_AXIS)
+                p("仅供参考，不构成投资建议", C_AXIS)
+                ai_txt = str(getattr(self, "ai_text", "") or "")
+                if not ai_txt:
+                    try:
+                        ai_txt = str(getattr(self.main, "ai_text", "") or "")
+                    except Exception:
+                        ai_txt = ""
+                if ai_txt:
+                    L.append("<hr>")
+                    h("■ AI 分析", C_ACCENT)
+                    p(ai_txt)
                 self.tb.setHtml("".join(L))
             except Exception as e:
                 self.tb.setPlainText(f"预测参考渲染失败: {e}")
@@ -2642,51 +5023,212 @@ if QT_AVAILABLE:
         def __init__(self, main):
             super().__init__()
             self.main = main
+            self.busy = False
+            self.zt_busy = False
+            self.zt_ts = 0.0
+            self.zt_data = None
+            self.ob_code = ""
             lay = QtWidgets.QVBoxLayout(self)
             lay.setContentsMargins(2, 2, 2, 2)
             top = QtWidgets.QHBoxLayout()
-            self.tb = QtWidgets.QTextBrowser()
-            b = QtWidgets.QPushButton("刷新")
-            b.clicked.connect(self.refresh)
             top.addWidget(QtWidgets.QLabel("盘口五档"))
             top.addStretch(1)
+            b = QtWidgets.QPushButton("刷新")
+            b.clicked.connect(lambda: self.refresh(force=True))
             top.addWidget(b)
             lay.addLayout(top)
-            lay.addWidget(self.tb, 1)
-            self.busy = False
+            self.tb = QtWidgets.QTextBrowser()
+            self.tb.setOpenExternalLinks(False)
+            self.tb.setMaximumHeight(260)
+            lay.addWidget(self.tb)
+            zh = QtWidgets.QHBoxLayout()
+            zh.addWidget(QtWidgets.QLabel("涨跌停"))
+            zh.addStretch(1)
+            self.zt_info = QtWidgets.QLabel("60s刷新")
+            self.zt_info.setStyleSheet(f"color:{C_AXIS};")
+            zh.addWidget(self.zt_info)
+            lay.addLayout(zh)
+            self.zt_tb = QtWidgets.QTextBrowser()
+            self.zt_tb.setOpenExternalLinks(False)
+            self.zt_tb.anchorClicked.connect(
+                lambda url: self.main.open_code(url.toString()))
+            lay.addWidget(self.zt_tb, 1)
+            self.tb.setPlainText("盘口\n加载中...")
+            self.zt_tb.setPlainText("涨跌停\n加载中...")
 
-        def refresh(self):
-            if self.busy:
+        def refresh(self, force=False):
+            if not self.busy:
+                p = self.main.current_pane()
+                full = ""
+                if p and p.code:
+                    full = p.code
+                else:
+                    res = self.main.current_res() or {}
+                    full = res.get("full_code") or ""
+                if full:
+                    try:
+                        full = _sg().normalize_code(full)
+                    except Exception:
+                        pass
+                    if full != self.ob_code:
+                        self.ob_code = full
+                    self.busy = True
+                    code = full
+
+                    def work(prog):
+                        return _sg().fetch_order_book(code)
+
+                    w = Worker(work)
+                    w.result.connect(lambda d, c=code: self._done(c, d))
+                    w.error.connect(lambda e: self.tb.setPlainText(
+                        "盘口\n获取失败（收盘后显示最近缓存）\n"
+                        + str(e)[:100]))
+                    w.finished.connect(lambda: setattr(self, "busy", False))
+                    self.main._keep_worker(w)
+                    w.start()
+            # 涨跌停列表（仅 A 股，60s TTL）
+            mk = getattr(self.main, "_market_key", "cn")
+            if mk != "cn":
+                self.zt_data = None
+                self.zt_tb.setPlainText("涨跌停\n仅支持 A 股")
                 return
-            p = self.main.current_pane()
-            if not p or not p.code:
-                self.tb.setPlainText("先分析一只股票")
-                return
-            self.busy = True
+            now = time.time()
+            if not self.zt_busy and (force or now - self.zt_ts >= 60):
+                self.zt_busy = True
+                self.zt_ts = now
+                w = Worker(lambda prog: _sg().fetch_limit_stocks(30))
+                w.result.connect(self._zt_done)
+                w.error.connect(lambda e: (
+                    self._zt_show("涨跌停\n获取失败（60s后重试）\n"
+                                  + str(e)[:60])
+                    if self.zt_data is None else None))
+                w.finished.connect(lambda: setattr(self, "zt_busy", False))
+                self.main._keep_worker(w)
+                w.start()
 
-            def work(prog):
-                return _sg().fetch_order_book(p.code)
+        def _zt_show(self, txt):
+            self.zt_tb.setPlainText(txt)
 
-            w = Worker(work)
-            w.result.connect(self._done)
-            w.error.connect(lambda e: self.tb.setPlainText("盘口失败: " + e))
-            w.finished.connect(lambda: setattr(self, "busy", False))
-            self.main._keep_worker(w)
-            w.start()
+        def _zt_done(self, d):
+            if d:
+                self.zt_data = d
+                try:
+                    sg = _sg()
+                    approx = "≥" if d.get("approx") else ""
+                    qd = str(d.get("qdate") or "")
+                    day = (f"{qd[4:6]}-{qd[6:8]}"
+                           if len(qd) >= 8 and qd != time.strftime("%Y%m%d")
+                           else "")
+                    self.zt_info.setText(
+                        "60s刷新" + (f"  {day}" if day else "")
+                        + (" 缓存" if d.get("stale") else ""))
+                    L = [
+                        f"<span style='color:{C_TITLE};font-weight:bold'>"
+                        f"【涨跌停】</span> 涨停 "
+                        f"<span style='color:{C_UP}'>{approx}"
+                        f"{d.get('n_up') or 0}</span> 跌停 "
+                        f"<span style='color:{C_DOWN}'>{approx}"
+                        f"{d.get('n_down') or 0}</span>"]
+                    for direction, mark, color in (
+                            ("up", "▲", C_UP), ("down", "▼", C_DOWN)):
+                        rows = d.get(direction) or []
+                        if not rows:
+                            L.append(f"<span style='color:{C_AXIS}'>"
+                                     f"{mark} 无</span>")
+                            continue
+                        for it in rows:
+                            full = str(it.get("code") or "")
+                            name = _html.escape(str(it.get("name") or full))
+                            try:
+                                pct = float(it.get("pct") or 0.0)
+                            except Exception:
+                                pct = 0.0
+                            extra = ""
+                            boards = it.get("boards")
+                            if direction == "up" and isinstance(
+                                    boards, int) and boards > 1:
+                                extra = (f" <span style='color:{C_AXIS}'>"
+                                         f"{boards}板</span>")
+                            L.append(
+                                f"<span style='color:{color}'>{mark} "
+                                f"<a href='{_html.escape(full)}' "
+                                f"style='color:{color};text-decoration:none'>"
+                                f"{name}</a> {pct:+.1f}%</span>{extra}")
+                    L.append(f"<span style='color:{C_AXIS}'>"
+                             "前30只 · 点名称 → 分析</span>")
+                    self.zt_tb.setHtml("<br>".join(L))
+                except Exception as e:
+                    self.zt_tb.setPlainText("涨跌停渲染失败: " + str(e))
 
-        def _done(self, d):
+        def _done(self, code, d):
             if not d:
-                self.tb.setPlainText("无盘口数据")
+                self.tb.setPlainText("盘口\n无数据")
                 return
-            L = [f"{d.get('name','')} {d.get('code','')}  现价 {d.get('price','-')}",
-                 f"昨收 {d.get('prev_close','-')} 今开 {d.get('open','-')} "
-                 f"阶段 {d.get('phase','')}", "卖盘:"]
-            for p, v in reversed(d.get("asks") or []):
-                L.append(f"  卖 {p}  {v}")
-            L.append("买盘:")
-            for p, v in d.get("bids") or []:
-                L.append(f"  买 {p}  {v}")
-            self.tb.setPlainText("\n".join(L))
+            if d.get("code") and d.get("code") != code:
+                return
+            sg = _sg()
+            name = d.get("name") or ""
+            c = d.get("code") or ""
+            price = float(d.get("price") or 0.0)
+            prev = float(d.get("prev_close") or 0.0)
+            pct = (price / prev - 1) * 100 if prev else 0.0
+            arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "—")
+            pcol = C_UP if pct >= 0 else C_DOWN
+            try:
+                mk = sg._market_of(c)
+            except Exception:
+                mk = "cn"
+            L = [f"<span style='color:{C_TITLE};font-weight:bold'>"
+                 f"【盘口 {_html.escape(name)} {_html.escape(c)}】</span>",
+                 f"{_html.escape(str(d.get('phase') or '-'))}  "
+                 f"{_html.escape(str(d.get('time') or ''))}",
+                 f"现价 {price:.2f}  <span style='color:{pcol}'>"
+                 f"{arrow}{pct:+.2f}%</span>",
+                 f"昨收 {prev:.2f}  今开 {float(d.get('open') or 0):.2f}"]
+            if d.get("auction"):
+                L.append(f"<span style='color:{C_ACCENT};font-weight:bold'>"
+                         f"集合竞价 参考 {price:.2f}  匹配 "
+                         f"{float(d.get('vol') or 0):.0f}手</span>")
+            elif mk == "cn":
+                L.append(f"开盘竞价 {float(d.get('open') or 0):.2f}  "
+                         f"总量 {float(d.get('vol') or 0):.0f}手")
+            elif d.get("vol"):
+                L.append(f"总量 {float(d.get('vol') or 0):.0f}"
+                         f"{_html.escape(str(d.get('unit') or ''))}  "
+                         f"源 {_html.escape(str(d.get('src') or ''))}")
+            L.append("-" * 18)
+            asks = list(d.get("asks") or [])
+            bids = list(d.get("bids") or [])
+            if not asks and not bids:
+                L.append("（休市/该源无盘口档位）" if mk != "cn"
+                         else "（指数/该标的无五档盘口）")
+            for i in range(len(asks) - 1, -1, -1):
+                p_, v_ = asks[i]
+                L.append(f"卖{i + 1} {float(p_):>8.2f} {float(v_):>8.0f}")
+            L.append("─" * 18)
+            for i, (p_, v_) in enumerate(bids):
+                L.append(f"买{i + 1} {float(p_):>8.2f} {float(v_):>8.0f}")
+            L.append("-" * 18)
+            L.append(f"委比 {float(d.get('wei_bi') or 0):+.1f}%  "
+                     f"买{float(d.get('bid_vol') or 0):.0f}/"
+                     f"卖{float(d.get('ask_vol') or 0):.0f}")
+            html_lines = []
+            for line in L:
+                if line.startswith("【") or line.startswith("盘口"):
+                    col = C_TITLE
+                elif line.startswith("买"):
+                    col = C_UP
+                elif line.startswith("卖"):
+                    col = C_DOWN
+                elif line.startswith("委比"):
+                    col = C_UP if "+" in line else C_DOWN
+                elif "集合竞价" in line or "竞价撮合" in line:
+                    col = C_ACCENT
+                else:
+                    col = C_AXIS
+                html_lines.append(
+                    f"<span style='color:{col}'>{_html.escape(line)}</span>")
+            self.tb.setHtml("<br>".join(html_lines))
 
 
     class DataTablePanel(QtWidgets.QWidget):
@@ -2697,39 +5239,140 @@ if QT_AVAILABLE:
             self.tbl = QtWidgets.QTableWidget(0, 7)
             self.tbl.setHorizontalHeaderLabels(
                 ["日期", "开", "高", "低", "收", "涨跌%", "量"])
-            lay.addWidget(self.tbl)
+            self.tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl.verticalHeader().setVisible(False)
+            self.tbl.horizontalHeader().setStretchLastSection(True)
+            lay.addWidget(self.tbl, 1)
+            self.foot = QtWidgets.QLabel(
+                "当前视野K线（最新在前；缩放/平移/刷新同步）")
+            self.foot.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            lay.addWidget(self.foot)
 
         def set_view(self, res, view):
             self.tbl.setRowCount(0)
             if not res or not view:
                 return
+            sg = _sg()
+            fmt_vol = getattr(sg, "fmt_vol_cn", lambda v: f"{v:.0f}")
             bars = view.get("bars") or []
             rows = res.get("disp_rows") or []
-            n_real = int(view.get("n_real") or len(bars))
             off = int(view.get("off") or 0)
-            show = list(reversed(bars[:n_real]))[:150]
+            show = []
+            for i in range(len(bars) - 1, max(-1, len(bars) - 151), -1):
+                b = bars[i]
+                dt = str(b.get("date") or "")
+                if not dt or dt.endswith("预测"):
+                    continue
+                show.append((i, b))
             self.tbl.setRowCount(len(show))
-            for i, b in enumerate(show):
-                gi = off + (n_real - 1 - i)
+            for r_i, (i, b) in enumerate(show):
+                dt = str(b.get("date") or "")
+                gi = off + i
                 pc = rows[gi - 1]["close"] if 0 < gi <= len(rows) else None
                 try:
-                    chg = (float(b["close"]) / pc - 1) * 100 if pc else 0.0
+                    chg = (float(b["close"]) / float(pc) - 1) * 100 \
+                        if pc else 0.0
                 except Exception:
                     chg = 0.0
-                dt = str(b.get("date") or "")[5:10]
-                vals = [dt,
-                        f"{float(b.get('open') or 0):.2f}",
-                        f"{float(b.get('high') or 0):.2f}",
-                        f"{float(b.get('low') or 0):.2f}",
-                        f"{float(b.get('close') or 0):.2f}",
-                        f"{chg:+.2f}",
-                        f"{float(b.get('vol') or 0):.0f}"]
+                try:
+                    vals = [dt[5:],
+                            f"{float(b['open']):.2f}",
+                            f"{float(b['high']):.2f}",
+                            f"{float(b['low']):.2f}",
+                            f"{float(b['close']):.2f}",
+                            f"{chg:+.2f}",
+                            str(fmt_vol(b.get("vol") or 0))]
+                except Exception:
+                    continue
+                col = C_UP if chg >= 0 else C_DOWN
                 for j, v in enumerate(vals):
                     item = QtWidgets.QTableWidgetItem(v)
-                    if j == 5:
-                        item.setForeground(QtGui.QColor(C_UP if chg >= 0
-                                                        else C_DOWN))
-                    self.tbl.setItem(i, j, item)
+                    item.setForeground(QtGui.QColor(col))
+                    if j != 0:
+                        item.setTextAlignment(
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                    self.tbl.setItem(r_i, j, item)
+
+
+    class MiniMinuteChart(QtWidgets.QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.data = None
+            self.setMinimumHeight(84)
+
+        def set_data(self, d):
+            self.data = d
+            self.update()
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            W, H = max(80, self.width()), max(50, self.height())
+            p.fillRect(0, 0, W, H, QtGui.QColor(C_LOG))
+            d = self.data
+            rows = (d or {}).get("rows") or []
+            if not d or len(rows) < 2:
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 8))
+                p.drawText(8, 18, "暂无分时")
+                p.end()
+                return
+            try:
+                prices = [float(r[1]) for r in rows if r and r[1] is not None]
+                avgs = d.get("avg") or []
+                prev = float(d.get("prev_close") or prices[0])
+                L, R, T, B = 6, 6, 15, 4
+                mx = max(max(prices), max(avgs) if avgs else prices[0], prev)
+                mn = min(min(prices), min(avgs) if avgs else prices[0], prev)
+                half = max(mx - prev, prev - mn, prev * 0.004)
+                hi, lo = prev + half * 1.08, prev - half * 1.08
+                n = len(prices)
+
+                def x(i):
+                    return L + i / max(1, n - 1) * (W - L - R)
+
+                def y(v):
+                    return T + (hi - v) / max(1e-9, hi - lo) * (H - T - B)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GUIDE), 1,
+                                    QtCore.Qt.PenStyle.DashLine))
+                p.drawLine(L, int(y(prev)), W - R, int(y(prev)))
+                path = QtGui.QPainterPath()
+                for i, v in enumerate(prices):
+                    pt = QtCore.QPointF(x(i), y(v))
+                    if i == 0:
+                        path.moveTo(pt)
+                    else:
+                        path.lineTo(pt)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GHOST), 1))
+                p.drawPath(path)
+                if avgs:
+                    path = QtGui.QPainterPath()
+                    started = False
+                    for i, v in enumerate(avgs[:n]):
+                        if v is None:
+                            continue
+                        pt = QtCore.QPointF(x(i), y(float(v)))
+                        if not started:
+                            path.moveTo(pt)
+                            started = True
+                        else:
+                            path.lineTo(pt)
+                    p.setPen(QtGui.QPen(QtGui.QColor("#ffd54a"), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawPath(path)
+                chg = (prices[-1] / prev - 1) * 100 if prev else 0
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 8,
+                                      QtGui.QFont.Weight.Bold))
+                p.drawText(L, 11,
+                           f"分时 {d.get('day') or ''}  {prices[-1]:.2f} "
+                           f"({chg:+.2f}%)")
+            except Exception:
+                pass
+            p.end()
 
 
     class AIPanel(QtWidgets.QWidget):
@@ -2738,13 +5381,45 @@ if QT_AVAILABLE:
             self.main = main
             self.agent = None
             self.last_ev = 0
+            self._data_res = None
+            self._data_gen = 0
+            self._minute_data = None
             self._poll_timer = QtCore.QTimer(self)
             self._poll_timer.setInterval(250)
             self._poll_timer.timeout.connect(self._poll)
             lay = QtWidgets.QVBoxLayout(self)
             lay.setContentsMargins(4, 4, 4, 4)
+            # 顶部标题/工具行
+            head = QtWidgets.QHBoxLayout()
+            ttl = QtWidgets.QLabel("AI Agent")
+            ttl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            head.addWidget(ttl)
+            head.addStretch(1)
+            for text, fn, tip in (
+                    ("新对话", self.clear, "清空对话并新建会话"),
+                    ("复制", self.copy_output, "复制全部对话"),
+                    ("价格", self.show_pricing, "AI 计量价格表/本会话成本")):
+                b = QtWidgets.QPushButton(text)
+                b.setToolTip(tip)
+                b.setStyleSheet("padding:2px 6px;font-size:11px;")
+                b.clicked.connect(fn)
+                head.addWidget(b)
+            lay.addLayout(head)
+            # 代码切换行
+            crow = QtWidgets.QHBoxLayout()
+            crow.addWidget(QtWidgets.QLabel("代码"))
+            self.code_edit = QtWidgets.QLineEdit()
+            self.code_edit.setPlaceholderText("切换股票代码")
+            self.code_edit.returnPressed.connect(self._switch_stock)
+            crow.addWidget(self.code_edit, 1)
+            b_sw = QtWidgets.QPushButton("切换")
+            b_sw.setStyleSheet("padding:2px 6px;font-size:11px;")
+            b_sw.clicked.connect(self._switch_stock)
+            crow.addWidget(b_sw)
+            lay.addLayout(crow)
             # 模型/选项行
             row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("模型"))
             self.model_cb = QtWidgets.QComboBox()
             self.model_cb.setEditable(True)
             try:
@@ -2755,6 +5430,10 @@ if QT_AVAILABLE:
             except Exception:
                 pass
             row.addWidget(self.model_cb, 1)
+            b_mr = QtWidgets.QPushButton("刷新")
+            b_mr.setStyleSheet("padding:2px 6px;font-size:11px;")
+            b_mr.clicked.connect(self.refresh_models)
+            row.addWidget(b_mr)
             lay.addLayout(row)
             opt = QtWidgets.QHBoxLayout()
             self.chk_think = QtWidgets.QCheckBox("思考")
@@ -2769,30 +5448,250 @@ if QT_AVAILABLE:
                 opt.addWidget(w)
             opt.addStretch(1)
             lay.addLayout(opt)
+            # 快捷提示
+            qrow = QtWidgets.QHBoxLayout()
+            for text, fn in (
+                    ("ETF成分", self._quick_etf),
+                    ("当日分时", lambda: self._quick(
+                        "调用当日分时线，分析盘中走势与量价配合。")),
+                    ("外部环境", lambda: self._quick(
+                        "调用 get_external_env 查看当前外部环境（全球市场、"
+                        "黄金原油、美股港股、地缘政治/特朗普最新），"
+                        "并分析对A股和当前标的的影响。")),
+                    ("开始分析", lambda: self._quick(""))):
+                b = QtWidgets.QPushButton(text)
+                b.setStyleSheet("padding:2px 4px;font-size:11px;")
+                b.clicked.connect(fn)
+                qrow.addWidget(b)
+            qrow.addStretch(1)
+            lay.addLayout(qrow)
+            # 数据区：分时小图 / ETF成分表
+            self.data_box = QtWidgets.QWidget()
+            dlay = QtWidgets.QVBoxLayout(self.data_box)
+            dlay.setContentsMargins(0, 2, 0, 2)
+            dhead = QtWidgets.QHBoxLayout()
+            dlbl = QtWidgets.QLabel("数据")
+            dlbl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+            dhead.addWidget(dlbl)
+            self.data_info = QtWidgets.QLabel("等待分析...")
+            self.data_info.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            dhead.addWidget(self.data_info, 1)
+            b_dr = QtWidgets.QPushButton("刷新")
+            b_dr.setStyleSheet("padding:2px 6px;font-size:11px;")
+            b_dr.clicked.connect(lambda: self.set_res(self.main.current_res(),
+                                                      force=True))
+            dhead.addWidget(b_dr)
+            dlay.addLayout(dhead)
+            self.data_tabs = QtWidgets.QTabWidget()
+            self.mini_chart = MiniMinuteChart()
+            self.data_tabs.addTab(self.mini_chart, "分时")
+            self.etf_wrap = QtWidgets.QWidget()
+            ewl = QtWidgets.QVBoxLayout(self.etf_wrap)
+            ewl.setContentsMargins(2, 2, 2, 2)
+            self.etf_info = QtWidgets.QLabel("非ETF")
+            self.etf_info.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            ewl.addWidget(self.etf_info)
+            self.etf_tbl = QtWidgets.QTableWidget(0, 4)
+            self.etf_tbl.setHorizontalHeaderLabels(
+                ["代码", "名称", "权重", "当日"])
+            self.etf_tbl.setMaximumHeight(120)
+            self.etf_tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.etf_tbl.verticalHeader().setVisible(False)
+            self.etf_tbl.horizontalHeader().setStretchLastSection(True)
+            ewl.addWidget(self.etf_tbl)
+            self.data_tabs.addTab(self.etf_wrap, "ETF成分")
+            dlay.addWidget(self.data_tabs)
+            lay.addWidget(self.data_box)
+            self.data_box.setMaximumHeight(210)
+            self.data_tabs.setMaximumHeight(160)
+            # 聊天
             self.chat = QtWidgets.QTextBrowser()
+            self.chat.setOpenExternalLinks(False)
+            self.chat.setStyleSheet(
+                f"QTextBrowser{{background:{C_LOG};color:{C_TITLE};"
+                f"border:1px solid {C_BORDER};}}")
             lay.addWidget(self.chat, 1)
-            self.status = QtWidgets.QLabel("就绪")
-            self.status.setStyleSheet(f"color:{C_AXIS};")
+            self.status = QtWidgets.QLabel("先分析或切换一只股票")
+            self.status.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
             lay.addWidget(self.status)
             inp_row = QtWidgets.QHBoxLayout()
             self.input = QtWidgets.QPlainTextEdit()
             self.input.setMaximumHeight(64)
-            self.input.setPlaceholderText("输入问题；空内容发送=开始分析")
+            self.input.setPlaceholderText(
+                "输入问题；空内容发送=开始分析（Ctrl+Enter 发送）")
             self.send_btn = QtWidgets.QPushButton("发送")
             self.send_btn.clicked.connect(self.send)
             inp_row.addWidget(self.input, 1)
             inp_row.addWidget(self.send_btn)
             lay.addLayout(inp_row)
             btns = QtWidgets.QHBoxLayout()
-            for text, fn in (("开始分析", lambda: self._quick("")),
-                             ("ETF成分", self._quick_etf),
-                             ("清空", self.clear)):
-                b = QtWidgets.QPushButton(text)
-                b.clicked.connect(fn)
-                btns.addWidget(b)
-            btns.addStretch(1)
+            self.usage_lbl = QtWidgets.QLabel("")
+            self.usage_lbl.setStyleSheet(f"color:{C_AXIS};font-size:10px;")
+            self.usage_lbl.setWordWrap(True)
+            btns.addWidget(self.usage_lbl, 1)
+            b_clear = QtWidgets.QPushButton("清空")
+            b_clear.setStyleSheet("padding:2px 6px;font-size:11px;")
+            b_clear.clicked.connect(self.clear)
+            btns.addWidget(b_clear)
             lay.addLayout(btns)
-            self.chat.setHtml("<p style='color:#7f8ea1'>先分析或切换一只股票，再开始对话。</p>")
+            self.chat.setHtml(
+                f"<p style='color:{C_AXIS}'>"
+                "先分析或切换一只股票，再开始对话。</p>")
+            self._update_data_visible("")
+
+        def set_res(self, res, force=False):
+            full = (res or {}).get("full_code") or ""
+            try:
+                self.code_edit.setText(full)
+            except Exception:
+                pass
+            if not res:
+                self.status.setText("先分析或切换一只股票")
+                self.chat.setHtml(
+                    f"<p style='color:{C_AXIS}'>"
+                    "先分析或切换一只股票，再开始对话。</p>")
+                return
+            self.status.setText("就绪 · 直接发送=开始分析")
+            if not force and res is self._data_res and self._data_res is not None:
+                return
+            self._load_data(res, force)
+
+        def _load_data(self, res, force=False):
+            self._data_res = res
+            self._data_gen += 1
+            gen = self._data_gen
+            self._data_gen = gen
+            code = res.get("full_code") or ""
+            sg = _sg()
+            try:
+                is_etf = bool(sg._is_etf(code))
+            except Exception:
+                is_etf = False
+            self._update_data_visible(code)
+            self.data_info.setText("分时加载中...")
+            if is_etf:
+                self.etf_info.setText("ETF成分加载中...")
+            else:
+                self.etf_tbl.setRowCount(0)
+                self.etf_info.setText("非ETF")
+
+            def wmin(prog):
+                return sg.fetch_minute_lines(code, "1m")
+
+            w = Worker(wmin)
+            w.result.connect(lambda d, g=gen: self._minute_done(g, d))
+            w.error.connect(lambda e, g=gen: (
+                self.mini_chart.set_data(None),
+                self.data_info.setText(f"分时加载失败: {str(e)[:40]}")
+                if g == self._data_gen else None))
+            self.main._keep_worker(w)
+            w.start()
+            if is_etf:
+                def wetf(prog):
+                    return sg.etf_constituent_perf(code, 20, refresh=force)
+                w2 = Worker(wetf)
+                w2.result.connect(lambda out, g=gen: self._etf_done(g, out))
+                w2.error.connect(lambda e, g=gen: (
+                    self.etf_info.setText(f"ETF成分加载失败: {str(e)[:40]}")
+                    if g == self._data_gen else None))
+                self.main._keep_worker(w2)
+                w2.start()
+
+        def _update_data_visible(self, code):
+            try:
+                is_etf = bool(_sg()._is_etf(code)) if code else False
+            except Exception:
+                is_etf = False
+            try:
+                idx = self.data_tabs.indexOf(self.etf_wrap)
+                if is_etf and idx < 0:
+                    self.data_tabs.addTab(self.etf_wrap, "ETF成分")
+                elif not is_etf and idx >= 0:
+                    self.data_tabs.removeTab(idx)
+                self.data_tabs.setCurrentIndex(
+                    self.data_tabs.indexOf(self.etf_wrap)
+                    if is_etf else 0)
+            except Exception:
+                pass
+
+        def _minute_done(self, gen, d):
+            if gen != self._data_gen:
+                return
+            self._minute_data = d
+            self.mini_chart.set_data(d)
+            if d:
+                self.data_info.setText(
+                    f"分时 {d.get('day') or ''} 已加载")
+
+        def _etf_done(self, gen, out):
+            if gen != self._data_gen or not out:
+                return
+            meta, rows = out
+            self.etf_info.setText(
+                f"{meta.get('name') or ''} · {meta.get('period') or ''} "
+                f"{meta.get('date') or ''} · 前{meta.get('shown')}/"
+                f"{meta.get('total')} · 加权"
+                f"{float(meta.get('weighted_chg') or 0):+.2f}%")
+            self.etf_tbl.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                vals = [str(r.get("code") or ""), str(r.get("name") or ""),
+                        f"{float(r.get('weight') or 0):.2f}",
+                        (f"{float(r['chg']):+.2f}%"
+                         if r.get("chg") is not None else "-")]
+                for j, v in enumerate(vals):
+                    self.etf_tbl.setItem(
+                        i, j, QtWidgets.QTableWidgetItem(v))
+            self.data_info.setText("ETF成分已加载")
+
+        def refresh_models(self):
+            self.status.setText("聚合全部接口模型中...")
+
+            def work(prog):
+                sg = _sg()
+                fn = getattr(sg, "fetch_all_provider_models", None)
+                return fn(force=True) if callable(fn) else []
+
+            w = Worker(work)
+            w.result.connect(self._models_done)
+            w.error.connect(lambda e: self.status.setText(
+                f"模型列表失败: {e}"))
+            self.main._keep_worker(w)
+            w.start()
+
+        def _models_done(self, models):
+            sg = _sg()
+            vals = list(dict.fromkeys(
+                (models or []) + list(sg.AI_MODEL_CHOICES) + [sg.AI_MODEL]))
+            cur = self.model_cb.currentText()
+            self.model_cb.blockSignals(True)
+            self.model_cb.clear()
+            self.model_cb.addItems(vals)
+            idx = self.model_cb.findText(cur)
+            if idx >= 0:
+                self.model_cb.setCurrentIndex(idx)
+            self.model_cb.blockSignals(False)
+            self.status.setText(f"模型列表 {len(vals)} 个（全部接口）")
+
+        def _switch_stock(self):
+            txt = self.code_edit.text().strip()
+            if not txt:
+                return
+            try:
+                full = _sg().normalize_code(txt)
+            except Exception as e:
+                self.status.setText(f"代码无效: {e}")
+                return
+            cur = self.main.current_res() or {}
+            if cur.get("full_code") == full:
+                self.status.setText("已是当前股票")
+                return
+            self.agent = None
+            self.chat.setHtml(
+                f"<p style='color:{C_AXIS}'>AI 会话已切换到 "
+                f"{_html.escape(full)}，分析完成后可继续对话。</p>")
+            self.status.setText(f"正在分析 {full} ...")
+            self.main.open_code(full)
 
         def _make_agent(self):
             res = self.main.current_res()
@@ -2832,12 +5731,23 @@ if QT_AVAILABLE:
                 return None
 
         def _quick(self, text):
+            res = self.main.current_res()
+            if not res:
+                self.status.setText("先分析或切换一只股票")
+                return
             self.input.setPlainText(text)
             self.send()
 
         def _quick_etf(self):
-            self._quick("分析当前ETF的成分股，调用 get_etf_constituents，"
-                        "给出权重/涨跌/量比要点与结论。")
+            full = (self.main.current_res() or {}).get("full_code") or ""
+            try:
+                is_etf = bool(_sg()._is_etf(full))
+            except Exception:
+                is_etf = False
+            if not full or not is_etf:
+                self.status.setText("当前不是ETF；先切换ETF代码")
+                return
+            self._quick("分析当前ETF的成分股，生成统计表并给出结论。")
 
         def send(self):
             if self.agent is None and not self._make_agent():
@@ -2845,7 +5755,8 @@ if QT_AVAILABLE:
             text = self.input.toPlainText().strip()
             self.input.clear()
             self.chat.append(
-                f"<p style='color:{C_ACCENT}'><b>你</b> {text or '开始分析'}</p>")
+                f"<p style='color:{C_ACCENT}'><b>你</b> "
+                f"{_html.escape(text or '开始分析')}</p>")
             if not self.agent.send(text):
                 return
             self.send_btn.setEnabled(False)
@@ -2854,10 +5765,121 @@ if QT_AVAILABLE:
 
         def clear(self):
             if self.agent:
-                self.agent.clear()
+                try:
+                    self.agent.clear()
+                except Exception:
+                    pass
                 self.agent = None
+            self.last_ev = 0
             self.chat.clear()
-            self.chat.setHtml("<p style='color:#7f8ea1'>已清空</p>")
+            self.chat.setHtml(f"<p style='color:{C_AXIS}'>已清空</p>")
+            self.usage_lbl.setText("")
+            self.status.setText("就绪")
+
+        def _transcript(self):
+            agent = self.agent
+            msgs = []
+            if agent is not None:
+                try:
+                    msgs = agent.snapshot().get("messages") or []
+                except Exception:
+                    msgs = []
+            if not msgs:
+                return self.chat.toPlainText()
+            out = []
+            for m in msgs:
+                role = m.get("role")
+                content = (m.get("content") or "").strip()
+                if not content:
+                    continue
+                out.append(("用户" if role == "user" else "AI")
+                           + "：\n" + content)
+            return "\n\n".join(out)
+
+        def copy_output(self):
+            txt = self._transcript()
+            if not txt.strip():
+                self.main.status_msg("没有可复制的内容")
+                return
+            QtWidgets.QApplication.clipboard().setText(txt)
+            self.main.status_msg("已复制全部对话")
+
+        def copy_last(self):
+            last = ""
+            if self.agent is not None:
+                try:
+                    for m in reversed(self.agent.snapshot().get("messages")
+                                      or []):
+                        if m.get("role") == "assistant" and (
+                                m.get("content") or "").strip():
+                            last = m["content"].strip()
+                            break
+                except Exception:
+                    last = ""
+            txt = last or self._transcript()
+            if not txt.strip():
+                return
+            QtWidgets.QApplication.clipboard().setText(txt)
+            self.main.status_msg("已复制最后一条回复")
+
+        def show_pricing(self):
+            sg = _sg()
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("AI 计量价格表（分模型 · 分峰谷）")
+            dlg.resize(780, 540)
+            lay = QtWidgets.QVBoxLayout(dlg)
+            usage = {}
+            cur_model = ""
+            if self.agent is not None:
+                try:
+                    usage = self.agent.usage or {}
+                    cur_model = self.agent.model or ""
+                except Exception:
+                    pass
+            cur_model = cur_model or getattr(sg, "AI_MODEL", "")
+            try:
+                info = sg._ai_cost_info(usage, cur_model)
+            except Exception:
+                info = {}
+            lbl = QtWidgets.QLabel(
+                f"当前模型 {cur_model} · 价源 {info.get('price_src','')} · "
+                f"{'峰时' if info.get('peak') else '谷时/标准'}\n"
+                f"本会话：输入 {info.get('prompt_tokens', 0):,}"
+                f"（缓存命中 {info.get('cache_hit', 0):,}）/ 输出 "
+                f"{info.get('completion_tokens', 0):,} · "
+                f"≈ ¥{info.get('cost_cny', 0):.6f} / "
+                f"${info.get('cost_usd', 0):.6f}\n"
+                f"单价(每百万tokens)：入 {info.get('price_in')} / "
+                f"出 {info.get('price_out')} / 缓存 {info.get('price_cache')} "
+                f"{info.get('currency','')}")
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl)
+            tbl = QtWidgets.QTableWidget(0, 9)
+            tbl.setHorizontalHeaderLabels(
+                ["模型/家族", "币种", "输入", "输出", "缓存", "峰时入",
+                 "峰时出", "时段", "来源"])
+            tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            pt = getattr(sg, "_AI_PRICE_TABLE", {}) or {}
+            fam = getattr(sg, "_AI_PRICE_FAMILY", []) or []
+            rows_data = list(pt.items()) + [(f"*{pat}* (家族参考)", v)
+                                             for pat, v in fam]
+            tbl.setRowCount(len(rows_data))
+            for i, (k, v) in enumerate(rows_data):
+                vals = [str(k), str(v.get("cur", "")), str(v.get("in", "")),
+                        str(v.get("out", "")), str(v.get("cache", "")),
+                        str(v.get("peak_in", "—")),
+                        str(v.get("peak_out", "—")),
+                        "峰谷" if v.get("band") == "peak_valley" else "标准",
+                        str(v.get("src", ""))]
+                for j, val in enumerate(vals):
+                    tbl.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+            tbl.horizontalHeader().setStretchLastSection(True)
+            lay.addWidget(tbl, 1)
+            ok = QtWidgets.QPushButton("关闭")
+            ok.clicked.connect(dlg.accept)
+            lay.addWidget(ok, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+            dlg.exec()
 
         def _on_lines(self, data):
             try:
@@ -2879,7 +5901,9 @@ if QT_AVAILABLE:
                                        "notes": nt, "zones": zn}
                     p = self.main.current_pane()
                     if p:
+                        p.chart._cache_key = None
                         p.chart.update()
+                        self.main.panel_pred.set_res(res)
             except Exception:
                 pass
 
@@ -2914,38 +5938,69 @@ if QT_AVAILABLE:
                 txt = d.get("text") if isinstance(d, dict) else str(d)
                 if txt:
                     self.chat.append(
-                        f"<details><summary style='color:{C_AXIS}'>思考</summary>"
-                        f"<pre style='white-space:pre-wrap;color:{C_AXIS}'>"
-                        f"{QtCore.Qt.DIRECTORY_SEPARATOR if False else ''}"
-                        f"{str(txt)[:4000]}</pre></details>")
+                        "<details><summary style='color:"
+                        + C_AXIS + "'>思考</summary>"
+                        "<pre style='white-space:pre-wrap;color:"
+                        + C_AXIS + "'>"
+                        + _html.escape(str(txt)[:4000]) + "</pre></details>")
             elif typ == "tool":
                 self.chat.append(
-                    f"<span style='color:{C_ORANGE}'>· {d.get('name')}</span>")
+                    f"<span style='color:{C_ORANGE}'>· "
+                    f"{_html.escape(str(d.get('name')))}</span>")
             elif typ == "tool_done":
                 self.chat.append(
-                    f"<span style='color:{C_DOWN}'>· {d.get('name')} ✓</span>")
+                    f"<span style='color:{C_DOWN}'>· "
+                    f"{_html.escape(str(d.get('name')))} ✓</span>")
             elif typ == "table":
                 cols = d.get("columns") or []
                 rows = d.get("rows") or []
-                html = "<table border=1 cellspacing=0 cellpadding=2>"
-                html += "<tr>" + "".join(f"<th>{c}</th>" for c in cols) + "</tr>"
-                for r in rows[:60]:
-                    html += "<tr>" + "".join(f"<td>{x}</td>" for x in r) + "</tr>"
+                title = d.get("title") or "统计表"
+                head = _html.escape(str(title))
+                html = (f"<p style='color:{C_ACCENT}'>"
+                        f"<b>{head}</b></p>"
+                        "<table border=1 cellspacing=0 cellpadding=2>")
+                html += "<tr>" + "".join(
+                    f"<th>{_html.escape(str(c))}</th>" for c in cols) + "</tr>"
+                for r in rows[:200]:
+                    html += "<tr>" + "".join(
+                        f"<td>{_html.escape(str(x))}</td>" for x in r) + "</tr>"
                 html += "</table>"
                 self.chat.append(html)
             elif typ == "assistant":
                 content = str(d.get("content") or "")
+                content = _html.escape(content).replace("\n", "<br>")
                 self.chat.append(
                     f"<p style='color:{C_TITLE}'><b>AI</b><br>"
-                    f"{content.replace(chr(10), '<br>')}</p>")
+                    f"{content}</p>")
+                self.main.ai_text = str(d.get("content") or "")
+                res = self.main.current_res()
+                if res:
+                    self.main.panel_pred.set_res(res)
                 self.status.setText("完成")
             elif typ == "usage":
                 u = d
-                self.status.setText(
-                    f"输入 {u.get('prompt_tokens',0):,} / "
-                    f"输出 {u.get('completion_tokens',0):,} · "
-                    f"缓存 {u.get('cache_rate',0):.1f}% · "
-                    f"${u.get('cost_usd',0):.5f}")
+                self.usage_lbl.setText(
+                    f"输入 {u.get('prompt_tokens',0):,}（命中 "
+                    f"{u.get('cache_hit',0):,} / 未命中 "
+                    f"{u.get('cache_miss',0):,}） 输出 "
+                    f"{u.get('completion_tokens',0):,} · 缓存 "
+                    f"{u.get('cache_rate',0):.1f}% · "
+                    f"${u.get('cost_usd',0):.6f} / "
+                    f"¥{u.get('cost_cny',0):.6f} · 联网 "
+                    f"{u.get('search_calls',0)} 次")
+            elif typ == "error":
+                self.chat.append(
+                    f"<p style='color:{C_UP}'>[失败] "
+                    f"{_html.escape(str(d.get('text') or ''))}</p>")
+                self.status.setText("失败")
+                self.send_btn.setEnabled(True)
+            elif typ == "done":
+                self.status.setText("就绪")
+                self.send_btn.setEnabled(True)
+            elif typ == "cleared":
+                self.chat.setHtml(
+                    f"<p style='color:{C_AXIS}'>已清空</p>")
+                self.status.setText("就绪")
 
 
     class SettingsDialog(QtWidgets.QDialog):
@@ -2953,7 +6008,7 @@ if QT_AVAILABLE:
             super().__init__(main)
             self.main = main
             self.setWindowTitle("设置")
-            self.resize(820, 600)
+            self.resize(880, 680)
             lay = QtWidgets.QVBoxLayout(self)
             split = QtWidgets.QHBoxLayout()
             lay.addLayout(split, 1)
@@ -2964,7 +6019,10 @@ if QT_AVAILABLE:
             split.addWidget(self.stack, 1)
             self._build_ui_page()
             self._build_pred_page()
+            self._build_trade_page()
+            self._build_studio_page()
             self._build_ind_page()
+            self._build_pick_page()
             self._build_ai_page()
             self._build_data_page()
             self._build_about_page()
@@ -3009,13 +6067,15 @@ if QT_AVAILABLE:
             f.addRow("涨跌配色（Tk模式）", self.updown_cb)
             f.addRow("渲染模式（重启生效）", self.renderer_cb)
             tip = QtWidgets.QLabel(
-                "Qt 渲染模式固定暗色高对比；切换 Tkinter 兼容可完整使用旧主题/插件。")
+                "Qt 配色跟随旧版主题/涨跌方向/自定义 MA·BOLL 色（重启生效）；"
+                "切换 Tkinter 兼容可完整使用旧主题/插件。")
             tip.setStyleSheet(f"color:{C_AXIS};")
             f.addRow(tip)
 
         def _build_pred_page(self):
             cp = _read_ini()
             f = self._page("预测参数")
+            sg = _sg()
             self.risk_cb = QtWidgets.QComboBox()
             self.risk_cb.addItems(["保守", "稳健", "激进", "auto"])
             self.risk_cb.setCurrentText(
@@ -3042,6 +6102,265 @@ if QT_AVAILABLE:
                            ("", self.chk_local_abl), ("", self.chk_sync),
                            ("", self.chk_sm701), ("", self.chk_analog)):
                 f.addRow(lbl, w)
+            # 预测算法/样本参数（与 Tk [predict] 字段一致）
+            self.pred_edits = {}
+            cfg = getattr(sg, "CFG", None)
+            field_defs = (
+                ("W_WINDOW", "形态匹配窗口(日)", 5, 30, True),
+                ("TOPK", "最终样本数", 3, 30, True),
+                ("CANDIDATE_TOPK", "候选样本数", 10, 100, True),
+                ("TIME_DECAY_DAYS", "时间衰减起始(天)", 0, 1095, True),
+                ("DYN_LV_STRENGTH", "动态权重强度(0-1)", 0.0, 1.0, False),
+                ("WEEKLY_N", "周线回看(周)", 2, 8, True),
+                ("STRUCT_W", "K线结构权重", 0.0, 3.0, False),
+                ("VOLA_W", "波动率权重", 0.0, 3.0, False),
+                ("RSI_W", "RSI权重", 0.0, 3.0, False),
+                ("VOLCHG_W", "量变权重", 0.0, 3.0, False),
+                ("WEEKLY_W", "周线环境权重", 0.0, 3.0, False),
+                ("MAX_FETCH_BARS", "最大拉取样本量", 100, 3000, True),
+            )
+            for attr, label, lo, hi, is_int in field_defs:
+                ed = QtWidgets.QLineEdit()
+                try:
+                    val = cp.get("predict", attr.lower(),
+                                 fallback=str(getattr(cfg, attr)))
+                except Exception:
+                    val = str(lo)
+                ed.setText(val)
+                ed.setFixedWidth(110)
+                self.pred_edits[attr] = (ed, lo, hi, is_int)
+                f.addRow(label, ed)
+            self.sellcd_edits = {}
+            for m in ("保守", "稳健", "激进"):
+                ed = QtWidgets.QLineEdit()
+                try:
+                    dflt = cfgrp = (getattr(cfg, "RISK_PARAMS", {}) or {}).get(m) or {}
+                    v0 = cp.get("predict", f"sell_cooldown_{m}",
+                                fallback=str(dflt.get(
+                                    "sell_cooldown", dflt.get("cooldown", 5))))
+                except Exception:
+                    v0 = "5"
+                ed.setText(str(v0))
+                ed.setFixedWidth(110)
+                self.sellcd_edits[m] = ed
+                f.addRow(f"SELL冷却·{m}(天)", ed)
+            note = QtWidgets.QLabel(
+                "说明：保守=严进紧出 稳健=严进缓出 激进=宽进宽出；"
+                "预测仅历史统计，不构成投资建议。")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            f.addRow(note)
+
+        def _build_trade_page(self):
+            cp = _read_ini()
+            sg = _sg()
+            cfg = getattr(sg, "CFG", None)
+            w = QtWidgets.QWidget()
+            lay = QtWidgets.QVBoxLayout(w)
+            self.nav.addItem("交易/融资")
+            self.stack.addWidget(w)
+            info = QtWidgets.QLabel(
+                "分市场交易/融资（回测与交易记录共用）；融资关闭时杠杆按 1 倍。"
+                "自适应=quant 置信度杠杆；加密可启用 MA60 趋势闸门与回撤平仓。")
+            info.setWordWrap(True)
+            info.setStyleSheet(f"color:{C_AXIS};")
+            lay.addWidget(info)
+            grid = QtWidgets.QGridLayout()
+            for c, head in enumerate(("市场", "融资", "做空", "杠杆", "自适应",
+                                      "置信低", "置信高")):
+                lb = QtWidgets.QLabel(head)
+                lb.setStyleSheet("font-weight:bold;")
+                grid.addWidget(lb, 0, c)
+            self.trade_rows = {}
+            for r, (mk, label) in enumerate(
+                    (("cn", "A股"), ("hk", "港股"), ("us", "美股"),
+                     ("futures", "期货"), ("crypto", "加密")), 1):
+                def _b(attr, key, dflt=False):
+                    b = QtWidgets.QCheckBox()
+                    try:
+                        b.setChecked(bool(
+                            (getattr(cfg, attr, {}) or {}).get(key, dflt)))
+                    except Exception:
+                        pass
+                    return b
+                fin = _b("TRADE_FINANCE", mk, False)
+                short = _b("TRADE_SHORT", mk, False)
+                adp = _b("TRADE_ADAPTIVE", mk, False)
+                def _e(attr, key, default, is_bool=False):
+                    ed = QtWidgets.QLineEdit()
+                    try:
+                        v = (getattr(cfg, attr, {}) or {}).get(key, default)
+                    except Exception:
+                        v = default
+                    ed.setText(f"{float(v):g}")
+                    ed.setFixedWidth(62)
+                    return ed
+                lev = _e("TRADE_LEVERAGE", mk, 1.0)
+                clo = _e("TRADE_CONF_LOW", mk, 0.55)
+                chi = _e("TRADE_CONF_HIGH", mk, 0.60)
+                grid.addWidget(QtWidgets.QLabel(label), r, 0)
+                grid.addWidget(fin, r, 1)
+                grid.addWidget(short, r, 2)
+                grid.addWidget(lev, r, 3)
+                grid.addWidget(adp, r, 4)
+                grid.addWidget(clo, r, 5)
+                grid.addWidget(chi, r, 6)
+                self.trade_rows[mk] = (fin, short, lev, adp, clo, chi)
+            lay.addLayout(grid)
+            self.chk_trend_crypto = QtWidgets.QCheckBox(
+                "加密信号启用 MA60 趋势闸门（BUY 需站上 MA60；开空需跌破 MA60；平仓不受限）")
+            try:
+                self.chk_trend_crypto.setChecked(bool(
+                    (getattr(cfg, "TRADE_TREND", {}) or {}).get("crypto", True)))
+            except Exception:
+                pass
+            lay.addWidget(self.chk_trend_crypto)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("加密回撤平仓%"))
+            self.ed_maxdd_crypto = QtWidgets.QLineEdit(
+                f"{float(getattr(cfg, 'TRADE_MAXDD_CRYPTO', 50.0) or 0):g}")
+            self.ed_maxdd_crypto.setFixedWidth(70)
+            row.addWidget(self.ed_maxdd_crypto)
+            row.addWidget(QtWidgets.QLabel(
+                "0=关闭；仅 crypto；权益从峰值回撤达到此值平仓并停止开仓"))
+            row.addStretch(1)
+            lay.addLayout(row)
+            note = QtWidgets.QLabel(
+                "v7.5.8 逐笔=价格收益×实际杠杆，含 0.5% 维持保证金爆仓"
+                "（净值重置为1并标注）；回撤平仓仅加密；"
+                "未计融资利息/融券费、跳空穿价与资金费率；杠杆上限 20 倍。")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C_AXIS};font-size:11px;")
+            lay.addWidget(note)
+            lay.addStretch(1)
+
+        def _build_studio_page(self):
+            cp = _read_ini()
+            sg = _sg()
+            cfg = getattr(sg, "CFG", None)
+            w = QtWidgets.QWidget()
+            lay = QtWidgets.QVBoxLayout(w)
+            self.nav.addItem("外部策略")
+            self.stack.addWidget(w)
+            info = QtWidgets.QLabel(
+                "股票策略工坊外部策略与 sm70x 外接算法（sm701 信号 / "
+                "sm702 止损否决）。外部策略固定规则，参数在此调整；"
+                "模型/数据在仓库外只读接入。")
+            info.setWordWrap(True)
+            info.setStyleSheet(f"color:{C_AXIS};")
+            lay.addWidget(info)
+            form = QtWidgets.QFormLayout()
+            lay.addLayout(form)
+            self.studio_stop = QtWidgets.QLineEdit(
+                f"{float(getattr(cfg, 'STUDIO_STOP_LOSS', 5.0) or 0):g}")
+            self.studio_take = QtWidgets.QLineEdit(
+                f"{float(getattr(cfg, 'STUDIO_TAKE_PROFIT', 0.0) or 0):g}")
+            self.studio_hold = QtWidgets.QLineEdit(
+                str(int(getattr(cfg, 'STUDIO_MAX_HOLD', 0) or 0)))
+            for lab, ed in (("止损 %（0=不启用）", self.studio_stop),
+                            ("止盈 %（0=不启用）", self.studio_take),
+                            ("最长持有(天)（0=不启用）", self.studio_hold)):
+                ed.setFixedWidth(120)
+                form.addRow(lab, ed)
+            self.chk_sm701_abl = QtWidgets.QCheckBox(
+                "sm701 参加 A股单股消融候选（关闭=仅多市场直出）")
+            try:
+                self.chk_sm701_abl.setChecked(bool(
+                    getattr(cfg, "SM701_JOIN_ABLATION", False)))
+            except Exception:
+                pass
+            form.addRow("", self.chk_sm701_abl)
+            self.sm701_buy = QtWidgets.QLineEdit(
+                f"{float(getattr(cfg, 'SM701_SIG_BUY', 0.55) or 0.55):g}")
+            self.sm701_sell = QtWidgets.QLineEdit(
+                f"{float(getattr(cfg, 'SM701_SIG_SELL', 0.45) or 0.45):g}")
+            form.addRow("sm701 买阈（0.50~0.99）", self.sm701_buy)
+            form.addRow("sm701 卖阈（0.01~0.50）", self.sm701_sell)
+            self.chk_sm702 = QtWidgets.QCheckBox(
+                "sm702 加密止损/否决（BUY 遇 top-q 止损概率则否决；无模型时自动跳过）")
+            try:
+                self.chk_sm702.setChecked(bool(
+                    getattr(cfg, "SM702_ON", False)))
+            except Exception:
+                pass
+            form.addRow("", self.chk_sm702)
+            self.sm702_edits = {}
+            for key, lab, attr, dflt in (
+                    ("q", "sm702 top-q（0.01~0.99）", "SM702_Q", 0.1),
+                    ("persist", "sm702 连续日（1~10）", "SM702_PERSIST", 2),
+                    ("scale", "sm702 倍数斜率", "SM702_MULT_SCALE", 1.0),
+                    ("max", "sm702 倍数上限（0~20）", "SM702_MULT_MAX", 3.0),
+                    ("min_rate", "sm702 最低胜率（0.50~0.99）",
+                     "SM702_MIN_RATE", 0.55)):
+                ed = QtWidgets.QLineEdit(
+                    f"{float(getattr(cfg, attr, dflt) or dflt):g}")
+                ed.setFixedWidth(120)
+                self.sm702_edits[key] = ed
+                form.addRow(lab, ed)
+            self.sm701_dir = QtWidgets.QLineEdit(
+                cp.get("predict", "sm701_dir", fallback=""))
+            self.sm702_dir = QtWidgets.QLineEdit(
+                cp.get("predict", "sm702_dir", fallback=""))
+            self.sm701_dir.setPlaceholderText("留空=自动探测桌面 sm70*")
+            self.sm702_dir.setPlaceholderText("留空=自动探测桌面 sm70*")
+            form.addRow("sm701 模型目录", self.sm701_dir)
+            form.addRow("sm702 模型目录", self.sm702_dir)
+            lay.addStretch(1)
+
+        def _build_pick_page(self):
+            cp = _read_ini()
+            f = self._page("荐股")
+            self.chk_ai_tier = QtWidgets.QCheckBox(
+                "荐股时由AI在稳健/均衡/激进内选一档（按下方偏好锚定）")
+            self.chk_ai_tier.setChecked(
+                cp.get("picks", "ai_auto_tier", fallback="0") == "1")
+            f.addRow("AI自动选档", self.chk_ai_tier)
+            self.pick_pref = QtWidgets.QComboBox()
+            self.pick_pref.addItems(["稳健", "均衡", "激进"])
+            self.pick_pref.setCurrentText(
+                cp.get("picks", "risk_pref", fallback="稳健"))
+            f.addRow("荐股偏好", self.pick_pref)
+            self.pick_uni = QtWidgets.QComboBox()
+            self.pick_uni.addItems(["all", "main", "etf", "all_etf"])
+            self.pick_uni.setCurrentText(
+                cp.get("picks", "universe", fallback="all"))
+            f.addRow("荐股股票池（all/main/etf/all_etf）", self.pick_uni)
+            self.chk_exclude_loss = QtWidgets.QCheckBox("过滤亏损股（默认开）")
+            self.chk_exclude_loss.setChecked(
+                cp.get("picks", "exclude_loss", fallback="1") != "0")
+            f.addRow("", self.chk_exclude_loss)
+            try:
+                with _sg().db_conn() as conn:
+                    inds = [r[0] for r in conn.execute(
+                        "select distinct industry from stocks where industry "
+                        "is not null and industry<>'' order by industry")]
+            except Exception:
+                inds = []
+            self.pick_ind_list = QtWidgets.QListWidget()
+            self.pick_ind_list.setSelectionMode(
+                QtWidgets.QAbstractItemView.SelectionMode.MultiSelection)
+            cur_inds = set(filter(None, (
+                cp.get("picks", "industries", fallback="") or "").split(",")))
+            for nm in inds:
+                it = QtWidgets.QListWidgetItem(nm)
+                self.pick_ind_list.addItem(it)
+                if nm in cur_inds:
+                    it.setSelected(True)
+            self.pick_ind_list.setMaximumHeight(140)
+            f.addRow("允许行业（不选=全部允许）", self.pick_ind_list)
+            self.pick_boards = {}
+            bw = QtWidgets.QWidget()
+            bl = QtWidgets.QHBoxLayout(bw)
+            bl.setContentsMargins(0, 0, 0, 0)
+            cur_b = set(filter(None, (
+                cp.get("picks", "boards", fallback="") or "").split(",")))
+            for b in ("主板", "创业板", "科创板", "ETF"):
+                c = QtWidgets.QCheckBox(b)
+                c.setChecked(not cur_b or b in cur_b)
+                self.pick_boards[b] = c
+                bl.addWidget(c)
+            bl.addStretch(1)
+            f.addRow("允许板块（不勾选=全部允许）", bw)
 
         def _build_ind_page(self):
             f = self._page("指标参数")
@@ -3110,12 +6429,25 @@ if QT_AVAILABLE:
 
         def _build_about_page(self):
             f = self._page("关于")
-            sg = _sg()
-            f.addRow(QtWidgets.QLabel(
-                f"股票形态相似度预测工具 v{getattr(sg, 'APP_VERSION', '?')}"))
-            f.addRow(QtWidgets.QLabel(f"Qt 渲染后端：{_QT_BACKEND}"))
-            f.addRow(QtWidgets.QLabel(
-                "历史统计推断仅供研究参考，不构成任何投资建议。"))
+            tb = QtWidgets.QTextBrowser()
+            tb.setOpenExternalLinks(False)
+            tb.setMinimumHeight(230)
+            tb.setHtml(_about_info_html())
+            f.addRow(tb)
+            series, pm = _sm_brand_pixmap(460)
+            if series:
+                lbl = QtWidgets.QLabel(
+                    "外接算法：" + " / ".join(series) + "（已连接）")
+                lbl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+                f.addRow(lbl)
+                if pm is not None:
+                    self._sm_logo_pix = pm
+                    cap = QtWidgets.QLabel("Powered by")
+                    f.addRow(cap)
+                    img = QtWidgets.QLabel()
+                    img.setPixmap(pm)
+                    img.setStyleSheet("background:#000000;")
+                    f.addRow(img)
 
         def save(self):
             cp = _read_ini()
@@ -3138,6 +6470,167 @@ if QT_AVAILABLE:
                    "1" if self.chk_sm701.isChecked() else "0")
             cp.set("predict", "analog_override",
                    "1" if self.chk_analog.isChecked() else "0")
+            for sec in ("trade", "studio", "picks"):
+                if not cp.has_section(sec):
+                    cp.add_section(sec)
+            sg0 = _sg()
+            cfg = getattr(sg0, "CFG", None)
+            # 预测算法/样本参数
+            for attr, (ed, lo, hi, is_int) in self.pred_edits.items():
+                try:
+                    v = float(ed.text().strip())
+                    v = max(lo, min(hi, v))
+                    if is_int:
+                        v = int(v)
+                except Exception:
+                    v = cfg.W_WINDOW if attr == "W_WINDOW" else lo
+                try:
+                    setattr(cfg, attr, v)
+                    if attr == "W_WINDOW":
+                        sg0.W_WINDOW = v
+                    if attr == "TOPK":
+                        sg0.TOPK = v
+                except Exception:
+                    pass
+                cp.set("predict", attr.lower(),
+                       str(v) if is_int else f"{v:g}")
+            try:
+                if getattr(cfg, "CANDIDATE_TOPK", 0) < getattr(cfg, "TOPK", 0):
+                    cfg.CANDIDATE_TOPK = cfg.TOPK
+                    cp.set("predict", "candidate_topk", str(cfg.TOPK))
+            except Exception:
+                pass
+            for m, ed in self.sellcd_edits.items():
+                try:
+                    v = max(0, min(30, int(float(ed.text().strip()))))
+                except Exception:
+                    v = 5
+                cp.set("predict", f"sell_cooldown_{m}", str(v))
+                try:
+                    cfg.RISK_PARAMS[m]["sell_cooldown"] = v
+                except Exception:
+                    pass
+            # 交易/融资
+            for mk, (fin, short, lev, adp, clo, chi) in self.trade_rows.items():
+                try:
+                    lv = max(1.0, min(20.0, float(lev.text().strip())))
+                except Exception:
+                    lv = 1.0
+                try:
+                    cl = max(0.05, min(0.95, float(clo.text().strip())))
+                except Exception:
+                    cl = 0.55
+                try:
+                    ch = max(0.05, min(0.95, float(chi.text().strip())))
+                except Exception:
+                    ch = 0.60
+                ch = max(cl + 0.01, ch)
+                try:
+                    cfg.TRADE_FINANCE[mk] = fin.isChecked()
+                    cfg.TRADE_SHORT[mk] = short.isChecked()
+                    cfg.TRADE_LEVERAGE[mk] = lv
+                    cfg.TRADE_ADAPTIVE[mk] = adp.isChecked()
+                    cfg.TRADE_CONF_LOW[mk] = cl
+                    cfg.TRADE_CONF_HIGH[mk] = ch
+                except Exception:
+                    pass
+                cp.set("trade", f"finance_{mk}",
+                       "1" if fin.isChecked() else "0")
+                cp.set("trade", f"short_{mk}",
+                       "1" if short.isChecked() else "0")
+                cp.set("trade", f"leverage_{mk}", f"{lv:g}")
+                cp.set("trade", f"adaptive_{mk}",
+                       "1" if adp.isChecked() else "0")
+                cp.set("trade", f"conf_lo_{mk}", f"{cl:g}")
+                cp.set("trade", f"conf_hi_{mk}", f"{ch:g}")
+            try:
+                cfg.TRADE_TREND["crypto"] = self.chk_trend_crypto.isChecked()
+            except Exception:
+                pass
+            cp.set("trade", "trend_crypto",
+                   "1" if self.chk_trend_crypto.isChecked() else "0")
+            try:
+                dd = max(0.0, min(95.0, float(
+                    self.ed_maxdd_crypto.text().strip())))
+            except Exception:
+                dd = 50.0
+            try:
+                cfg.TRADE_MAXDD_CRYPTO = dd
+            except Exception:
+                pass
+            cp.set("trade", "maxdd_crypto", f"{dd:g}")
+            # 外部策略 / sm70x
+            def _fl(ed, dflt, lo, hi):
+                try:
+                    return max(lo, min(hi, float(ed.text().strip())))
+                except Exception:
+                    return dflt
+            sl = _fl(self.studio_stop, 5.0, 0.0, 50.0)
+            tp = _fl(self.studio_take, 0.0, 0.0, 200.0)
+            mh = int(_fl(self.studio_hold, 0.0, 0.0, 250.0))
+            try:
+                cfg.STUDIO_STOP_LOSS = sl
+                cfg.STUDIO_TAKE_PROFIT = tp
+                cfg.STUDIO_MAX_HOLD = mh
+            except Exception:
+                pass
+            cp.set("studio", "stop_loss_pct", f"{sl:g}")
+            cp.set("studio", "take_profit_pct", f"{tp:g}")
+            cp.set("studio", "max_hold_days", str(mh))
+            try:
+                cfg.SM701_JOIN_ABLATION = self.chk_sm701_abl.isChecked()
+                cfg.SM701_SIG_BUY = _fl(self.sm701_buy, 0.55, 0.50, 0.99)
+                cfg.SM701_SIG_SELL = min(
+                    cfg.SM701_SIG_BUY - 0.01,
+                    _fl(self.sm701_sell, 0.45, 0.01, 0.50))
+                cfg.SM702_ON = self.chk_sm702.isChecked()
+                cfg.SM702_Q = _fl(self.sm702_edits["q"], 0.1, 0.01, 0.99)
+                cfg.SM702_PERSIST = int(_fl(self.sm702_edits["persist"],
+                                            2, 1, 10))
+                cfg.SM702_MULT_SCALE = _fl(self.sm702_edits["scale"],
+                                           1.0, 0.0, 100.0)
+                cfg.SM702_MULT_MAX = _fl(self.sm702_edits["max"],
+                                         3.0, 0.0, 20.0)
+                cfg.SM702_MIN_RATE = _fl(self.sm702_edits["min_rate"],
+                                         0.55, 0.50, 0.99)
+                cfg.SM701_DIR = self.sm701_dir.text().strip()
+                cfg.SM702_DIR = self.sm702_dir.text().strip()
+            except Exception:
+                pass
+            cp.set("predict", "sm701_ablation",
+                   "1" if self.chk_sm701_abl.isChecked() else "0")
+            cp.set("predict", "sm701_buy", f"{_fl(self.sm701_buy, 0.55, 0.50, 0.99):g}")
+            cp.set("predict", "sm701_sell", f"{_fl(self.sm701_sell, 0.45, 0.01, 0.50):g}")
+            cp.set("predict", "sm702_ext",
+                   "1" if self.chk_sm702.isChecked() else "0")
+            cp.set("predict", "sm702_q", f"{_fl(self.sm702_edits['q'], 0.1, 0.01, 0.99):g}")
+            cp.set("predict", "sm702_persist", str(int(_fl(self.sm702_edits["persist"], 2, 1, 10))))
+            cp.set("predict", "sm702_mult_scale", f"{_fl(self.sm702_edits['scale'], 1.0, 0.0, 100.0):g}")
+            cp.set("predict", "sm702_mult_max", f"{_fl(self.sm702_edits['max'], 3.0, 0.0, 20.0):g}")
+            cp.set("predict", "sm702_min_rate", f"{_fl(self.sm702_edits['min_rate'], 0.55, 0.50, 0.99):g}")
+            cp.set("predict", "sm701_dir", self.sm701_dir.text().strip())
+            cp.set("predict", "sm702_dir", self.sm702_dir.text().strip())
+            # 荐股权限
+            cp.set("picks", "ai_auto_tier",
+                   "1" if self.chk_ai_tier.isChecked() else "0")
+            cp.set("picks", "risk_pref", self.pick_pref.currentText())
+            cp.set("picks", "universe", self.pick_uni.currentText())
+            cp.set("picks", "exclude_loss",
+                   "1" if self.chk_exclude_loss.isChecked() else "0")
+            sel_inds = [self.pick_ind_list.item(i).text()
+                        for i in range(self.pick_ind_list.count())
+                        if self.pick_ind_list.item(i).isSelected()]
+            if len(sel_inds) == self.pick_ind_list.count():
+                sel_inds = []
+            cp.set("picks", "industries", ",".join(sel_inds))
+            bs = [b for b, c in self.pick_boards.items() if c.isChecked()]
+            if len(bs) == len(self.pick_boards):
+                bs = []
+            cp.set("picks", "boards", ",".join(bs))
+            try:
+                sg0._load_pick_perms()
+            except Exception:
+                pass
             for key, sp in self.ind_spins.items():
                 cp.set("inds", key.lower(), str(sp.value()))
             sg = _sg()
@@ -3149,7 +6642,6 @@ if QT_AVAILABLE:
                     effort=self.ai_effort.currentText(),
                     tools=self.ai_tools.isChecked(),
                     web_search=self.ai_search.isChecked())
-                cp.read(INI_PATH, encoding="utf-8") if os.path.exists(INI_PATH) else None
                 cp.set("deepseek", "api_key", self.ai_key.text().strip())
                 cp.set("deepseek", "api_key_source", "ini"
                        if self.ai_key.text().strip() else "env")
@@ -3183,6 +6675,7 @@ if QT_AVAILABLE:
             super().__init__()
             self.res = None
             self._workers = []
+            self.ai_text = ""
             self._last_chart_page = None
             self._status_holder = QtWidgets.QLabel("就绪")
             cp = _read_ini()
@@ -3588,25 +7081,39 @@ if QT_AVAILABLE:
             rl.setContentsMargins(4, 4, 4, 4)
             rrow = QtWidgets.QHBoxLayout()
             self.rt_combo = QtWidgets.QComboBox()
-            self.rt_combo.addItems(["预测参考", "盘口", "数据表格",
-                                    "AI Agent", "Fuyao盘面", "画线指导"])
+            self.rt_names = ["预测参考", "盘口", "数据表格",
+                             "AI Agent", "Fuyao盘面", "画线指导",
+                             "交易记录", "模拟交易", "价格提醒",
+                             "仓位计算", "市场时钟"]
+            self.rt_combo.addItems(self.rt_names)
             self.rt_combo.currentTextChanged.connect(self._switch_rt)
             rrow.addWidget(self.rt_combo, 1)
             rl.addLayout(rrow)
             self.rt_stack = QtWidgets.QStackedWidget()
             rl.addWidget(self.rt_stack, 1)
+            self.phase_lbl = QtWidgets.QLabel("市场状态 ● -")
+            self.phase_lbl.setStyleSheet(
+                f"color:{C_ACCENT};font-weight:bold;padding:2px;")
+            rl.addWidget(self.phase_lbl)
             self.panel_pred = PredictionPanel()
             self.panel_ob = OrderBookPanel(self)
             self.panel_dt = DataTablePanel()
             self.panel_ai = AIPanel(self)
             self.panel_fy = FuyaoPage(self)
             self.panel_dg = DrawingGuidePage(self)
+            self.panel_trade = TradeLogPanel(self)
+            self.panel_paper = PaperTradingPanel(self)
+            self.panel_alert = PriceAlertPanel(self)
+            self.panel_pos = PositionCalcPanel(self)
+            self.panel_clock = ClockPanel(self)
             for w in (self.panel_pred, self.panel_ob, self.panel_dt,
-                      self.panel_ai, self.panel_fy, self.panel_dg):
+                      self.panel_ai, self.panel_fy, self.panel_dg,
+                      self.panel_trade, self.panel_paper, self.panel_alert,
+                      self.panel_pos, self.panel_clock):
                 self.rt_stack.addWidget(w)
-            right.setMinimumWidth(270)
+            right.setMinimumWidth(320)
             body.addWidget(right)
-            body.setSizes([200, 1000, 320])
+            body.setSizes([220, 1000, 360])
             log_wrap = QtWidgets.QWidget()
             llog = QtWidgets.QVBoxLayout(log_wrap)
             llog.setContentsMargins(4, 2, 4, 4)
@@ -3643,8 +7150,7 @@ if QT_AVAILABLE:
             m_file.addSeparator()
             m_file.addAction("退出", self.close)
             m_view = mb.addMenu("视图")
-            for label in ("预测参考", "盘口", "数据表格", "AI Agent",
-                          "Fuyao盘面", "画线指导"):
+            for label in self.rt_names:
                 a = QtGui.QAction(label, self)
                 a.triggered.connect(lambda _=False, k=label:
                                     self._switch_rt(k))
@@ -3671,6 +7177,7 @@ if QT_AVAILABLE:
             m_tools.addAction("更新缓存 / 数据工具",
                               lambda: self.open_tool_tab("数据工具"))
             m_tools.addSeparator()
+            m_tools.addAction("重选策略（全部组合）", self._rerun_strategy)
             m_tools.addAction("三档组合（当前目标持仓）",
                               lambda: self._run_report("三档组合", "tiers"))
             sub_bt = m_tools.addMenu("三档回测（相位平均）")
@@ -3691,12 +7198,36 @@ if QT_AVAILABLE:
             m_tools.addSeparator()
             m_tools.addAction("设置…", self.open_settings)
             m_help = mb.addMenu("帮助")
-            m_help.addAction("关于", lambda: QtWidgets.QMessageBox.about(
-                self, "关于",
-                f"股票形态相似度预测工具 v{getattr(_sg(), 'APP_VERSION', '?')}\n"
-                f"Qt 渲染后端: {_QT_BACKEND}\n"
-                "原 Tkinter 兼容渲染模式可在 设置→外观 切换。\n"
-                "历史统计推断仅供参考，不构成投资建议。"))
+            m_help.addAction("关于", self._show_about_dialog)
+
+        def _show_about_dialog(self):
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("关于")
+            dlg.resize(680, 640)
+            lay = QtWidgets.QVBoxLayout(dlg)
+            tb = QtWidgets.QTextBrowser()
+            tb.setHtml(_about_info_html())
+            lay.addWidget(tb, 1)
+            series, pm = _sm_brand_pixmap(460)
+            if series:
+                lbl = QtWidgets.QLabel(
+                    "外接算法：" + " / ".join(series) + "（已连接）")
+                lbl.setStyleSheet(f"color:{C_ACCENT};font-weight:bold;")
+                lay.addWidget(lbl)
+                if pm is not None:
+                    dlg._sm_logo_pix = pm
+                    lay.addWidget(QtWidgets.QLabel("Powered by"))
+                    img = QtWidgets.QLabel()
+                    img.setPixmap(pm)
+                    img.setStyleSheet("background:#000000;")
+                    lay.addWidget(img)
+            btns = QtWidgets.QHBoxLayout()
+            btns.addStretch(1)
+            ok = QtWidgets.QPushButton("确定")
+            ok.clicked.connect(dlg.accept)
+            btns.addWidget(ok)
+            lay.addLayout(btns)
+            dlg.exec()
 
         def _market_changed(self, label):
             inv = {v: k for k, v in MARKET_LABELS.items()}
@@ -3969,6 +7500,275 @@ if QT_AVAILABLE:
                 return
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(p))
 
+        def _rerun_strategy(self):
+            """重选策略（全部组合）：优先研究批量消融缓存，缺失时本地消融。"""
+            res = self.current_res()
+            if not res:
+                QtWidgets.QMessageBox.information(
+                    self, "提示", "请先【分析预测】一只股票")
+                return
+            sg = _sg()
+            try:
+                if sg.studio_active_strategy():
+                    QtWidgets.QMessageBox.information(
+                        self, "外部策略已启用",
+                        "当前使用股票策略工坊的外部策略，不参与消融选型。\n"
+                        "如需恢复内置消融，请在 设置→外部策略 选择"
+                        "「自动消融（内置策略）」并保存。")
+                    return
+            except Exception:
+                pass
+            full = res.get("full_code") or ""
+            if not full:
+                return
+            self.status_msg("读取研究批量消融全量候选...")
+
+            def work(prog):
+                fd = None
+                try:
+                    fn = getattr(sg, "load_full_ablation", None)
+                    if callable(fn):
+                        fd = fn(full)
+                except Exception:
+                    fd = None
+                abl = {}
+                if not (fd or {}).get("candidates"):
+                    try:
+                        abl = sg.load_research_ablation(full) or {}
+                    except Exception:
+                        abl = {}
+                if not (fd or {}).get("candidates") and not abl.get(
+                        "candidates"):
+                    if not getattr(sg.CFG, "LOCAL_ABLATION", False):
+                        return fd, {}, "本地消融已关闭：请从 quant 导入消融结果"
+                    rows = list(res.get("disp_rows") or [])
+                    if res.get("has_live") and rows:
+                        rows = rows[:-1]
+                    try:
+                        idx = sg.get_daily("sh000001")
+                    except Exception:
+                        idx = None
+                    abl = sg.run_ablation(full, rows, idx_rows=idx,
+                                          progress=prog) or {}
+                return fd or {}, abl, ""
+
+            w = Worker(work)
+            w.progress.connect(self.status_msg)
+            w.result.connect(lambda pack: self._show_strategy_dialog(
+                res, pack[0], pack[1], pack[2]))
+            w.error.connect(lambda e: QtWidgets.QMessageBox.warning(
+                self, "策略消融", str(e)))
+            self._keep_worker(w)
+            w.start()
+
+        def _show_strategy_dialog(self, res, full_data, abl, note=""):
+            sg = _sg()
+            full = res.get("full_code") or ""
+            cands = list((full_data or {}).get("candidates")
+                         or (abl or {}).get("candidates") or [])
+            if note:
+                QtWidgets.QMessageBox.information(self, "策略组合", note)
+                return
+            if not cands:
+                QtWidgets.QMessageBox.information(
+                    self, "策略组合", "没有可用候选，请先本地重算/同步消融")
+                return
+            rec = (abl or {}).get("recommend") or "稳健"
+            picks = {}
+            for tier, c in ((abl or {}).get("mode_candidates") or {}).items():
+                if c:
+                    picks[(c.get("algo"), c.get("mode"))] = tier
+            labels = getattr(sg, "ALGO_LABEL", {}) or {}
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle(f"全部策略组合 - {full}")
+            dlg.resize(1180, 640)
+            lay = QtWidgets.QVBoxLayout(dlg)
+            bars = (full_data or {}).get("bars") or (abl or {}).get("bars") or 0
+            tn = (full_data or {}).get("train_n") or (abl or {}).get("train_n") or 0
+            vn = (full_data or {}).get("val_n") or (abl or {}).get("val_n") or 0
+            src = (full_data or {}).get("source") or (abl or {}).get("source") or ""
+            info = QtWidgets.QLabel(
+                f"共 {len(cands)} 个组合（13算法+多维评分 × 风险档）"
+                + (f"，数据源 {src}" if src else "")
+                + f"\n回测近{bars}个交易日（训练{tn}日选型 / 验证{vn}日"
+                  "仅检验）；双击行或选中后点【应用所选策略】。")
+            info.setWordWrap(True)
+            lay.addWidget(info)
+            top = QtWidgets.QHBoxLayout()
+            arrange = QtWidgets.QComboBox()
+            arrange.addItems(["推荐/档位优先", "按算法分组", "按风险档分组",
+                              "训练年化 高→低", "验证年化 高→低",
+                              "训练胜率 高→低", "验证胜率 高→低",
+                              "验证回撤 小→大", "验证交易 多→少"])
+            top.addWidget(QtWidgets.QLabel("排列方式"))
+            top.addWidget(arrange)
+            btn_recalc = QtWidgets.QPushButton("本地重算(当前参数)")
+            top.addWidget(btn_recalc)
+            stat = QtWidgets.QLabel("")
+            top.addWidget(stat, 1)
+            lay.addLayout(top)
+            cols = ["选型", "算法", "风险档", "训年化", "训回撤", "训胜率",
+                    "训笔", "验年化", "验回撤", "验胜率", "验笔", "验盈亏比",
+                    "牛市", "熊市"]
+            tbl = QtWidgets.QTableWidget(0, len(cols))
+            tbl.setHorizontalHeaderLabels(cols)
+            tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            tbl.setSelectionMode(
+                QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            tbl.verticalHeader().setVisible(False)
+            tbl.horizontalHeader().setStretchLastSection(True)
+            lay.addWidget(tbl, 1)
+            rows_ref = []
+
+            def fmt(v, pct=True):
+                if v is None:
+                    return "-"
+                try:
+                    return f"{float(v)*100:+.1f}%" if pct else f"{float(v):.2f}"
+                except Exception:
+                    return "-"
+
+            def fmt_n(v):
+                return "-" if v is None else str(v)
+
+            algo_ord = {a: i for i, a in enumerate((
+                "macd", "kdj", "rsi", "boll", "ma_trend", "l1_pattern",
+                "l2_ind", "chip_peak", "sector_rot", "vol_ratio", "lgbm",
+                "analog", "composite"))}
+            mode_ord = {"保守": 0, "稳健": 1, "激进": 2}
+
+            def key_for(c):
+                opt = arrange.currentText()
+                tr = c.get("train") or {}
+                va = c.get("val") or {}
+                if opt == "推荐/档位优先":
+                    return (0 if picks.get((c.get("algo"), c.get("mode"))) == rec
+                            else 1 if (c.get("algo"), c.get("mode")) in picks
+                            else 2,
+                            mode_ord.get(c.get("mode"), 9),
+                            algo_ord.get(c.get("algo"), 99))
+                if opt == "按算法分组":
+                    return (algo_ord.get(c.get("algo"), 99),
+                            mode_ord.get(c.get("mode"), 9))
+                if opt == "按风险档分组":
+                    return (mode_ord.get(c.get("mode"), 9),
+                            algo_ord.get(c.get("algo"), 99))
+                seg = "val" if opt.startswith("验证") else "train"
+                m = va if seg == "val" else tr
+                if "胜率" in opt:
+                    v = m.get("winrate")
+                elif "回撤" in opt:
+                    v = -abs(m.get("mdd") or 0) if m.get("mdd") is not None \
+                        else None
+                elif "交易" in opt:
+                    v = m.get("trades")
+                else:
+                    v = m.get("ann")
+                return -float(v) if v is not None else float("inf")
+
+            def render():
+                rs = list(cands)
+                rs.sort(key=key_for)
+                rows_ref[:] = rs
+                tbl.setRowCount(len(rs))
+                for i, c in enumerate(rs):
+                    tr = c.get("train") or {}
+                    va = c.get("val") or {}
+                    tier = picks.get((c.get("algo"), c.get("mode")))
+                    mark = ("★推荐" if tier == rec else f"·{tier}") if tier else ""
+                    vals = [mark, labels.get(c.get("algo"), c.get("algo") or "?"),
+                            c.get("mode") or "-", fmt(tr.get("ann")),
+                            fmt(tr.get("mdd")), fmt(tr.get("winrate")),
+                            fmt_n(tr.get("trades")), fmt(va.get("ann")),
+                            fmt(va.get("mdd")), fmt(va.get("winrate")),
+                            fmt_n(va.get("trades")),
+                            fmt(va.get("pf"), pct=False),
+                            fmt(c.get("bull")), fmt(c.get("bear"))]
+                    col = C_ACCENT if tier == rec else (
+                        C_TITLE if tier else C_AXIS)
+                    for j, v in enumerate(vals):
+                        item = QtWidgets.QTableWidgetItem(v)
+                        item.setForeground(QtGui.QColor(col))
+                        tbl.setItem(i, j, item)
+                stat.setText(f"共 {len(rs)} 个组合｜推荐档 {rec}")
+
+            arrange.currentTextChanged.connect(lambda _t: render())
+            render()
+
+            def apply_sel():
+                r = tbl.currentRow()
+                if r < 0 or r >= len(rows_ref):
+                    return
+                c = rows_ref[r]
+                label2 = c.get("label") or labels.get(
+                    c.get("algo"), c.get("algo") or "?")
+                mode = c.get("mode") or "稳健"
+                try:
+                    sg.save_strategy(full, {
+                        "algo": c.get("algo") or "composite", "mode": mode,
+                        "params": c.get("params")
+                        or sg.CFG.RISK_PARAMS.get(mode)
+                        or sg.CFG.risk_params(),
+                        "label": label2, "ts": time.time()})
+                except Exception as e:
+                    QtWidgets.QMessageBox.warning(self, "保存策略", str(e))
+                    return
+                dlg.accept()
+                self.status_msg(
+                    f"已选策略: {label2}（缓存5日，到期自动重新消融）")
+                p = self.current_pane()
+                if p and p.code == full:
+                    p.load_code(full)
+
+            def local_recalc():
+                if not getattr(sg.CFG, "LOCAL_ABLATION", False):
+                    QtWidgets.QMessageBox.information(
+                        self, "本地消融已关闭",
+                        "当前设置为不跑本地消融；请从 quant 导入结果或在 "
+                        "设置→预测参数 勾选「允许本地消融」。")
+                    return
+                btn_recalc.setEnabled(False)
+                stat.setText("本地消融回测中（近1000日，全部组合）...")
+
+                def work(prog):
+                    rows2 = list(res.get("disp_rows") or [])
+                    if res.get("has_live") and rows2:
+                        rows2 = rows2[:-1]
+                    try:
+                        idx = sg.get_daily("sh000001")
+                    except Exception:
+                        idx = None
+                    return sg.run_ablation(full, rows2, idx_rows=idx,
+                                           progress=prog)
+
+                w = Worker(work)
+                w.result.connect(lambda a: (
+                    dlg.accept(),
+                    self._show_strategy_dialog(res, {}, a, "")
+                    if a else QtWidgets.QMessageBox.information(
+                        self, "策略消融", "本地消融未产出候选（历史过短/失败）")))
+                w.error.connect(lambda e: (
+                    btn_recalc.setEnabled(True),
+                    stat.setText("本地消融失败: " + str(e)[:80])))
+                self._keep_worker(w)
+                w.start()
+
+            btn_recalc.clicked.connect(local_recalc)
+            tbl.cellDoubleClicked.connect(lambda _r, _c: apply_sel())
+            bottom = QtWidgets.QHBoxLayout()
+            bottom.addStretch(1)
+            b_ok = QtWidgets.QPushButton("应用所选策略")
+            b_ok.clicked.connect(apply_sel)
+            b_cancel = QtWidgets.QPushButton("关闭")
+            b_cancel.clicked.connect(dlg.reject)
+            bottom.addWidget(b_ok)
+            bottom.addWidget(b_cancel)
+            lay.addLayout(bottom)
+            dlg.exec()
+
         def _maybe_auto_strategy(self, pane, res):
             """与 Tk 自动消融对齐：无策略/过期时优先 quant/研究批次，其次本地消融。"""
             sg = _sg()
@@ -4170,6 +7970,11 @@ if QT_AVAILABLE:
                 QtCore.QTimer.singleShot(80, w.refresh)
             elif key == "多股同屏":
                 QtCore.QTimer.singleShot(80, w.refresh)
+            elif key == "信号胜率":
+                QtCore.QTimer.singleShot(100, w.auto_run)
+            elif key == "基本面":
+                if w.code.text().strip():
+                    QtCore.QTimer.singleShot(100, w.fetch)
             return w
 
         def _open_tools_menu(self):
@@ -4194,8 +7999,8 @@ if QT_AVAILABLE:
                 self._sync_active_chart()
             elif meta.get("kind") == "tool":
                 key = meta.get("key")
-                if key == "信号胜率" and hasattr(w, "run"):
-                    pass
+                if key == "信号胜率" and hasattr(w, "auto_run"):
+                    QtCore.QTimer.singleShot(80, w.auto_run)
             self._last_idx = idx
 
         def _sync_active_chart(self):
@@ -4217,14 +8022,41 @@ if QT_AVAILABLE:
                 f"<p style='color:{C_AXIS}'>"
                 f"AI 会话已切换到 {(res.get('quote') or {}).get('name') or ''}"
                 f"（{res.get('full_code') or ''}），可直接提问分析。</p>")
+            try:
+                self.panel_ai.set_res(res)
+            except Exception:
+                pass
+            for pan in (getattr(self, "panel_alert", None),
+                        getattr(self, "panel_paper", None),
+                        getattr(self, "panel_trade", None),
+                        getattr(self, "panel_pos", None)):
+                if pan is not None and hasattr(pan, "on_res"):
+                    try:
+                        pan.on_res(res)
+                    except Exception:
+                        pass
             q = res.get("quote") or {}
             self.code_edit.setText((res.get("full_code") or "")[2:])
             self._set_info(res)
+            try:
+                self.phase_lbl.setText(
+                    "市场状态 ● " + str(res.get("phase", "时间未知"))
+                    + ("（未开盘·预测锚定昨收）"
+                       if res.get("pre_open") else ""))
+            except Exception:
+                pass
             p = pane or self.current_pane()
             if p:
                 try:
-                    v = p.chart._get_view(p.chart._cur_n(), p.chart.pan)
-                    self.panel_dt.set_view(res, v)
+                    self.panel_dt.set_view(
+                        res, p.chart._get_view(p.chart._cur_n(),
+                                               p.chart.pan))
+                except Exception:
+                    pass
+            tw = self._tool_widgets.get("信号胜率")
+            if tw is not None and hasattr(tw, "auto_run"):
+                try:
+                    tw.auto_run(res)
                 except Exception:
                     pass
 
@@ -4572,6 +8404,16 @@ if QT_AVAILABLE:
                 self.on_chart_view()
             elif name == "Fuyao盘面":
                 self.panel_fy._tab_changed(self.panel_fy.sub.currentIndex())
+            elif name == "价格提醒":
+                self.panel_alert.refresh()
+            elif name == "模拟交易":
+                self.panel_paper.refresh()
+            elif name == "交易记录":
+                self.panel_trade.refresh()
+            elif name == "市场时钟":
+                self.panel_clock.refresh()
+            elif name == "仓位计算":
+                self.panel_pos.fill_px()
 
         def _ob_tick(self):
             if self.rt_combo.currentText() == "盘口":
@@ -4606,6 +8448,19 @@ if QT_AVAILABLE:
                 if pane is self.current_pane():
                     self._set_info(pane.res)
                     self.panel_pred.set_res(pane.res)
+                    try:
+                        self.panel_alert.check(pane.code, q.get("price"))
+                        self.panel_paper.on_tick(pane.code, q)
+                        self.panel_trade.on_tick(pane.code, q)
+                    except Exception:
+                        pass
+                    try:
+                        self.phase_lbl.setText(
+                            "市场状态 ● " + str(pane.res.get("phase", "时间未知"))
+                            + ("（未开盘·预测锚定昨收）"
+                               if pane.res.get("pre_open") else ""))
+                    except Exception:
+                        pass
                 # 更新自选表
                 self._add_or_update_watch_quote(pane.code, q)
                 if (q.get("price"), q.get("high"), q.get("low"),
