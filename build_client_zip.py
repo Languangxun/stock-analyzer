@@ -28,7 +28,7 @@ DIST = os.path.join(HERE, "dist")
 DB = os.path.join(HERE, "stock_cache.db")
 FILES = [
     "stock_gui.py", "stock_predict.py", "auto_lines.py", "ablation_quant.py",
-    "stock_store.py", "tools/migrate_bars.py",
+    "stock_store.py", "stock_qt.py", "tools/migrate_bars.py",
     "README.md", "LICENSE", "PLUGIN_API.md", "requirements-client.txt",
 ]
 PLUGIN_DIR = "plugins"

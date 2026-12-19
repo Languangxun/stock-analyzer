@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.95"
+APP_VERSION = "7.5.96"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -25274,6 +25274,7 @@ class App:
         self._bottom_lines = (5 if self.compact
                               else max(6, min(12, sh // 130)))
         self.settings = {"theme": "dark", "updown": "red_up",
+                       "renderer": "tk",
                        "ma_colors": {}, "boll_colors": {}, "ind_w": 1}
         self.api_key = ""
         self.api_key_source = ""
@@ -36783,6 +36784,11 @@ class App:
                                                 fallback="dark")
                 self.settings["updown"] = cp.get("ui", "updown",
                                                  fallback="red_up")
+                _rd = str(cp.get("ui", "renderer", fallback="tk")
+                          or "tk").strip().lower()
+                self.settings["renderer"] = (
+                    "pyside6" if _rd in ("pyside6", "qt", "pyside")
+                    else "tk")
                 # 指标线颜色 / 粗细（设置→自定义；缺则用主题默认）
                 ma_raw = cp.get("ui", "ma_colors", fallback="").strip()
                 if ma_raw:
@@ -36881,6 +36887,7 @@ class App:
             pass
         cp.set("ui", "theme", self.settings["theme"])
         cp.set("ui", "updown", self.settings["updown"])
+        cp.set("ui", "renderer", self.settings.get("renderer", "tk"))
         # 指标线：颜色 / 粗细
         try:
             ma_str = ";".join(f"{k}={v}" for k, v in
@@ -42037,6 +42044,21 @@ class App:
         ttk.Radiobutton(frm, text="绿涨红跌", variable=ud_var,
                         value="green_up").grid(row=1, column=2, sticky="w")
 
+        # v7.5.96：渲染模式（PySide6 新渲染 / Tkinter 原兼容，重启生效）
+        ttk.Label(frm, text="渲染模式").grid(row=2, column=0, sticky="w",
+                                            pady=4)
+        renderer_var = tk.StringVar(
+            value="PySide6" if self.settings.get("renderer") == "pyside6"
+            else "Tkinter 兼容")
+        ttk.Combobox(frm, textvariable=renderer_var, width=14,
+                     state="readonly",
+                     values=("Tkinter 兼容", "PySide6")).grid(
+                         row=2, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Label(frm, text="（重启后生效；未安装 PySide6 自动回退 Tkinter）",
+                  foreground=AXIS_TXT,
+                  font=("Microsoft YaHei", 8)).grid(
+                      row=2, column=3, sticky="w", pady=4)
+
         # ---- 指标线：颜色 / 粗细（自定义）----
         # 用 LabelFrame 把整段包起来：标题在最上、内部表格化（左名字右色块）、
         # grid_columnconfigure 自动调列宽，避免手算 px（v6.1.10 反馈）。
@@ -43354,6 +43376,8 @@ class App:
         def save():
             self.settings["theme"] = theme_var.get()
             self.settings["updown"] = ud_var.get()
+            self.settings["renderer"] = (
+                "pyside6" if renderer_var.get() == "PySide6" else "tk")
             self.settings["ma_colors"] = dict(ma_store)
             self.settings["boll_colors"] = dict(boll_store)
             try:
@@ -45416,12 +45440,51 @@ DRAWING_GUIDE_TEXT = """\
 
 
 
+def _configured_renderer():
+    """读取渲染模式：--renderer / STOCK_RENDERER / ini [ui] renderer。"""
+    try:
+        for i, a in enumerate(sys.argv):
+            if a == "--renderer" and i + 1 < len(sys.argv):
+                v = str(sys.argv[i + 1]).strip().lower()
+                return "pyside6" if v in ("pyside6", "qt", "pyside") else "tk"
+            if a.startswith("--renderer="):
+                v = a.split("=", 1)[1].strip().lower()
+                return "pyside6" if v in ("pyside6", "qt", "pyside") else "tk"
+        env = (os.environ.get("STOCK_RENDERER") or "").strip().lower()
+        if env:
+            return "pyside6" if env in ("pyside6", "qt", "pyside") else "tk"
+    except Exception:
+        pass
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(INI_PATH, encoding="utf-8")
+        v = str(cp.get("ui", "renderer", fallback="tk") or "tk").strip().lower()
+        return "pyside6" if v in ("pyside6", "qt", "pyside") else "tk"
+    except Exception:
+        return "tk"
+
+
 def main():
     try:
         import sys
         sys.stdout.reconfigure(errors="replace")
     except Exception:
         pass
+    if _configured_renderer() == "pyside6":
+        try:
+            import stock_qt
+            if stock_qt.run():
+                return
+            msg = ("PySide6 渲染模式不可用（后端："
+                   f"{stock_qt.backend_name()}），已回退 Tkinter 兼容模式")
+        except Exception as e:
+            log.exception("PySide6 渲染模式启动失败，回退 Tkinter")
+            msg = f"PySide6 渲染模式启动失败，已回退 Tkinter 兼容模式：{e}"
+        log.warning(msg)
+        try:
+            print(msg, file=sys.stderr)
+        except Exception:
+            pass
     root = tk.Tk(className="stock-predict")
     App(root)
     root.mainloop()

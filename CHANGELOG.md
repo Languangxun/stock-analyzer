@@ -5,6 +5,22 @@
 
 ## 版本历史
 
+> **v7.5.96：新增 PySide6 渲染模式（原 Tkinter 保留兼容，设置可选）+ Qt 渲染优化（2026-12-19）**：
+> ①新增 `stock_qt.py`：PySide6（本地缺省可兼容 PyQt6 同 API 备选）主窗口与
+> `QPainter` 矢量K线画布（蜡烛/MA5/20/60/成交量/预测幽灵/右侧未来留白、
+> 滚轮缩放 10~800、拖拽平移/双击回最新、十字光标读数），自选池/分析结果
+> 摘要/后台分析线程（`AnalyzeWorker`），支持菜单切换渲染模式。②原 Tkinter
+> 界面完整保留为兼容渲染模式（默认），设置→外观新增「渲染模式」下拉
+> （Tkinter 兼容 / PySide6，重启生效），ini `[ui] renderer=pyside6|tk`；
+> 启动 `main()` 按 `--renderer` / `STOCK_RENDERER` / ini 选择，PySide6
+> 不可用或启动异常自动回退 Tkinter 并记录提示。③渲染优化：Qt 侧
+> `WA_OpaquePaintEvent` 双缓冲局部重绘、`QPainterPath` 批量画 MA 折线、
+> 仅按可见窗口切片（复用 `slice_view`）、分析放 QThread 不阻塞 UI；Tk 兼容
+> 模式继续复用同一唯一算法源与缓存层。`requirements-client.txt` 增
+> `PySide6>=6.6`，`build_client_zip.py` 打包 `stock_qt.py`；
+> `APP_VERSION=7.5.96`，`stock_predict.py` 由 `build_cli.py` 重新生成；
+> README / ARCHITECTURE 同步。
+
 > **v7.5.95：K线缩放范围放宽 + 最新K线右侧可继续拖拽留白（2026-12-19）**：
 > ①**最大缩放更宽容**：日K显示根数范围 20~250 放宽为 **10~800**
 > （`MIN_SHOW_N/MAX_SHOW_N`），滚轮/键盘缩放步长随当前根数自适应
