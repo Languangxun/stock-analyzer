@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.5.99，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.6.0，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -140,6 +140,133 @@ def _mix(c1, c2, t):
 
 
 if QT_AVAILABLE:
+    class StartupSplash(QtWidgets.QWidget):
+        """纯黑全屏启动页：居中圆角 Logo + 克制细进度条 + 淡入淡出。"""
+        def __init__(self):
+            super().__init__(None, QtCore.Qt.WindowType.FramelessWindowHint
+                             | QtCore.Qt.WindowType.SplashScreen)
+            self.setStyleSheet("background:#000000;")
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self._logo = None
+            self._progress = 0.0
+            self._fade_done = None
+            self._fade_anim = None
+            self._timer = QtCore.QTimer(self)
+            self._timer.timeout.connect(self._step)
+            self._load_logo()
+            try:
+                self.setWindowOpacity(0.0)
+                self._fade_anim = QtCore.QPropertyAnimation(self, b"windowOpacity")
+                self._fade_anim.setDuration(280)
+                self._fade_anim.setStartValue(0.0)
+                self._fade_anim.setEndValue(1.0)
+                self._fade_anim.setEasingCurve(
+                    QtCore.QEasingCurve.Type.OutCubic)
+                self._fade_anim.start()
+            except Exception:
+                pass
+
+        def _load_logo(self):
+            cands = [os.path.join(HERE, "assets", "logo.png"),
+                     os.path.join(HERE, "assets", "smlogo.png"),
+                     os.path.join(HERE, "logo.png"),
+                     os.path.join(HERE, "smlogo.png")]
+            for path in cands:
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    pm = QtGui.QPixmap(path)
+                    if pm.isNull():
+                        continue
+                    sz = 164
+                    pm = pm.scaled(sz, sz,
+                                   QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                                   QtCore.Qt.TransformationMode.SmoothTransformation)
+                    # 切圆角：QPainterPath 圆角矩形裁剪到透明底 QPixmap
+                    w, h = pm.width(), pm.height()
+                    out = QtGui.QPixmap(w, h)
+                    out.fill(QtCore.Qt.GlobalColor.transparent)
+                    qp = QtGui.QPainter(out)
+                    qp.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                    path2 = QtGui.QPainterPath()
+                    path2.addRoundedRect(QtCore.QRectF(0, 0, w, h),
+                                         min(w, h) * 0.22,
+                                         min(w, h) * 0.22)
+                    qp.setClipPath(path2)
+                    qp.drawPixmap(0, 0, pm)
+                    qp.end()
+                    self._logo = out
+                    return
+                except Exception:
+                    continue
+
+        def showEvent(self, e):
+            super().showEvent(e)
+            self._timer.start(30)
+
+        def _step(self):
+            self._progress = min(1.0, self._progress + 0.022)
+            self.update()
+
+        def fade_out(self, done=None):
+            try:
+                self._timer.stop()
+            except Exception:
+                pass
+            self._fade_done = done
+            try:
+                anim = QtCore.QPropertyAnimation(self, b"windowOpacity")
+                anim.setDuration(320)
+                anim.setStartValue(max(0.0, self.windowOpacity()))
+                anim.setEndValue(0.0)
+                anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+                anim.finished.connect(self._fade_finished)
+                self._fade_anim = anim
+                anim.start()
+            except Exception:
+                self._fade_finished()
+
+        def _fade_finished(self):
+            cb, self._fade_done = self._fade_done, None
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            W, H = self.width(), self.height()
+            p.fillRect(0, 0, W, H, QtGui.QColor("#000000"))
+            cx, cy = W // 2, H // 2 - 30
+            if self._logo is not None:
+                lw, lh = self._logo.width(), self._logo.height()
+                p.drawPixmap(int(cx - lw / 2), int(cy - lh / 2), self._logo)
+            else:
+                p.setPen(QtGui.QColor("#f0b90b"))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 30,
+                                      QtGui.QFont.Weight.Bold))
+                p.drawText(QtCore.QRectF(0, cy - 40, W, 80),
+                           QtCore.Qt.AlignmentFlag.AlignCenter, "S")
+            # 克制标题：一行细字，无光效
+            p.setPen(QtGui.QColor("#f5f5f5"))
+            p.setFont(QtGui.QFont("Microsoft YaHei", 12))
+            p.drawText(QtCore.QRectF(0, cy + 106, W, 24),
+                       QtCore.Qt.AlignmentFlag.AlignCenter,
+                       "股票形态相似度预测工具")
+            # 细进度条（200px × 2px）
+            bw, bh = 200, 2
+            bx, by = cx - bw // 2, cy + 146
+            p.fillRect(bx, by, bw, bh, QtGui.QColor("#242424"))
+            p.fillRect(bx, by, int(bw * self._progress), bh,
+                       QtGui.QColor("#e8e8e8"))
+            p.setPen(QtGui.QColor("#777777"))
+            p.setFont(QtGui.QFont("Microsoft YaHei", 8))
+            p.drawText(QtCore.QRectF(0, by + 14, W, 18),
+                       QtCore.Qt.AlignmentFlag.AlignCenter,
+                       "正在加载行情、K线与预测引擎…")
+            p.end()
+
     class Worker(QtCore.QThread):
         """通用后台任务线程：fn(progress_cb) -> object。"""
         result = Signal(object)
@@ -216,6 +343,9 @@ if QT_AVAILABLE:
             self._hover_timer.setSingleShot(True)
             self._hover_timer.setInterval(16)
             self._hover_timer.timeout.connect(self.update)
+            self._pen_cache = {}
+            self._brush_cache = {}
+            self._font_cache = {}
 
         # ---- 数据/状态 ----
         def set_res(self, res, reset=True):
@@ -294,6 +424,31 @@ if QT_AVAILABLE:
             self._cache_view = v
             return v
 
+        def _pen(self, color, width=1):
+            key = (color, width)
+            pen = self._pen_cache.get(key)
+            if pen is None:
+                pen = QtGui.QPen(QtGui.QColor(color), width)
+                self._pen_cache[key] = pen
+            return pen
+
+        def _brush(self, color):
+            b = self._brush_cache.get(color)
+            if b is None:
+                b = QtGui.QBrush(QtGui.QColor(color))
+                self._brush_cache[color] = b
+            return b
+
+        def _font(self, size, bold=False, family="Microsoft YaHei"):
+            key = (size, bold, family)
+            f = self._font_cache.get(key)
+            if f is None:
+                f = QtGui.QFont(family, size)
+                if bold:
+                    f.setBold(True)
+                self._font_cache[key] = f
+            return f
+
         # ---- 交互 ----
         def wheelEvent(self, e):
             if self.res is None:
@@ -351,7 +506,8 @@ if QT_AVAILABLE:
                     self.pan = np
                     self._hover = None
                     self._cache_key = None
-                    self.update()
+                    if not self._hover_timer.isActive():
+                        self._hover_timer.start()
                     self.viewChanged.emit()
                 return
             if self.res is not None and self._geom:
@@ -626,7 +782,7 @@ if QT_AVAILABLE:
                           "span": span, "xs": xs, "ymap": ymap}
 
             # 网格/价格刻度
-            p.setFont(QtGui.QFont("Consolas", 8))
+            p.setFont(self._font(8, family="Consolas"))
             for k in range(5):
                 val = lo + (hi - lo) * k / 4
                 y = ymap(val)
@@ -699,10 +855,10 @@ if QT_AVAILABLE:
                     hgt = max(1.0, float(val) / vmax * max(8, vol_h - 2))
                 except Exception:
                     continue
-                col = QtGui.QColor(C_UP if up else C_DOWN)
                 p.fillRect(QtCore.QRectF(xs(i) - bw * 0.31,
                                          vol_rect[1] + (vol_h - hgt),
-                                         max(1.0, bw * 0.62), hgt), col)
+                                         max(1.0, bw * 0.62), hgt),
+                           self._brush(C_UP if up else C_DOWN))
 
             # 蜡烛/预测幽灵
             ghost_lab = ("T+1预测", "T日预测", "T+5预测", "T+10预测",
@@ -718,8 +874,9 @@ if QT_AVAILABLE:
                 x = xs(i)
                 dstr = str(b.get("date") or "")
                 if dstr in ghost_lab:
-                    p.setPen(QtGui.QPen(QtGui.QColor(C_PRED), 1,
-                                        QtCore.Qt.PenStyle.DashLine))
+                    pen = QtGui.QPen(self._pen(C_PRED, 1))
+                    pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                    p.setPen(pen)
                     p.drawLine(QtCore.QPointF(x, ymap(h)),
                                QtCore.QPointF(x, ymap(l)))
                     y1, y2 = sorted((ymap(o), ymap(c)))
@@ -727,14 +884,15 @@ if QT_AVAILABLE:
                                              max(1.0, y2 - y1)))
                     continue
                 up = c >= o
-                col = QtGui.QColor(C_UP if up else C_DOWN)
-                p.setPen(QtGui.QPen(col, 1))
+                col = C_UP if up else C_DOWN
+                p.setPen(self._pen(col, 1))
                 p.drawLine(QtCore.QPointF(x, ymap(h)),
                            QtCore.QPointF(x, ymap(l)))
                 y1, y2 = sorted((ymap(o), ymap(c)))
                 if y2 - y1 < 1:
                     y2 = y1 + 1
-                p.fillRect(QtCore.QRectF(x - cw / 2, y1, cw, y2 - y1), col)
+                p.fillRect(QtCore.QRectF(x - cw / 2, y1, cw, y2 - y1),
+                           self._brush(col))
                 # 集合竞价/预测? no
             # 盘中T日预测叠加
             td = v.get("tday_pred")
@@ -3668,6 +3826,7 @@ if QT_AVAILABLE:
             sc("Ctrl+Tab", lambda: self._cycle_tab(1))
             sc("Ctrl+Shift+Tab", lambda: self._cycle_tab(-1))
             sc("F2", self._rename_current_tab)
+            sc("F11", self._toggle_fullscreen)
             for n in (1, 2, 4):
                 sc(f"Ctrl+{n}", lambda n=n: self.set_split(n))
 
@@ -4480,6 +4639,12 @@ if QT_AVAILABLE:
             dlg = SettingsDialog(self)
             dlg.exec()
 
+        def _toggle_fullscreen(self):
+            if self.isFullScreen():
+                self.showMaximized()
+            else:
+                self.showFullScreen()
+
         def _set_renderer(self, mode):
             if _write_renderer_mode(mode):
                 QtWidgets.QMessageBox.information(
@@ -4515,7 +4680,7 @@ if QT_AVAILABLE:
 
 
 def run(argv=None):
-    """启动 Qt 渲染模式；不可用时返回 False（调用方回退 Tkinter）。"""
+    """启动 Qt 渲染模式：纯黑全屏启动页（圆角Logo/克制进度）+ 主窗最大化。"""
     if not QT_AVAILABLE:
         return False
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(
@@ -4524,8 +4689,35 @@ def run(argv=None):
         app.setStyle("Fusion")
     except Exception:
         pass
+    t0 = time.time()
+    splash = StartupSplash()
+    try:
+        splash.showFullScreen()
+        app.processEvents()
+    except Exception:
+        pass
     win = MainWindow()
-    win.show()
+    win.hide()
+
+    def reveal():
+        def done():
+            try:
+                win.showMaximized()
+                win.raise_()
+                win.activateWindow()
+            except Exception:
+                win.show()
+            try:
+                splash.close()
+            except Exception:
+                pass
+        try:
+            splash.fade_out(done)
+        except Exception:
+            done()
+
+    delay = max(120, int(720 - (time.time() - t0) * 1000))
+    QtCore.QTimer.singleShot(delay, reveal)
     app.exec()
     return True
 
