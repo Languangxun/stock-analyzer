@@ -5,6 +5,88 @@
 
 ## 版本历史
 
+> **v7.5.85：默认 DuckDB 行情库（2600 万行迁移 + 路由层，2026-12-19）**：
+> 日K缓存从 SQLite 行式表改为 **DuckDB 列存表**（`data/stock_cache.duckdb`，
+> 主键 code,date）。`db_conn` 返回 `stock_store.DBRouter`，按 SQL 语义路由：
+> 涉及 `daily_bars` 且不与其他表 join 的语句走 DuckDB，其余仍走 SQLite；
+> `stock_store.py` 缺失/未装 duckdb 时自动退回 SQLite，行为不变。
+> 迁移：`python3 tools/migrate_bars.py`（2600 万行 86.4s；SQLite 3.99GB →
+> DuckDB 2.66GB）。实测：`GROUP BY code MAX(date)` 4508ms→90ms、
+> `GROUP BY code COUNT(*)` 1250ms→31ms、`COUNT WHERE code LIKE 'sh%'`
+> 1269ms→15ms、单股全历史读 13ms→22ms。新增 `stock_store.py`（建表/迁移/
+> 读取/批量 upsert/Parquet 导出）与 `tools/migrate_bars.py`；
+> `requirements-client.txt` 增 `duckdb>=2.0`；`data/`（DuckDB/Parquet 导出）
+> 入 .gitignore；`APP_VERSION=7.5.85`，CLI 重新生成。
+
+> **v7.5.84：Fuyao 首选源 + 前复权写库事故修复（2026-12-19）**：
+> ①**Fuyao 提为 A股首选源**：K线源链、单只行情快照、批量行情快照均优先
+> Fuyao（未配 Key 自动跳过；旧 `kline_srcs` 由迁移 `2026-12-19.1` 一次性把
+> Fuyao 提到链首）；`_fetch_fuyao` A股维持「不复权 × 新浪后复权因子」
+> （实测 4 只 534 日与库内后复权 ratio 恒为 1.0），新浪因子不可得时改为
+> **软失败**（不再退 Fuyao 前复权写库）。②**修复前复权写库事故**：同花顺
+> 前复权源整段替换后 `_sync_adjust` 网络失败残留旧 hfq 缩放 k，导致
+> sh605499 等 21 只 K线显示价与真实价按固定比例错位（62.48 vs 117.64、
+> 预测 P10/P50/P90 全 68.73、布林带/支撑压力全部失真）。护栏：同花顺源
+> 强制 k=1；`_sync_adjust` 增加本地 quote_cache 参考价兜底；`get_daily`
+> 缓存命中前缩放自检（偏差>2% 强制重拉，远端更旧不覆盖；拉取失败就地
+> 修 k）；整段替换后显式失效 `_ROWS_CACHE`（COUNT/MAX 未变时签名缓存会
+> 返回旧序列，k 被误算成 1）。③**Fuyao 最佳实践盘面迁到右侧栏**：
+> 主界面右侧栏下拉新增「Fuyao盘面」面板，内部 4 子标签页（涨停情绪 /
+> 热股雷达 / 龙虎榜 / 异动监控），切到面板自动加载当前子页；列宽紧凑 +
+> 纵/横滚动条，双击行仍可主界面分析。`APP_VERSION=7.5.84`，CLI 重新生成；
+> 2.1 节与 README/CHANGELOG 同步。
+
+> **v7.5.83：Fuyao 最佳实践盘面（工具窗 4 个标签页，2026-12-19）**：
+> 从 Fuyao 最佳实践库落地 4 个盘面场景为「工具」窗口新标签页（懒加载 +
+> 60s 自动缓存 + 刷新按钮；未配置 Key 时提示设置→数据源；双击行跳转主界面
+> 分析；数据函数纯标准库并行复用 Fuyao 0.06s 请求间隔）：①**涨停情绪**：
+> `limit-up-statistics` 摘要（封板率/涨停/开板/最高板/晋级率）+ 最近交易日
+> 解析（周末/节假日用 `trade_date` 回补 `date_ms`，休市日仍显示上一交易日）
+> + 涨停/炸板/跌停池（按连板/开板/时间排序，200 条）与近 30 日连板天梯
+> 矩阵，下拉切换视图；②**热股雷达**：24 小时/小时榜「热股榜 + 飙升榜」双表
+> 并排，选中行异步查 `hot-stock-rank-trend` 近 20 日排名走势（日期:名次）；
+> ③**龙虎榜**：全部/机构榜/游资榜，股票表含涨跌/净买/净占比/机构净买/
+> 游资净买/上榜区间/原因概念，游资榜按游资聚合净买与关联股票；④**异动监控**：
+> A股自选池行情快照 + 当日异动原因批量查询（50/批）+ 当前严重异动/重点监控
+> 名单，自选行显示现价/涨跌/异动标签/解读/关键词。新增数据函数
+> `fetch_fuyao_limit_overview` / `fetch_fuyao_hot_radar` /
+> `fetch_fuyao_hot_rank_trend` / `fetch_fuyao_dragon_tiger` /
+> `fetch_fuyao_watchlist_anomaly`；`APP_VERSION=7.5.83`，CLI 重新生成；
+> 2.1 节与 README/CHANGELOG 同步。
+
+> **v7.5.82：Fuyao 请求提速 + 国内期货日K兜底（2026-12-18）**：
+> ①**提速**：`_http_get` 支持 per-call `min_interval`，Fuyao 专用起始间隔
+> 0.06s（原全局 0.16s）；快照 `_fuyao_snapshot_map` 改**分片并行**
+> （最多 4 并发；A股/指数单请求 400 代码、ETF 100 代码，4 类混合标的
+> 3 请求并行）；A股历史 K 线与新浪复权因子**并行发出**（首拉延迟约减半）。
+> 实测：4 只跨 3 类快照 487→289ms，A股完整日K 389→248ms，ETF 236→213ms，
+> 指数 255→235ms，单只快照 168ms 不变。②**国内期货日K兜底**：
+> `_fetch_fuyao_fut_daily` 支持 `fuau0` 等 1~2 字母连续合约（自动拉取
+> `/api/futures/contracts/main-continuous-list` 映射主连如 `AUZL.SHF`，
+> 24h 缓存；成交量单位手），仅在 `fetch_market_daily` 的 quant/新浪/Yahoo
+> 竞速全失败且配置 Key 时作为末位兜底，不改变现有竞速速度/优先级。
+> ③**范围说明**：Fuyao 当前仅提供 A股/ETF/LOF/A股指数/国内期货/期权/资讯
+> 等行情，**不提供港股/美股个股行情**（港股仅新股递表/认购与快讯栏目；
+> 实测 `00700.HK` 检索为空、快照/历史报无效代码），港股/美股继续走原
+> quant/Yahoo/腾讯链路，不伪造映射。`APP_VERSION=7.5.82`，`stock_predict.py`
+> 重新生成；2.1 节与 README/CHANGELOG 同步。
+
+> **v7.5.81：Fuyao（同花顺金融数据 API）可选行情源（2026-12-18）**：
+> 兼容 Fuyao REST 源但**不内置任何 Key、不默认接入**（运行时有效 Key：
+> 环境变量 `FUYAO_API_KEY` > ini `[data] fuyao_api_key`；留空不发起请求）。
+> ①新增日K源 `_fetch_fuyao`：A股 `/api/a-share/prices/historical`（不复权
+> × 新浪乘法后复权因子，与库内真后复权同口径零漂移；因子不可得退回源端
+> forward）、ETF/LOF `/api/fund/market/historical`（前复权，5年窗口）、
+> 指数 `/api/a-share-index/prices/historical`（5年窗口），成交量股→手 /100；
+> 作为内置源「Fuyao」追加内置源链尾（未配 Key 自动跳过，设置可调序/停用），
+> 并支持自定义源类型 `fuyao`；②行情快照 `_fetch_quote_fuyao` / 批量
+> `_batch_fuyao` 接在腾讯/新浪/东财之后（股票/ETF/指数分别调用快照接口，
+> 中文名取本地 stocks，时间按 A 股时段合成（盘中用当前时间/休市回落上一交易日 15:00），批量源支持部分缺失补拉；
+> ③设置→数据源新增 Fuyao API Key/Base URL 输入（仅本机 ini，不写代码/
+> 发布包），`aicubes.cn` 纳入国内直连域名，`stock_firstaid.py --check`
+> 配置 Key 时追加 Fuyao 体检；`APP_VERSION=7.5.81`，`stock_predict.py`
+> 重新生成；2.1 节与 README/CHANGELOG 同步。
+
 > **v7.5.80：技术文档扩写（ARCHITECTURE 新增 3.19-3.24 与 4.4，2026-12-13）**：
 > 把散落在代码注释/README 的硬技术细节沉淀为六个权威小节——外接算法
 > sm701/sm702 深度架构（模型工厂/特征管线/概率融合/缓存键/加密日线

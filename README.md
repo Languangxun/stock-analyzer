@@ -304,6 +304,18 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   页面永远停在「后台计算中…」——改按「代码+策略签名」比对，策略未变照常
   渲染，策略已变自动按新策略重算；②工具窗在分析前打开时给出明确提示，
   分析完成后自动补算；③结果顶部标注「当前策略 + 回测窗口」；
+- **Fuyao 首选源 + 右侧栏盘面（v7.5.84）**：配置 Fuyao API Key 后，A 股
+  日K源链、单只行情快照、批量行情快照均**优先 Fuyao**（未配 Key 自动跳过；
+  `adjust=none` × 新浪后复权因子与库内后复权逐日一致）；主界面右侧栏下拉
+  新增 **「Fuyao盘面」** 面板（内部 4 个子标签页，未配 Key 时提示设置→数据源）
+  ——**涨停情绪**（封板率/晋级率摘要 + 涨停/炸板/跌停池 + 近30日连板天梯，
+  周末自动回补最近交易日）、**热股雷达**（24小时/小时榜热股榜+飙升榜并排，
+  选中行看近20日热榜排名走势）、**龙虎榜**（全部/机构/游资榜，净买/净占比/
+  原因概念/游资聚合）、**异动监控**（自选A股快照+当日异动原因+当前严重异动/
+  重点监控名单）；表格双击行可直接切主界面分析；切到面板/切换子页懒加载、
+  刷新按钮手动更新。**前复权写库护栏**：换源整段替换后 `adjust.k` 残留会被
+  缓存命中前的缩放自检发现（显示价与快照偏差>2%），自动重拉 Fuyao / 就地
+  修复 k，避免 K线与预测价格再次错位。
 
 ## 快速开始
 
@@ -1302,12 +1314,16 @@ python auto_lines.py --csv bars.csv --days 240
 ## 数据与缓存
 
 - **行情源**（多源容灾，细节见 `ARCHITECTURE.md` 2.1）：
-  - **快照**：腾讯 → 新浪 → 东财；自选/指数批量走 `fetch_batch_quotes`；
+  - **快照（v7.5.84）**：A股优先 **Fuyao**（配置 Key 后）→ 腾讯 → 新浪 →
+    东财；自选/指数批量走 `fetch_batch_quotes`（同样 Fuyao 批量首选，
+    缺码由腾讯/新浪补齐）；未配 Key 时仍是原 腾讯→新浪→东财 链；
   - **涨跌停**：东财 `push2ex` 涨停/跌停池（总家数/连板），失败回退
     东财 `clist` 涨跌幅排序 + 本地按板块/ST 涨停价过滤（60s 缓存）；
-  - **日K（v7.5.19 默认源分级）**：
-    - A股：**quant 机首选**（Tailscale 内网 REST，与 sm70x/global_daily
-      同源实时库，A股+ETF 可用、北交不覆盖）→ 失效按原链轮换：
+  - **日K（v7.5.84 Fuyao 首选）**：
+    - A股：**Fuyao 首选**（配置 Key 后；`adjust=none` × 新浪后复权因子，
+      与库内真乘法后复权逐日一致；未配 Key 自动跳过）→ quant 机（Tailscale
+      内网 REST，与 sm70x/global_daily 同源实时库，A股+ETF 可用、北交不覆盖）
+      → 失效按原链轮换：
       腾讯**不复权** × 新浪后复权因子 = **真乘法后复权**（2026-09-27
       全链切换；腾讯 hfq 实测为分段仿射、日收益被逐股缩放，已弃用）；
       ETF/LOF 无有效因子时用腾讯 qfq，指数用不复权；**v6.5.9 起多源
@@ -1333,12 +1349,32 @@ python auto_lines.py --csv bars.csv --days 240
     - 各级备用源全保留，任一级失败自动落下一级；quant 地址可配
       `ini [data] quant_url` / 环境变量 `QUANT_URL`（none/off/0 停用；
       无 tailnet 环境自动熔断跳过）；
+    - **可选 Fuyao（同花顺金融数据 API，v7.5.81；v7.5.84 起首选）**：兼容
+      该源但**不内置 Key**——留空 `[data] fuyao_api_key` 且未设环境变量
+      `FUYAO_API_KEY` 时不发起任何请求；配置后 A股/ETF/指数日K与行情快照
+      优先（设置→数据源可填 Key/Base URL，或 ini
+      `[data] fuyao_base_url` 换基址/填 `none` 停用；内置源「Fuyao」可调序
+      或停用，也支持自定义源类型 `fuyao`）。行情域名 `aicubes.cn` 走国内
+      直连优先通道；`stock_firstaid.py --check` 在配置 Key 时会追加该源体检；
+      **v7.5.82 起**快照分片并行（最多 4 并发；A股/指数单请求 400 代码、
+      ETF 100 代码）、A股日K与复权因子并行（4 类混合快照约 0.29s、A股完整
+      日K约 0.25s），并新增国内期货连续合约日K末位兜底（`fuau0`→`AUZL.SHF`，
+      仅在 quant/新浪/Yahoo 全失败时启用）。**该 API 不提供港股/美股个股
+      行情**（港股仅打新/快讯），港股/美股仍走原 quant/Yahoo/腾讯链路；
     **v7.5.18 新增 quant 机源（链尾）**：Tailscale 内网 quant 机 REST
     `/api/kline`（五市场同构编码，与 sm70x/global_daily 同一实时库，
     A股+ETF 可用、北交不覆盖）；同轮起多市场日K（港/美/期/加密）也改
     **quant → TD(美股) → Yahoo** 三级；地址可配 `ini [data] quant_url` /
     环境变量 `QUANT_URL`（none/off/0 停用；无 tailnet 环境该源自动熔断
     跳过，不影响其它源）；
+  - **本地库（v7.5.85 默认 DuckDB）**：`data/stock_cache.duckdb` 为日K列存库
+    （2600 万行，主键 code,date）；`db_conn` 返回 `stock_store.DBRouter`，
+    daily_bars 走 DuckDB、其余表仍走 SQLite。未装 duckdb 自动退回 SQLite。
+    迁移：`python3 tools/migrate_bars.py`（2600 万行 86.4s；SQLite 3.99GB →
+    DuckDB 2.66GB；`GROUP BY code MAX(date)` 4508ms→90ms、
+    `GROUP BY code COUNT(*)` 1250ms→31ms、`COUNT WHERE code LIKE 'sh%'`
+    1269ms→15ms、单股读 13ms→22ms）。`stock_store.export_parquet()` 可导出
+    Parquet。
   - **板块**：东财 clist → 腾讯行业榜 → akshare（可选依赖）；
   - **代理**：国内域名直连优先、代理兜底，被拒自动旁路 120s；
     Tailscale 内网地址（`*.ts.net` / `100.x`）始终直连；

@@ -1,0 +1,10 @@
+# StockModel 公共入口：把自定义域名整体反代到 quant 上的平台
+# 上游是 Tailscale Funnel，接受任意 Host，因此 Netlify 侧只做透明转发。
+[build]
+  publish = "."
+
+[[redirects]]
+  from = "/*"
+  to = "https://quant.tail6a6cc8.ts.net/:splat"
+  status = 200
+  force = true

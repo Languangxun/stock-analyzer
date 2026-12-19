@@ -200,6 +200,47 @@ def v_ths(base):
     return build, check
 
 
+def _fuyao_conf():
+    """可选源 Fuyao 配置（环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key）。"""
+    cp = _load_ini()
+    key = ((os.environ.get("FUYAO_API_KEY") or "").strip()
+           or cp.get("data", "fuyao_api_key", fallback="").strip())
+    if not key:
+        return "", ""
+    base = cp.get("data", "fuyao_base_url", fallback="").strip()
+    if base.lower() in ("none", "off", "0"):
+        return "", ""
+    return (base or "https://fuyao.aicubes.cn").rstrip("/"), key
+
+
+def _v_fuyao_json(min_items):
+    def check(txt):
+        try:
+            d = json.loads(txt)
+            items = (d.get("data") or {}).get("item") or []
+            return d.get("code") == 0 and len(items) >= min_items
+        except Exception:
+            return False
+    return check
+
+
+def v_fuyao_snapshot(base, key):
+    def build():
+        return (base + "/api/a-share/prices/snapshot?thscodes=002241.SZ",
+                {"X-api-key": key})
+    return build, _v_fuyao_json(1)
+
+
+def v_fuyao_hist(base, key):
+    def build():
+        now = int(time.time())
+        return (base + "/api/a-share/prices/historical?thscode=002241.SZ"
+                "&interval=1d&adjust=none"
+                f"&start={(now - 30 * 86400) * 1000}"
+                f"&end={(now + 86400) * 1000}", {"X-api-key": key})
+    return build, _v_fuyao_json(5)
+
+
 def v_sina_fut_daily():
     """国内期货日K（v7.5.64）：新浪 getDailyKLine?symbol=RB0（连续合约）。"""
     def build():
@@ -250,7 +291,16 @@ SUITES = [
 def checkup():
     """全量体检。返回 {源名: [(url, ok, detail), ...]}"""
     results = {}
-    for name, cands in SUITES:
+    suites = list(SUITES)
+    fbase, fkey = _fuyao_conf()
+    if fbase and fkey:
+        suites.append(("Fuyao行情(同花顺API)", [
+            (fbase + "/api/a-share/prices/snapshot?thscodes=002241.SZ",
+             *v_fuyao_snapshot(fbase, fkey)),
+            (fbase + "/api/a-share/prices/historical?thscode=002241.SZ&...",
+             *v_fuyao_hist(fbase, fkey)),
+        ]))
+    for name, cands in suites:
         print(f"\n-- {name} --")
         rows = []
         for url, build, check in cands:
@@ -258,6 +308,8 @@ def checkup():
             print(f"  [{'活' if ok else '挂'}] {url}\n        {detail}")
             rows.append((url, ok, detail))
         results[name] = rows
+    if not (fbase and fkey):
+        print("\n-- Fuyao(同花顺API) -- 未配置 Key，跳过（可选源，不默认接入）")
     return results
 
 

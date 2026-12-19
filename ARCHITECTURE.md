@@ -150,7 +150,9 @@
 
 **行情快照 `fetch_quote_cached`**（v6.6.2）：全代码统一走 **内存缓存 → SQLite `quote_cache` → 网络多源**；
 网络源为 **腾讯 `qt.gtimg.cn` → 新浪 `hq.sinajs.cn`（带 Referer、GBK）→ 东财 `ulist.np`**，
-任一成功即返回并回写缓存；无网络时降级返回库内旧缓存，避免界面空白。自选池名称/
+任一成功即返回并回写缓存；**v7.5.81 起配置 Fuyao Key 后追加 Fuyao 快照兜底**
+（`_fetch_quote_fuyao` / `_batch_fuyao`，按股票/ETF/指数分别路由，未配 Key 不调用），
+无网络时降级返回库内旧缓存，避免界面空白。自选池名称/
 现价/涨幅与五大指数走 `fetch_batch_quotes`（同样缓存优先，仅缺失/过期代码才联网）。
 **盘中 tick 刷新（v7.5.3）**：`App.TICK_MS=3s`，`_tick_quote_ttl()` 在 A 股
 09:10~15:05 且今日为交易日时返回 2.5s，其余（休市/周末/港美期加密）60s；
@@ -203,7 +205,7 @@ hkHSCEI→`^HSCE`、hkHSTECH→`^HSTECH`）。
 （v7.5.17，链尾兜底；见下「quant 机统一行情源」）。
 **源链可配置（v6.6.5，设置→数据源）**：`_kline_sources()` 运行时链，内置 10 源
 可启用/停用/排序（ini `[data] kline_srcs`），自定义源（`custom_kline` JSON，类型
-腾讯格式/同花顺/东财/新浪/网易，最多 10 个）追加链尾、熔断键 `自定义:名称`；
+腾讯格式/同花顺/东财/新浪/网易/Fuyao API，最多 10 个）追加链尾、熔断键 `自定义:名称`；
 「腾讯」源域与固定变体 URL 相同时自动去重；全停用且无自定义保存时回默认链；
 急救箱切换 `kline_url` 后联动重建（`_reload_kline_srcs`）。**内置源增补迁移
 （v7.5.17）**：用户存过旧源链时，新版本把链里没有的内置源追加到链尾并回写
@@ -222,6 +224,67 @@ Tailscale 内网 quant 机（`quant.tail6a6cc8.ts.net`，达事实测五市场�
 备用源全保留。base 可配 `ini [data] quant_url` > 环境变量 `QUANT_URL`
 > 默认域名，`none/off/0` 显式停用；无 tailnet 的开源环境该源失败后自动
 熔断跳过。
+
+**Fuyao（同花顺金融数据 API）可选源（v7.5.81/82，`_fetch_fuyao` / `_fuyao_get`）**：
+兼容 `https://fuyao.aicubes.cn` 的 REST 行情能力，**不内置任何 Key、不默认接入**。
+有效 Key 优先级：环境变量 `FUYAO_API_KEY` > ini `[data] fuyao_api_key`；基址
+`ini [data] fuyao_base_url`（留空默认域名，`none/off/0` 停用）。**v7.5.84 起为
+A股首选源**：配置 Key 后「Fuyao」在 `_kline_builtin_defs` 链首（未配置 Key 时
+`_reload_kline_srcs` 直接跳过、不发起任何请求；旧 `kline_srcs` 由迁移
+`2026-12-19.1` 一次性把 Fuyao 提到链首），设置→数据源可调序/停用，也可作为
+自定义源（kind `fuyao`）；行情快照同理——`fetch_quote` cn 首选 Fuyao，
+`fetch_batch_quotes` 批量首选 `_batch_fuyao`（缺码再由腾讯/新浪补齐）。
+接口路由：A股
+`/api/a-share/prices/historical?adjust=none` 再乘新浪乘法后复权因子（与库内真
+后复权逐日对齐，实测 4 只 534 日 ratio 恒为 1.0；因子不可得时**软失败**，绝不
+退 `adjust=forward` 把前复权当后复权写库）；ETF/LOF
+`/api/fund/market/historical`（前复权，5 年窗口）；指数
+`/api/a-share-index/prices/historical`（不复权，5 年窗口）；请求窗口按根数估算并
+截断到源侧上限，成交量股→手 /100，日期毫秒戳按 Asia/Shanghai 转 `YYYY-MM-DD`。
+快照按证券类型分别走 `/api/a-share/prices/snapshot`、`/api/fund/market/snapshot`
+（≤100 代码/批）与 `/api/a-share-index/prices/snapshot`，名称取本地 `stocks`
+（缺失回落代码），时间按 A 股时段合成（盘中当前/休市上一交易日 15:00）；统一处理 `ApiResponse.code` 业务错误码
+（3001/3002/3004/1002 软失败为空数据，4001 限流）。`aicubes.cn` 已纳入
+`_DOMESTIC_SUFFIX` 直连优先；`stock_firstaid.py --check` 在配置 Key 时追加
+Fuyao 快照/历史体检套件。**v7.5.82 提速**：`_http_get` 增加可选 `min_interval`
+（Fuyao 起始间隔 0.06s，默认仍 0.16s）；快照按证券类型/大分片（A股/指数
+400 代码、ETF 100 代码）用 `ThreadPoolExecutor` 最多 4 并发拉取，混合自选
+3 端口并行；A股历史请求与新浪因子请求并行发出。实测 4 只跨 3 类 487→289ms、
+A股完整日K 389→248ms、400 只 A股单请求约 0.32s。**国内期货日K兜底**：
+`_fuyao_fut_thscode` 拉取 `/api/futures/contracts/main-continuous-list`（24h
+缓存）把 `fuau0` 等连续合约映射到主连 thscode（如 `AUZL.SHF`），
+`_fetch_fuyao_fut_daily` 走 `/api/futures/prices/daily`（成交量手），仅在
+`fetch_market_daily` 的 quant/新浪/Yahoo 竞速全失败且配置 Key 时末位兜底。
+**范围限制**：Fuyao 当前不提供港股/美股个股行情（港股仅打新递表/认购与
+快讯栏目；实测 `00700.HK` 检索为空、快照/历史无效），港股/美股仍走原
+quant/Yahoo/腾讯链路。
+**v7.5.84 复权口径护栏（前复权写库事故修复）**：事故=同花顺前复权源整段替换
+后 `_sync_adjust` 因网络失败残留旧 hfq 缩放 k（如 sh605499 显示 62.48 vs
+真实 117.64）。护栏：①同花顺源命中时显式 `_set_adjust(full, 1.0)`（前复权锚定
+最新不复权价）；②`_sync_adjust` 增加 `_cached_quote_ref`（本地 quote_cache
+同日收盘/次交易日 prev_close）无网兜底；③`get_daily` 缓存命中前做
+`_adjust_display_bad` 缩放自检（显示末价 vs 参考价偏差>2% → 强制重拉，
+Fuyao 首选；远端末根更旧则不覆盖），拉取失败就地用参考价修 k；④整段替换
+（bad_cache/rebase）后显式失效 `_ROWS_CACHE`（COUNT/MAX 未变时签名缓存会
+返回替换前旧序列，k 被误算成 1）。批量实测 21 只错配股一次修复后显示价
+均与快照一致、库内恢复后复权+正确 k。
+**Fuyao 最佳实践盘面（v7.5.83→84，右侧栏「Fuyao盘面」4 子标签页）**：
+`_build_fuyao_sidebar_panel` 在主界面右侧栏注册「Fuyao盘面」面板（内部
+Notebook：涨停情绪 / 热股雷达 / 龙虎榜 / 异动监控；v7.5.84 从工具窗迁移），
+`_switch_rt` 切到面板时自动加载当前子页，子页内 `<<NotebookTabChanged>>`
+懒加载（60s TTL + 刷新按钮；无 Key 提示去设置；`_fy_bind_open` 双击行
+`normalize_code` 后主界面分析；`_fy_table` 带纵/横滚动，列宽按右侧栏紧凑）。
+数据层：①`fetch_fuyao_limit_overview` 先取 `limit-up-statistics` 的
+`trade_date` 换算 Asia/Shanghai 零点 `date_ms`（休市日/周末回补最近交易日），
+再并行取 `limit-up-pool` / `limit-break-pool` / `limit-down-pool`（size 200，
+排序字段连板/开板/时间）与 `limit-up-ladder`（近 30 日矩阵）；②
+`fetch_fuyao_hot_radar` 并行取 `hot-stock-list` + `skyrocket-list`
+（period=day/hour），`fetch_fuyao_hot_rank_trend` 查选中股近 20 自然日
+`hot-stock-rank-trend`；③`fetch_fuyao_dragon_tiger` 取 `dragon-tiger-list`
+（all/org 渲染 `stock_items`，hot_money 渲染 `hot_money_items` 游资聚合）；
+④`fetch_fuyao_watchlist_anomaly` 并行取自选 A 股快照、`anomaly-analysis-stock`
+（thscode 每批 ≤50，分片并行）与 `abnormal-monitor-list?state=current`。
+A股 `limit-up-pool` 等接口周末默认自然日为空，故显式 `date_ms` 必要。
 
 **v7.5.27 两机协同拉取 + 多市场实时K线**：
 ①`fetch_market_daily` / `fetch_market_quote` 改 **并行竞速**
@@ -248,6 +311,17 @@ Tailscale 内网 quant 机（`quant.tail6a6cc8.ts.net`，达事实测五市场�
 **本地库优先 + 后台补最新（v7.5.38）**：`_get_daily_market` 在本地已有 ≥60 根
 但落后于最新交易日时直接返回本地数据，并以 `_MKT_SWR`（10 分钟防抖）起后台
 线程补最新入库；HK/US 大库（hk 753 万根/2693 只、us 184 万根/503 只）秒开。
+**默认 DuckDB 行情库（v7.5.85）**：`db_conn` 返回 `stock_store.DBRouter`
+（`_cx()` 仍打开 SQLite 作元数据/兜底连接），按 SQL 语义路由——
+涉及 `daily_bars` 且不与其他表 join 的语句走 `data/stock_cache.duckdb`
+（2600 万行列存、主键 code,date），其余表仍走 SQLite；
+`stock_store.py` 缺失/未装 duckdb 时自动退回 SQLite，行为不变。
+迁移/导出工具：`python3 tools/migrate_bars.py`（2600 万行 86.4s；
+SQLite 3.99GB → DuckDB 2.66GB；`GROUP BY code MAX(date)` 4508ms→90ms、
+`GROUP BY code COUNT(*)` 1250ms→31ms、`COUNT WHERE code LIKE 'sh%'`
+1269ms→15ms、单股全历史读 13ms→22ms）；
+`stock_store.export_parquet()` 可导出 Parquet（`data/parquet/`）供研究/备份。
+`data/` 已入 .gitignore，不在仓库内；`requirements-client.txt` 增 `duckdb>=2.0`。
 **纳斯达克 23/5（v7.5.34）**：`us_235=auto` 到 2026-12-06 21:00 ET 自动生效
 （`1`/`0` 强制开/关）；生效后 `_market_live_session("us")` 改按 ET 精确窗口
 （`_us_235_open`：周日21:00→周五20:00，周一~周四 20:00-21:00 维护暂停、
@@ -2181,6 +2255,11 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.5.85**<br>（2026-12-19） | **默认 DuckDB 行情库**：`daily_bars` 迁到 DuckDB 列存表（`data/stock_cache.duckdb`，主键 code,date）；`db_conn` 返回 `stock_store.DBRouter` 按SQL路由（daily_bars→DuckDB，其余→SQLite；duckdb缺失自动退回SQLite）；2600万行迁移86.4s、3.99GB→2.66GB；实测 `GROUP BY code MAX(date)` 4508ms→90ms、`COUNT(*)` 1250ms→31ms、`LIKE 'sh%'` 1269ms→15ms、单股读13ms→22ms；新增 `stock_store.py`/`tools/migrate_bars.py`、`duckdb>=2.0`、`data/` 入 .gitignore；`APP_VERSION=7.5.85`，CLI 重新生成 |
+| **v7.5.84**<br>（2026-12-19） | **Fuyao 首选源 + 前复权写库事故修复**：Fuyao 提为 A股 K线/快照/批量快照首选（未配 Key 自动跳过）；修复同花顺前复权整段替换后 `adjust.k` 残留导致 K线显示价错位（sh605499 62.48 vs 117.64）——同花顺源强制 k=1、`_sync_adjust` quote_cache 兜底、`get_daily` 缓存命中缩放自检（偏差>2% 强制重拉/失败就地修 k）、远端更旧不覆盖、整段替换后失效 `_ROWS_CACHE`；批量修复 21 只错配股；Fuyao 最佳实践 4 页签迁移到右侧栏「Fuyao盘面」；`APP_VERSION=7.5.84`，CLI 重新生成 |
+| **v7.5.83**<br>（2026-12-19） | **Fuyao 最佳实践盘面**：工具窗新增「涨停情绪 / 热股雷达 / 龙虎榜 / 异动监控」4 标签页（懒加载+刷新+双击分析）；涨停统计/三池/连板天梯（周末用 trade_date 回补）、热股+飙升榜+选中股20日排名走势、龙虎榜全部/机构/游资榜、自选股快照+异动原因+严重异动监控；新增 5 个并行数据函数；`APP_VERSION=7.5.83`，CLI 重新生成 |
+| **v7.5.82**<br>（2026-12-18） | **Fuyao 提速 + 国内期货兜底**：`_http_get` 支持 `min_interval`（Fuyao 0.06s）；快照分片并行（最多4并发/400代码，混合类 487→289ms）、A股日K与新浪因子并行（389→248ms）；`_fetch_fuyao_fut_daily` + 主连映射缓存作国内期货 quant/新浪/Yahoo 全灭后的末位兜底；明确 Fuyao 无港股/美股个股行情；`APP_VERSION=7.5.82`，CLI 重新生成 |
+| **v7.5.81**<br>（2026-12-18） | **Fuyao 可选行情源**：不内置 Key（`FUYAO_API_KEY` / ini `fuyao_api_key`，留空不启用）；`_fetch_fuyao` A股不复权×新浪因子/ETF前复权/指数不复权日K源（内置源链尾+自定义类型 `fuyao`）、`_fetch_quote_fuyao/_batch_fuyao` 快照兜底；设置→数据源 Key/Base URL、`aicubes.cn` 国内直连、firstaid 体检；`APP_VERSION=7.5.81`，CLI 重新生成 |
 | **v7.5.76**<br>（2026-12-12） | **选股风格 + 双因子自动切换**：sm701_quality 新增六风格（各 Top5，h10 rank 混合）+ `_features_at` 复权基统一；单股消融训练段 sm701 IC≥0.10 自动切「sm701+其他优胜」双因子（60日块 walk-forward 动态权重，embargo=H 防前视）；`APP_VERSION=7.5.76`，CLI 重新生成 |
 | **v7.5.75**<br>（2026-12-12） | **sm703 文本伪调用兜底 + 本地输出放开**：`_salvage_text_tool_call` 解析文本形式工具调用（`draw_lines [...]`/函数式/裸画线 JSON/sm703 原生 `draw_lines` 序列协议/句子数字提取）并按真实工具执行；重试指令改死模板+只输出 JSON；localhost 路由 max_tokens 8192（工具轮配 300s 下限、已画线后收尾收窄 2048）；输出清除模板控制符残片；`APP_VERSION=7.5.75`，CLI 重新生成 |
 | **v7.5.74**<br>（2026-12-12） | **v4 预测缓存 HMAC 防伪造（并行合入）**：`research/v4_preds.pkl` 改 HMAC-SHA256 校验后才 unpickle（密钥 `~/.config/stock-analyzer/v4_cache_key` 600、边车 `.hmac`），失败/缺失自动重算，未改因子/模型逻辑 |

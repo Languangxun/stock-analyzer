@@ -7,8 +7,9 @@
 价格形态 + 量能状态 + 大盘 + 板块 + 同行业 + 同市值层 多级加权匹配，
 多算法消融选策略（10 类信号，训练/验证切分防过拟合）。
 内建 SQLite 缓存（stock_cache.db），同行业/同市值层样本池只回填一次。
-K线源自动切换：腾讯(多域名容灾) -> 新浪 -> 同花顺 -> 东财；源链可在设置→数据源
-调整/添加自定义源（ini [data]）；失效域自动熔断/自愈；支持代理。
+K线源自动切换：quant机 -> 腾讯(多域名容灾) -> 通达信 -> 新浪 -> 同花顺 -> 东财
+-> Fuyao(可选，需配置 Key；A股/ETF/指数，国内期货日K兜底)；源链可在设置→
+数据源调整/添加自定义源（ini [data]）；失效域自动熔断/自愈；支持代理。
 每日拉取诊断：stock_fetch.log（缓存命中/拉取原因/命中源/耗时）。
 
 用法：python stock_predict.py [--push] [--refresh-cache] [--refresh-etf] [--backfill]
@@ -61,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -191,7 +193,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.5.80"
+APP_VERSION = "7.5.85"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -264,6 +266,27 @@ try:
     elif _q_url:
         QUANT_URL = _q_url.rstrip("/")
     del _q_url
+except Exception:
+    pass
+
+# Fuyao（同花顺金融数据 API）可选行情源（v7.5.81）：
+# 兼容该源但不内置任何 Key，留空不启用、不改默认源行为。运行时有效 Key
+# 优先级：环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key；基址可配
+# ini [data] fuyao_base_url（填 none/off/0 停用，留空用默认域名）。
+FUYAO_DEFAULT_BASE = "https://fuyao.aicubes.cn"
+FUYAO_BASE_URL = FUYAO_DEFAULT_BASE
+FUYAO_API_KEY = ""                 # 仅 ini 值；有效 Key 由 _fuyao_key() 合并 env
+try:
+    _f_cp = configparser.ConfigParser()
+    _f_cp.read(INI_PATH, encoding="utf-8")
+    _f_base = _f_cp.get("data", "fuyao_base_url", fallback="").strip()
+    if _f_base.lower() in ("none", "off", "0"):
+        FUYAO_BASE_URL = ""
+    elif _f_base:
+        FUYAO_BASE_URL = _f_base.rstrip("/")
+    FUYAO_API_KEY = _f_cp.get("data", "fuyao_api_key",
+                              fallback="").strip()
+    del _f_base
 except Exception:
     pass
 UT = "fa5fd1943c7b386f172d6893dbfba10b"
@@ -1082,9 +1105,18 @@ def _cx():
 
 @contextmanager
 def db_conn(commit: bool = False):
-    """SQLite 连接上下文管理器：保证提交/回滚并关闭，杜绝连接泄露。"""
+    """SQLite 连接上下文管理器：保证提交/回滚并关闭，杜绝连接泄露。
+
+    v7.5.85 起默认走 DuckDB 路由（`stock_cache.duckdb`）：daily_bars
+    SQL 走 DuckDB，其余表仍走 SQLite；duckdb 不可用时自动退回 SQLite。
+    """
     conn = _cx()
     try:
+        try:
+            from stock_store import router          # 新存储层（可选）
+            conn = router(conn)
+        except Exception:
+            pass                                    # 没装 duckdb 就退回 SQLite
         yield conn
         if commit:
             conn.commit()
@@ -1095,7 +1127,10 @@ def db_conn(commit: bool = False):
             log.exception("db rollback failed")
         raise
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def init_db() -> None:
@@ -1617,7 +1652,8 @@ def _is_ratelimit_err(e):
                             "连接被重置")):
         return True
     return any(c in s for c in ("501", "502", "503", "504", "429",
-                                "Service Unavailable"))
+                                "Service Unavailable", "rate_limited",
+                                "Fuyao限流"))
 
 
 def _backoff_delay(attempt, base=0.5, cap=6.0):
@@ -1636,6 +1672,7 @@ _DOMESTIC_SUFFIX = (
     "eastmoney.com", "gtimg.cn", "qq.com", "sinajs.cn", "sina.com.cn",
     "sina.com", "163.com", "126.net", "sse.com.cn", "szse.cn",
     "cninfo.com.cn", "csindex.com.cn", "10jqka.com.cn",
+    "aicubes.cn",
 )
 
 
@@ -1762,7 +1799,7 @@ def _net_record(ok, err=None):
 
 
 def _http_get(url, retries=3, timeout=15, decode="utf-8", headers=None,
-              src_name=None):
+              src_name=None, min_interval=None):
     """HTTP GET（带限流感知重试 + 离线熔断）。
 
     - 普通错误：指数退避+抖动后原URL重试；
@@ -1777,9 +1814,11 @@ def _http_get(url, retries=3, timeout=15, decode="utf-8", headers=None,
     ok_flag = False
     try:
         _net_gate()
+        interval = (_MIN_INTERVAL if min_interval is None
+                    else max(0.0, float(min_interval)))
         for a in range(retries):
             with _THROTTLE_LOCK:
-                wait = _MIN_INTERVAL - (time.time() - _LAST_REQ[0])
+                wait = interval - (time.time() - _LAST_REQ[0])
                 if wait > 0:
                     time.sleep(wait)
                 _LAST_REQ[0] = time.time()
@@ -2203,7 +2242,7 @@ _BF_RAW_HINT = {}
 _SINA_FQ_CACHE = {}
 
 
-def _sina_hfq_factors(full):
+def _sina_hfq_factors(full, min_interval=None):
     """新浪后复权因子 [(date,factor)] 升序；无数据返回 []；解析失败抛异常。
 
     v6.1.5 热修⑪：腾讯 hfq 实测为分段仿射 `hfq≈a×不复权价+b`，段内日收益
@@ -2216,7 +2255,8 @@ def _sina_hfq_factors(full):
     url = ("https://finance.sina.com.cn/realstock/company/"
            f"{full}/hfq.js")
     txt = _http_get(url, retries=2, timeout=15, decode="utf-8",
-                    headers={"Referer": "https://finance.sina.com.cn/"})
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                    min_interval=min_interval)
     m = re.search(r"=\s*(\{.*\})", txt, re.S)
     if not m:
         raise RuntimeError("新浪复权因子解析失败")
@@ -2347,6 +2387,13 @@ def _sync_adjust(full, rows, raw_map=None):
             if rc and r.get("close") and r["close"] > 0:
                 k = rc / r["close"]
                 break
+        if k is None:
+            # v7.5.84：腾讯 raw 拉不到时用本地 quote_cache 参考价兜底
+            #（周末/网络抖动不再残留旧 k——前复权整段替换后 k 会正确置 1）。
+            ref = _cached_quote_ref(full, rows[-1]["date"])
+            last = rows[-1]["close"]
+            if ref and last and last > 0:
+                k = ref / last
         if k is None:
             raw = _raw_last_price(full)
             last = rows[-1]["close"]
@@ -3017,9 +3064,9 @@ def _fetch_tdx(full, count=600):
 
 # 自定义源类型：kind -> 设置页显示名
 _KLINE_KIND_LABELS = {"tx": "腾讯格式", "ths": "同花顺", "em": "东财",
-                      "sina": "新浪", "163": "网易"}
+                      "sina": "新浪", "163": "网易", "fuyao": "Fuyao API"}
 _KLINE_ORDER = []        # 启用的内置源名（顺序=优先级）；空=全部默认
-_KLINE_MIGRATE_TS = "2026-11-28.2"  # 新增/调整内置源时递增（quant机→链首）
+_KLINE_MIGRATE_TS = "2026-12-19.1"  # 新增/调整内置源时递增（v7.5.84 Fuyao提链首）
 _KLINE_CUSTOM = []       # [{"name","kind","url"}]，最多 10 个
 _KLINE_SRC_RUNTIME = []  # 运行时源链，配置变更时整体原子重建
 
@@ -3185,13 +3232,567 @@ def _fetch_quant_live(full):
             "closed": bool(d.get("closed")), "src": "quant-live"}
 
 
+# ================= Fuyao（同花顺金融数据 API）可选源（v7.5.81/82） =================
+# 兼容 REST 源但不内置 Key：有效 Key / 基址均运行时读取（设置页保存后
+# 立即重建源链；未配置 Key 时内置源与行情兜底都不发起任何请求）。
+# v7.5.85 起日K缓存默认走 DuckDB（`data/stock_cache.duckdb`）：
+# `_cx()` 只负责 SQLite（stocks/adjust/failed/meta 等元数据），
+# `db_conn` 返回 `stock_store.DBRouter`，按 SQL 语义自动路由——
+# 涉及 `daily_bars` 且不与其他表 join 的语句走 DuckDB，其余仍走 SQLite。
+# `stock_store.py` 缺失/未装 duckdb 时自动退回 SQLite，行为不变。
+# 速度优化（v7.5.82）：快照按资产类型/大分片并行（最多 4 并发、A股/指数
+# 单请求 400 代码、ETF 100 代码），A股历史与新浪因子并行拉取；Fuyao 专用
+# 请求起始间隔 0.06s（原全局 0.16s），429/4001 仍由熔断与退避兜底。
+_FUYAO_MIN_INTERVAL = 0.06
+_FUYAO_MAX_WORKERS = 4
+_FUYAO_SNAP_CHUNK_STOCK = 400
+_FUYAO_SNAP_CHUNK_INDEX = 400
+_FUYAO_SNAP_CHUNK_FUND = 100
+
+def _fuyao_key():
+    """运行时有效 API Key：环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key。"""
+    return ((os.environ.get("FUYAO_API_KEY") or "").strip()
+            or (FUYAO_API_KEY or "").strip())
+
+
+def _fuyao_base():
+    return (FUYAO_BASE_URL or "").strip().rstrip("/")
+
+
+def _fuyao_ready():
+    return bool(_fuyao_key() and _fuyao_base())
+
+
+def _fuyao_set_cfg(key, base):
+    """设置页保存：更新内存配置并重建源链（ini 由调用方统一落盘）。"""
+    global FUYAO_API_KEY, FUYAO_BASE_URL
+    FUYAO_API_KEY = (key or "").strip()
+    b = (base or "").strip().rstrip("/")
+    if b.lower() in ("none", "off", "0"):
+        b = ""
+    elif not b:
+        b = FUYAO_DEFAULT_BASE
+    FUYAO_BASE_URL = b
+    _reload_kline_srcs()
+
+
+def _fuyao_get(path, params=None, base=None, timeout=15, retries=2):
+    """调用 Fuyao REST（统一 ApiResponse 信封 + X-api-key）。
+
+    返回 data 容器；业务错误按码转异常（3001/3002/3004 视为空数据软失败，
+    4001 视为限流）。不向熔断器上报（调用方统一记录源级成败，避免一次
+    业务错误先重置成功计数）。"""
+    b = (base or _fuyao_base() or "").rstrip("/")
+    key = _fuyao_key()
+    if not b:
+        raise RuntimeError("Fuyao源已停用（空数据）")
+    if not key:
+        raise RuntimeError("Fuyao未配置API Key（空数据）")
+    url = b + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    txt = _http_get(url, retries=retries, timeout=timeout,
+                    headers={"X-api-key": key,
+                             "Accept": "application/json"},
+                    min_interval=_FUYAO_MIN_INTERVAL)
+    try:
+        d = json.loads(txt)
+    except Exception as e:
+        raise RuntimeError(f"Fuyao响应解析失败: {e}") from e
+    code = d.get("code")
+    if code != 0:
+        msg = str(d.get("message") or "")
+        if code in (3001, 3002, 3004, 1002):
+            raise RuntimeError(f"Fuyao空数据 code={code}: {msg}")
+        if code == 4001:
+            raise RuntimeError(f"Fuyao限流 code=4001: {msg}")
+        raise RuntimeError(f"Fuyao API错误 code={code}: {msg}")
+    return d.get("data") or {}
+
+
+def _fuyao_thscode(full):
+    """项目代码 → 同花顺 thscode：sh600519→600519.SH / sz002241→002241.SZ。"""
+    s = (full or "").strip().lower()
+    if len(s) == 8 and s[:2] in ("sh", "sz", "bj") and s[2:].isdigit():
+        return s[2:] + "." + s[:2].upper()
+    return None
+
+
+def _fuyao_code_from_thscode(thscode):
+    t = str(thscode or "").strip().upper()
+    if "." not in t:
+        return None
+    num, suf = t.rsplit(".", 1)
+    if suf in ("SH", "SZ", "BJ") and len(num) == 6 and num.isdigit():
+        return suf.lower() + num
+    return None
+
+
+def _fuyao_dt(ms):
+    """毫秒 Unix 时间戳 → Asia/Shanghai 本地时间（不依赖本机时区/夏令时）。"""
+    return (datetime.datetime(1970, 1, 1)
+            + datetime.timedelta(milliseconds=int(ms), hours=8))
+
+
+def _fuyao_hist_rows(items):
+    """Fuyao 历史 K 线 item → 项目 rows（成交量股→手 /100，日期按沪时区）。"""
+    out = []
+    for it in (items or []):
+        try:
+            ms = it.get("date_ms")
+            if ms is None:
+                continue
+            o = float(it.get("open_price"))
+            h = float(it.get("high_price"))
+            l = float(it.get("low_price"))
+            c = float(it.get("close_price"))
+            v = float(it.get("volume") or 0) / 100.0
+            if c <= 0 or not all(math.isfinite(x) for x in (o, h, l, c, v)):
+                continue
+            out.append({"date": _fuyao_dt(ms).strftime("%Y-%m-%d"),
+                        "open": o, "close": c, "high": h, "low": l,
+                        "vol": v})
+        except (TypeError, ValueError, OverflowError, KeyError):
+            continue
+    out.sort(key=lambda r: r["date"])
+    dedup, seen = [], set()
+    for r in reversed(out):
+        if r["date"] not in seen:
+            seen.add(r["date"])
+            dedup.append(r)
+    dedup.reverse()
+    return dedup
+
+
+def _fetch_fuyao(full, count=600, base=None):
+    """Fuyao 日K源（v7.5.81，需配置 API Key；可选源，不内置 Key）。
+
+    路由：A股 `/api/a-share/prices/historical`（不复权 × 新浪乘法后复权
+    因子，与库内真后复权同口径，避免换源重定基）；ETF/LOF
+    `/api/fund/market/historical`（前复权，5 年窗口）；指数
+    `/api/a-share-index/prices/historical`（不复权，5 年窗口）。
+    A股不复权因子不可得时软失败（绝不把前复权/不复权当后复权写库，
+    v7.5.84）。
+    成交量接口为股，入库统一 /100 为手。"""
+    s = (full or "").strip().lower()
+    thscode = _fuyao_thscode(s)
+    if not thscode:
+        raise RuntimeError(f"Fuyao源不覆盖 {full}（空数据）")
+    n = max(5, min(3000, int(count or 600)))
+    end_ms = int(time.time() * 1000)
+    is_idx = _is_index_code(s)
+    is_etf = (not is_idx) and _is_etf(s)
+    max_days = (5 if (is_idx or is_etf) else 10) * 365 - 10
+    span_days = min(max_days, max(30, int(n * 1.6) + 30))
+    start_ms = end_ms - span_days * 86400000
+    q = {"thscode": thscode, "interval": "1d",
+         "start": str(start_ms), "end": str(end_ms)}
+    if is_idx:
+        data = _fuyao_get("/api/a-share-index/prices/historical",
+                          q, base=base)
+        rows = _fuyao_hist_rows(data.get("item"))
+    elif is_etf:
+        data = _fuyao_get("/api/fund/market/historical", q, base=base)
+        rows = _fuyao_hist_rows(data.get("item"))
+    else:
+        if s.startswith("bj"):
+            q["adjust"] = "forward"
+            data = _fuyao_get("/api/a-share/prices/historical", q, base=base)
+            rows = _fuyao_hist_rows(data.get("item"))
+        else:
+            q["adjust"] = "none"
+
+            def _fac():
+                try:
+                    return _sina_hfq_factors(
+                        s, min_interval=_FUYAO_MIN_INTERVAL)
+                except Exception:
+                    return None
+
+            # 历史K线与新浪复权因子相互独立：并行发出，首拉延迟约减半
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_hist = ex.submit(
+                    _fuyao_get, "/api/a-share/prices/historical",
+                    q, base=base)
+                f_fac = ex.submit(_fac)
+                data = f_hist.result()
+                factors = f_fac.result()
+            rows = _fuyao_hist_rows(data.get("item"))
+            if rows:
+                if factors:
+                    if any(abs(f - 1.0) > 1e-9 for _, f in factors):
+                        rows = _apply_hfq_factors(rows, factors)
+                elif factors is None:
+                    # v7.5.84：新浪因子不可得时不再退 Fuyao 前复权写库
+                    #（会把前复权当后复权入库，复权因子错位）——直接软失败，
+                    # 让源链落到腾讯/通达信/新浪等同样"不复权×新浪因子"的源。
+                    raise RuntimeError("Fuyao A股日K缺新浪复权因子（空数据）")
+    rows.sort(key=lambda r: r["date"])
+    return rows[-n:] if rows else rows
+
+
+def _fuyao_names(codes):
+    """快照不返回中文名：取本地 stocks 表（缺失回落代码），不额外联网。"""
+    out = {}
+    if not codes:
+        return out
+    try:
+        with db_conn() as conn:
+            for i in range(0, len(codes), 80):
+                chunk = codes[i:i + 80]
+                ph = ",".join("?" for _ in chunk)
+                for c, n in conn.execute(
+                        f"SELECT code,name FROM stocks WHERE code IN ({ph})",
+                        chunk):
+                    if c and n:
+                        out[c] = n
+    except Exception:
+        log.debug("Fuyao名称读取失败(忽略)", exc_info=True)
+    return out
+
+
+def _fuyao_quote_time():
+    """合成 A 股快照时间（YYYYMMDDHHMMSS）。
+
+    快照响应没有逐笔成交时间，data.timestamp 是数据就绪时间（服务器当前
+    时刻），不能直接当 quote.time——否则休市/周末会把日期标成当前日，误导
+    _note_index_snap 交易日锚与休市判定。盘中用当前北京时间；收盘后/休市
+    回落到最近已完成交易日 15:00。"""
+    now = datetime.datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    hm = now.strftime("%H%M")
+    try:
+        sess = _today_is_session()
+    except Exception:
+        sess = None
+    if now.weekday() < 5 and "0915" <= hm <= "1500" and sess is not False:
+        return now.strftime("%Y%m%d%H%M%S")
+    if now.weekday() < 5 and hm > "1500" and sess is not False:
+        return today.replace("-", "") + "150000"
+    try:
+        last = last_completed_td()
+        return last.replace("-", "") + "150000"
+    except Exception:
+        return today.replace("-", "") + "150000"
+
+
+def _fuyao_quote_from_item(item, code, name):
+    try:
+        price = float(item.get("last_price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if price <= 0:
+        return None
+
+    def fv(k):
+        try:
+            return float(item.get(k) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    prev = fv("prev_price")
+    tstr = _fuyao_quote_time()
+    q = {"name": name or code, "price": price, "prev_close": prev,
+         "open": fv("open_price"), "high": fv("high_price"),
+         "low": fv("low_price"), "time": tstr,
+         "chg": (price / prev * 100 - 100) if prev else 0.0}
+    try:
+        if item.get("turnover_ratio_pct") is not None:
+            q["turnover"] = float(item.get("turnover_ratio_pct"))
+    except (TypeError, ValueError):
+        pass
+    return q
+
+
+def _fuyao_snapshot_map(codes, base=None):
+    """按股票/ETF/指数分别调用 Fuyao 快照接口并映射为 quote dict。"""
+    codes = list(dict.fromkeys(c for c in (codes or []) if c))
+    groups = {"stock": [], "fund": [], "index": []}
+    for c in codes:
+        s = (c or "").strip().lower()
+        th = _fuyao_thscode(s)
+        if not th:
+            continue
+        if _is_index_code(s):
+            groups["index"].append((s, th))
+        elif _is_etf(s):
+            groups["fund"].append((s, th))
+        else:
+            groups["stock"].append((s, th))
+    wanted = {th: c for grp in groups.values() for c, th in grp}
+    names = _fuyao_names(list(wanted.values()))
+    jobs = []
+    for kind, items in groups.items():
+        if not items:
+            continue
+        if kind == "fund":
+            chunk_size = _FUYAO_SNAP_CHUNK_FUND
+        elif kind == "index":
+            chunk_size = _FUYAO_SNAP_CHUNK_INDEX
+        else:
+            chunk_size = _FUYAO_SNAP_CHUNK_STOCK
+        for i in range(0, len(items), chunk_size):
+            chunk = items[i:i + chunk_size]
+            jobs.append((kind, [th for _c, th in chunk]))
+    if not jobs:
+        return {}
+
+    def fetch_job(job):
+        kind, ths = job
+        if kind == "fund":
+            return _fuyao_get("/api/fund/market/snapshot",
+                              {"thscode": ",".join(ths)},
+                              base=base, timeout=10)
+        if kind == "index":
+            return _fuyao_get("/api/a-share-index/prices/snapshot",
+                              {"thscodes": ",".join(ths)},
+                              base=base, timeout=10)
+        return _fuyao_get("/api/a-share/prices/snapshot",
+                          {"thscodes": ",".join(ths)},
+                          base=base, timeout=10)
+
+    out, last_err = {}, None
+    ex = ThreadPoolExecutor(
+        max_workers=max(1, min(_FUYAO_MAX_WORKERS, len(jobs))))
+    futs = [ex.submit(fetch_job, j) for j in jobs]
+    try:
+        for fu in as_completed(futs):
+            try:
+                data = fu.result()
+            except Exception as e:
+                last_err = e
+                continue
+            for it in (data.get("item") or []):
+                th = str(it.get("thscode") or "").strip().upper()
+                c = wanted.get(th) or _fuyao_code_from_thscode(th)
+                if not c:
+                    continue
+                q = _fuyao_quote_from_item(
+                    it, c, names.get(c) or c)
+                if q:
+                    out[c] = q
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    if not out and last_err is not None:
+        raise last_err
+    return out
+
+
+def _fetch_quote_fuyao(full):
+    s = (full or "").strip().lower()
+    q = _fuyao_snapshot_map([s]).get(s)
+    if not q:
+        raise ValueError("Fuyao未查询到该股票")
+    return q
+
+
+def _batch_fuyao(codes):
+    return _fuyao_snapshot_map(list(codes or []))
+
+
+# ---- Fuyao 最佳实践盘面数据（v7.5.83：涨停情绪/热股雷达/龙虎榜/异动监控） ----
+
+def _fuyao_fmt_money(v):
+    """金额/成交额普通值 → 亿/万短文本（缺失返回 '-'）。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    ax = abs(x)
+    if ax >= 1e8:
+        return f"{x / 1e8:+.2f}亿" if x < 0 else f"{x / 1e8:.2f}亿"
+    if ax >= 1e4:
+        return f"{x / 1e4:+.1f}万" if x < 0 else f"{x / 1e4:.1f}万"
+    return f"{x:.0f}"
+
+
+def _fuyao_limit_date_ms(date_str):
+    """YYYY-MM-DD → Asia/Shanghai 当日零点毫秒戳；非法返回 None。"""
+    try:
+        d = datetime.datetime.strptime(str(date_str)[:10], "%Y-%m-%d")
+        dt = d.replace(tzinfo=datetime.timezone(
+            datetime.timedelta(hours=8)))
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def _fuyao_limit_pool(kind, date_ms=None, size=200):
+    """涨停/跌停/炸板股票池（kind: up/down/break；按连板/开板/时间排序）。"""
+    paths = {
+        "up": "/api/a-share/special-data/limit-up-pool",
+        "down": "/api/a-share/special-data/limit-down-pool",
+        "break": "/api/a-share/special-data/limit-break-pool",
+    }
+    sort = {"up": ("continue_day_cnt", "desc"),
+            "down": ("last_limit_time", "desc"),
+            "break": ("open_times", "desc")}[kind]
+    params = {"page": "1", "size": str(max(1, min(200, int(size or 200)))),
+              "sort_field": sort[0], "sort_dir": sort[1]}
+    if date_ms:
+        params["date_ms"] = str(int(date_ms))
+    return _fuyao_get(paths[kind], params, timeout=10)
+
+
+def fetch_fuyao_limit_overview(with_ladder=True):
+    """涨停情绪总览：市场统计（含最近交易日）+ 三池 + 连板天梯并行拉取。
+
+    周末/节假日池接口默认自然日会为空，故先用统计接口的 trade_date
+    （最近交易日）换算 date_ms 显式传入，保证休市日仍显示上一交易日。"""
+    stats = _fuyao_get("/api/a-share/special-data/limit-up-statistics",
+                       timeout=10) or {}
+    date_ms = _fuyao_limit_date_ms(stats.get("trade_date"))
+    jobs = {
+        "up": lambda: _fuyao_limit_pool("up", date_ms),
+        "break": lambda: _fuyao_limit_pool("break", date_ms),
+        "down": lambda: _fuyao_limit_pool("down", date_ms),
+    }
+    if with_ladder:
+        jobs["ladder"] = lambda: _fuyao_get(
+            "/api/a-share/special-data/limit-up-ladder", timeout=15)
+    out = {"stats": stats,
+           "trade_date": stats.get("trade_date") or "",
+           "pool_date_ms": date_ms}
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as ex:
+        futs = {ex.submit(fn): k for k, fn in jobs.items()}
+        for fu in as_completed(futs):
+            k = futs[fu]
+            try:
+                out[k] = fu.result()
+            except Exception as e:
+                out[k] = {}
+                out[k + "_err"] = str(e)[:160]
+    return out
+
+
+def fetch_fuyao_hot_radar(period="day", limit=30):
+    """热股榜 + 飙升榜（period: day=24h/小时; hour=小时榜）。"""
+    per = "hour" if str(period) == "hour" else "day"
+    n = max(1, min(100, int(limit or 30)))
+    q = {"period": per, "limit": str(n)}
+
+    def _hot():
+        return _fuyao_get("/api/a-share/special-data/hot-stock-list",
+                          q, timeout=10)
+
+    def _sky():
+        return _fuyao_get("/api/a-share/special-data/skyrocket-list",
+                          q, timeout=10)
+
+    out = {"period": per}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fh = ex.submit(_hot)
+        fs = ex.submit(_sky)
+        try:
+            out["hot"] = fh.result()
+        except Exception as e:
+            out["hot"] = {}
+            out["hot_err"] = str(e)[:160]
+        try:
+            out["skyrocket"] = fs.result()
+        except Exception as e:
+            out["skyrocket"] = {}
+            out["skyrocket_err"] = str(e)[:160]
+    if not out.get("hot") and not out.get("skyrocket"):
+        raise RuntimeError(out.get("hot_err") or out.get("skyrocket_err")
+                           or "热股榜暂无数据")
+    return out
+
+
+def fetch_fuyao_hot_rank_trend(thscode, days=20):
+    """单只 A 股近 N 个自然日热榜排名走势（用于热股雷达选中详情）。"""
+    th = str(thscode or "").strip().upper()
+    if not th:
+        return {}
+    try:
+        end = datetime.datetime.now().date()
+        start = end - datetime.timedelta(days=max(1, min(365, int(days or 20))) - 1)
+        data = _fuyao_get(
+            "/api/a-share/special-data/hot-stock-rank-trend",
+            {"thscode": th,
+             "start_date": start.strftime("%Y-%m-%d"),
+             "end_date": end.strftime("%Y-%m-%d")}, timeout=10)
+        return {"thscode": th, "item": data.get("item") or []}
+    except Exception as e:
+        return {"thscode": th, "item": [], "error": str(e)[:160]}
+
+
+def fetch_fuyao_dragon_tiger(board_type="all"):
+    """龙虎榜榜单（all/org/hot_money）；省略 date 取最近交易日。"""
+    bt = board_type if board_type in ("all", "org", "hot_money") else "all"
+    return _fuyao_get("/api/a-share/special-data/dragon-tiger-list",
+                      {"board_type": bt}, timeout=10)
+
+
+def _fuyao_anomaly_stock_list(thscodes):
+    """按同花顺代码批量查当日异动原因（单请求最多 50，分片并行）。"""
+    ths = list(dict.fromkeys(str(x or "").strip().upper()
+                             for x in (thscodes or [])
+                             if str(x or "").strip()))
+    if not ths:
+        return []
+    chunks = [ths[i:i + 50] for i in range(0, len(ths), 50)]
+    out = []
+
+    def one(chunk):
+        d = _fuyao_get("/api/a-share/special-data/anomaly-analysis-stock",
+                       {"thscodes": ",".join(chunk)}, timeout=10)
+        return d.get("item") or []
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(chunks)))) as ex:
+        futs = [ex.submit(one, c) for c in chunks]
+        for fu in futs:
+            try:
+                out.extend(fu.result() or [])
+            except Exception:
+                continue
+    return out
+
+
+def fetch_fuyao_watchlist_anomaly(codes):
+    """自选股异动监控：行情快照 + 当日异动原因 + 严重异动监控名单。"""
+    codes = [c for c in dict.fromkeys(codes or []) if _fuyao_thscode(c)]
+    ths = [_fuyao_thscode(c) for c in codes]
+    out = {"quotes": {}, "anomalies": [], "monitor": {}, "errors": {}}
+    tasks = []
+    if codes:
+        tasks.append(("quotes", _fuyao_snapshot_map, (codes,)))
+    if ths:
+        tasks.append(("anomalies", _fuyao_anomaly_stock_list, (ths,)))
+    tasks.append(("monitor", _fuyao_get,
+                  ("/api/a-share/special-data/abnormal-monitor-list",
+                   {"state": "current", "page": "1", "size": "30"})))
+    if not tasks:
+        return out
+    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+        futs = {}
+        for item in tasks:
+            key, fn, args = item
+            if key == "monitor":
+                futs[ex.submit(fn, args[0], args[1], timeout=10)] = key
+            else:
+                futs[ex.submit(fn, *args)] = key
+        for fu in as_completed(futs):
+            key = futs[fu]
+            try:
+                out[key] = fu.result()
+            except Exception as e:
+                out["errors"][key] = str(e)[:160]
+    if not out["quotes"] and not out["anomalies"] \
+            and not (out.get("monitor") or {}).get("item") \
+            and out["errors"]:
+        raise RuntimeError(next(iter(out["errors"].values())))
+    return out
+
+
 def _kline_builtin_defs():
     """内置K线源定义（顺序=默认优先级）。名称是熔断器键，勿随意改动。"""
     tx = "appstock/app/fqkline/get"
     return [
-        # v7.5.18：quant 机提为 A 股默认首选源（tailnet 内网同源实时库，
-        # 口径与主库一致、无强制限频）；失效/无 tailnet 时按后续源轮换，
-        # 熔断器自动跳过冷却中的源。
+        # v7.5.84：Fuyao 提为 A 股首选源（限流宽、口径与库内一致；未配
+        # Key 时 _reload_kline_srcs 自动跳过，链首回落 quant 机）。
+        ("Fuyao", "同花顺金融数据API（需配置 Key；A股/ETF/指数日K；未配置自动跳过）",
+         _fetch_fuyao),
         ("quant机", "tailnet quant /api/kline（五市场同源实时库，"
                     "A股+ETF；北交不覆盖；失效按后续源轮换）",
          _fetch_quant),
@@ -3284,6 +3885,8 @@ def _custom_kline_fetcher(kind, url):
         return lambda f, c: _fetch_sina_kline(f, c, base=url)
     if kind == "163":
         return lambda f, c: _fetch_163(f, c, base=url)
+    if kind == "fuyao":
+        return lambda f, c: _fetch_fuyao(f, c, base=url)
     raise ValueError(f"未知源类型: {kind}")
 
 
@@ -3302,6 +3905,8 @@ def _reload_kline_srcs():
         d = by_name.get(n)
         if not d:
             continue
+        if n == "Fuyao" and not _fuyao_ready():
+            continue          # 未配置 Key/基址：不发起默认请求
         u = vu.get(n)
         if u is not None:
             if u in seen_url:
@@ -3321,8 +3926,10 @@ def _reload_kline_srcs():
 
 def _kline_sources():
     """当前生效的K线源链 [(名称, fetcher工厂)]。"""
-    return _KLINE_SRC_RUNTIME or [(d[0], d[2])
-                                  for d in _kline_builtin_defs()]
+    if _KLINE_SRC_RUNTIME:
+        return _KLINE_SRC_RUNTIME
+    return [(d[0], d[2]) for d in _kline_builtin_defs()
+            if d[0] != "Fuyao" or _fuyao_ready()]
 
 
 def _load_kline_src_cfg():
@@ -3339,10 +3946,10 @@ def _load_kline_src_cfg():
                if cp.has_section("data") else "")
         order = [s.strip() for s in raw.split(",") if s.strip()]
         order = [s for s in order if s in names]
-        # 内置源增补/排序迁移（v7.5.17 增补；v7.5.18 quant机提链首）：
-        # 用户存过旧源链时，把链里没有的内置源追加到链尾、并把 quant机
-        # 移到链首（默认首选源），回写 ini——只跑一次（kline_srcs_migrated
-        # 标记），之后用户在设置里停用/排序照常持久化，不会再被顶回。
+        # 内置源增补/排序迁移（v7.5.17 增补；v7.5.18 quant机提链首；
+        # v7.5.81 增补可选源 Fuyao）：用户存过旧源链时，把链里没有的内置源
+        # 追加到链尾、并把 quant机移到链首（默认首选源），回写 ini——只跑
+        # 一次（kline_srcs_migrated 标记），之后停用/排序照常持久化。
         _migrated = (cp.get("data", "kline_srcs_migrated", fallback="")
                      if cp.has_section("data") else "")
         if order and _migrated != _KLINE_MIGRATE_TS:
@@ -3350,10 +3957,11 @@ def _load_kline_src_cfg():
                        if d[0] not in order]
             if missing:
                 order = order + missing
-                flog.info("K线源链增补迁移（v7.5.18）: + %s", missing)
-            if "quant机" in order:
-                order = ["quant机"] + [n for n in order if n != "quant机"]
-                flog.info("K线源链迁移：quant机 提为首选源（v7.5.18）")
+                flog.info("K线源链增补迁移（v7.5.84）: + %s", missing)
+            # v7.5.84：Fuyao 提为链首（未配 Key 运行时仍自动跳过）
+            if "Fuyao" in order:
+                order = ["Fuyao"] + [n for n in order if n != "Fuyao"]
+                flog.info("K线源链迁移：Fuyao 提为首选源（v7.5.84）")
             try:
                 cp.set("data", "kline_srcs", ",".join(order))
                 cp.set("data", "kline_srcs_migrated", _KLINE_MIGRATE_TS)
@@ -3656,6 +4264,68 @@ def _maybe_ai_rescue():
     return True
 
 
+def _cached_quote_ref(full, date_str):
+    """本地 quote_cache 的不复权参考价（同日收盘 / 次交易日 prev_close）。
+
+    用于 `_sync_adjust` 无网兜底与 `get_daily` 缓存命中的缩放自检：
+    - quote.time 日期 == 日K末根日期 → 直接用 price/prev_close；
+    - quote 是次交易日（qd > rd 且 qd==今天）且日K末根就是上一交易日
+      → 用 prev_close（=前收盘）；
+    - 其余（老快照/隔多日）不作为参考，避免错配。"""
+    try:
+        _ts, q = _quote_cache_get(full)
+    except Exception:
+        return None
+    if not isinstance(q, dict):
+        return None
+    t = str(q.get("time") or "")
+    qd = t[:8]
+    rd = str(date_str or "").replace("-", "")
+    if not qd or not rd:
+        return None
+    if qd == rd:
+        for k in ("price", "prev_close"):
+            try:
+                v = float(q.get(k) or 0)
+            except (TypeError, ValueError):
+                v = 0.0
+            if v > 0:
+                return v
+        return None
+    if qd > rd and qd == time.strftime("%Y%m%d"):
+        try:
+            if date_str == last_completed_td():
+                v = float(q.get("prev_close") or 0)
+                if v > 0:
+                    return v
+        except Exception:
+            pass
+    return None
+
+
+def _adjust_display_bad(full, rows):
+    """显示末价与本地快照参考价偏差>2% → adjust.k 残留/口径错位。
+
+    典型：前复权源整段替换后 `_sync_adjust` 未刷新 k（周末/网络失败时
+    旧值残留），导致 K 线末根显示价与真实价按固定比例偏离（如 62.48 vs
+    117.64）。quote_cache 无同日参考价时不误判。"""
+    if not rows:
+        return False
+    k = _get_adjust(full)
+    if not k or k <= 0:
+        return False
+    ref = _cached_quote_ref(full, rows[-1]["date"])
+    if not ref:
+        return False
+    close = rows[-1].get("close") or 0
+    if close <= 0:
+        return False
+    try:
+        return abs(close * k / ref - 1) > 0.02
+    except (TypeError, ValueError, ZeroDivisionError):
+        return False
+
+
 def _display_rows(full, rows, tail=None):
     """把库内后复权(hfq)价格按 adjust 系数转成"乘法前复权"供展示/分析。
 
@@ -3714,8 +4384,12 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
                             (full,)).fetchone()
     name = nrow[0] if nrow else ""
     bad_cache = bool(rows) and _bars_anomalous(rows, full, name)
+    # v7.5.84：缩放自检——adjust.k 残留/口径错位时不走缓存命中，强制重拉
+    #（Fuyao 首选；拉取失败再就地用 quote_cache 参考价修 k）。
+    scale_bad = bool(rows) and _adjust_display_bad(full, rows)
     # 1) 有数据、够新且涨跌幅无异常 → 直接返回
-    if rows and rows[-1]["date"] >= fresh and not bad_cache:
+    if (rows and rows[-1]["date"] >= fresh and not bad_cache
+            and not scale_bad):
         _fstat_inc("hit")
         _fstat_log()
         return _display_rows(full, rows, tail)
@@ -3723,8 +4397,10 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
     if rows:
         old_last = rows[-1]["date"]
         reason = ("异常" if bad_cache
-                  else f"过期(本地末日{old_last}<应有{fresh})")
-        _fstat_inc("anomaly" if bad_cache else "stale")
+                  else ("缩放错位(k残留)" if scale_bad
+                        else f"过期(本地末日{old_last}<应有{fresh})"))
+        _fstat_inc("anomaly" if bad_cache
+                   else ("scale" if scale_bad else "stale"))
         t_pull = time.time()
         info = {}
         if _is_index_code(full):
@@ -3772,6 +4448,13 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
                 # 重试一次，绝不把新旧基期混写在接缝处（v6.6.5）。
                 flog.info("%s 基期漂移且小窗不足(%d<%d)，改拉全量%d根",
                           full, len(remote), cover, CFG.MAX_FETCH_BARS)
+            # v7.5.84：远端末根比本地还旧（源落后/负缓存误判）时不覆盖，
+            # 避免用更旧口径/更旧日期整段替换掉更新的本地数据。
+            if remote and rows and remote[-1]["date"] < rows[-1]["date"]:
+                flog.info("%s 远端末日%s<本地%s（源落后，不覆盖）",
+                          full, remote[-1]["date"], rows[-1]["date"])
+                remote = []
+                rebase = False
             with db_conn(commit=True) as conn2:
                 # 只有新数据足够长才允许全量替换，防止短源摧毁深历史。
                 # bad_cache 存在误报（新股/停牌/ST历史）：必须覆盖90%才清空；
@@ -3786,12 +4469,22 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
                         "VALUES(?,?,?,?,?,?,?)",
                         [(full, r["date"], r["open"], r["high"], r["low"],
                           r["close"], r["vol"]) for r in remote])
+                # v7.5.84：整段替换可能不改变 COUNT/MAX(date)，`_db_rows`
+                # 的签名缓存会继续返回替换前的旧序列（qfq 残留）→ k 被算成 1。
+                # 显式失效，确保后续读到新写入的 hfq 序列。
+                if bad_cache or rebase:
+                    _ROWS_CACHE.pop(full, None)
             if rebase:
                 log.info("%s 前复权基期漂移，已全量重定基", full)
             # 重新读取合并后的数据
             with db_conn() as conn3:
                 rows = _db_rows(conn3, full)
             _sync_adjust(full, rows)
+            # v7.5.84：同花顺源是完整前复权（锚定最新不复权价），k 恒为 1；
+            # 显式落库，避免 `_sync_adjust` 网络失败时残留旧 hfq 系数。
+            if (info.get("src") == "同花顺" and rows
+                    and rows[-1].get("close", 0) > 0):
+                _set_adjust(full, 1.0)
             _fstat_inc("pull_ok")
             _fstat_inc("pull_rows", len(remote))
             new_last = rows[-1]["date"] if rows else ""
@@ -3808,6 +4501,16 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
             _fstat_inc("pull_fail")
             log.warning("get_daily 增量拉取失败 %s，回退本地缓存",
                         full, exc_info=True)  # 网络失败就用旧缓存，不报错
+            # v7.5.84：缩放错位且拉取失败时，用本地 quote_cache 参考价
+            # 就地修 k（display 立即对齐真实价，下次拉取再还原后复权口径）。
+            if scale_bad and not bad_cache and rows:
+                try:
+                    ref = _cached_quote_ref(full, rows[-1]["date"])
+                    close = rows[-1].get("close") or 0
+                    if ref and close > 0:
+                        _set_adjust(full, ref / close)
+                except Exception:
+                    log.debug("缩放兜底修复失败 %s", full, exc_info=True)
         _fstat_log()
         return _display_rows(full, rows, tail)
     # 3) 无数据 → 检查负缓存
@@ -3862,6 +4565,10 @@ def get_daily(full: str, min_bars: int = 100, tail=None):
              and _bar_ok(r)])
         rows = [r for r in _db_rows(conn, full)]
     _sync_adjust(full, rows)
+    # v7.5.84：同花顺源是完整前复权（锚定最新不复权价），k 恒为 1
+    if (info.get("src") == "同花顺" and rows
+            and rows[-1].get("close", 0) > 0):
+        _set_adjust(full, 1.0)
     _fstat_inc("pull_ok")
     _fstat_inc("pull_rows", len(remote))
     flog.info("入库 %s 源=%s 远端=%d根 合并后=%d根(末日%s) 耗时=%.0fms",
@@ -6088,9 +6795,14 @@ def fetch_quote(full):
     if _market_of(full) != "cn":
         return fetch_market_quote(full)
     last = None
-    for name, fetcher in (("腾讯行情", _fetch_quote_tencent),
-                          ("新浪行情", _fetch_quote_sina),
-                          ("东财行情", _fetch_quote_em)):
+    # v7.5.84：Fuyao 快照提为 cn 首选（限流宽、字段齐全；未配 Key 自动跳过）
+    quote_srcs = []
+    if _fuyao_ready():
+        quote_srcs.append(("Fuyao行情", _fetch_quote_fuyao))
+    quote_srcs += [("腾讯行情", _fetch_quote_tencent),
+                   ("新浪行情", _fetch_quote_sina),
+                   ("东财行情", _fetch_quote_em)]
+    for name, fetcher in quote_srcs:
         try:
             q = fetcher(full)
             if full == "sh000001":
@@ -6739,11 +7451,19 @@ def fetch_batch_quotes(codes, ttl=_IDX_QUOTE_TTL):
         if not fetched:
             fetched = {}
     else:
-        for fetcher in (_batch_tencent, _batch_sina):
+        # v7.5.84：Fuyao 批量快照提为首选（400码/请求、4 并发；缺哪只由
+        # 后续源补），未配 Key 自动跳过。
+        batch_srcs = []
+        if _fuyao_ready():
+            batch_srcs.append(_batch_fuyao)
+        batch_srcs += [_batch_tencent, _batch_sina]
+        fetched = {}
+        for fetcher in batch_srcs:
+            missing = [c for c in still_need if c not in fetched]
+            if not missing:
+                break
             try:
-                fetched = fetcher(still_need)
-                if fetched:
-                    break
+                fetched.update(fetcher(missing) or {})
             except Exception as e:
                 last = e
                 continue
@@ -7469,6 +8189,89 @@ def _fetch_sina_fut_daily(full, count=600):
     return out[-n:] if n > 0 else out
 
 
+_FUYAO_FUT_MAP = {"ts": 0.0, "map": {}}
+_FUYAO_FUT_LOCK = threading.Lock()
+
+
+def _fuyao_fut_thscode(full):
+    """项目国内连续期货代码 → Fuyao 主连 thscode：fuau0→AUZL.SHF。
+
+    映射来自 `/api/futures/contracts/main-continuous-list`（24 小时缓存；
+    接口失败不缓存）。非国内连续期货（国际 fuGC / 具体月份合约）返回 None。"""
+    s = (full or "").strip().lower()
+    if _market_of(s) != "futures" \
+            or not re.fullmatch(r"[A-Za-z]{1,2}0", s[2:]):
+        return None
+    var = s[2:-1].upper()
+    now = time.time()
+    with _FUYAO_FUT_LOCK:
+        if _FUYAO_FUT_MAP["map"] and now - _FUYAO_FUT_MAP["ts"] < 86400:
+            return _FUYAO_FUT_MAP["map"].get(var)
+    data = _fuyao_get("/api/futures/contracts/main-continuous-list",
+                      timeout=10)
+    mp = {}
+    for it in (data.get("item") or []):
+        ts = str(it.get("thscode") or "").upper()
+        if not ts:
+            continue
+        pfx = ts.split(".")[0]
+        if pfx.endswith(("ZL", "L8")):
+            v = pfx[:-2]
+        else:
+            v = str(it.get("variety_code") or "").upper()
+        if v and v not in mp:
+            mp[v] = ts
+    if mp:
+        with _FUYAO_FUT_LOCK:
+            _FUYAO_FUT_MAP.update(ts=time.time(), map=mp)
+    return mp.get(var)
+
+
+def _fetch_fuyao_fut_daily(full, count=600):
+    """Fuyao 国内期货主连日K兜底（v7.5.82）。
+
+    仅作 quant/新浪/Yahoo 竞速全失败后的可选兜底，不占竞速名额；
+    字段 volume 为手（与库内/新浪口径一致），时间戳按 Asia/Shanghai 转日期。"""
+    th = _fuyao_fut_thscode(full)
+    if not th:
+        raise RuntimeError(f"Fuyao未覆盖期货 {full}（空数据）")
+    n = max(5, min(3000, int(count or 600)))
+    end_ms = int(time.time() * 1000)
+    span_days = min(20 * 365, max(30, int(n * 1.7) + 30))
+    start_ms = end_ms - span_days * 86400000
+    data = _fuyao_get("/api/futures/prices/daily", {
+        "thscode": th, "time_period": "day_1",
+        "start": str(start_ms), "end": str(end_ms)}, timeout=20)
+    out = []
+    for it in (data.get("item") or []):
+        try:
+            ms = it.get("timestamp")
+            if ms is None:
+                continue
+            o = float(it.get("open_price"))
+            h = float(it.get("high_price"))
+            l = float(it.get("low_price"))
+            c = float(it.get("close_price"))
+            v = float(it.get("volume") or 0)
+            if c <= 0 or not all(math.isfinite(x) for x in (o, h, l, c, v)):
+                continue
+            out.append({"date": _fuyao_dt(ms).strftime("%Y-%m-%d"),
+                        "open": o, "high": h, "low": l, "close": c,
+                        "vol": v})
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    out.sort(key=lambda r: r["date"])
+    dedup, seen = [], set()
+    for r in reversed(out):
+        if r["date"] not in seen:
+            seen.add(r["date"])
+            dedup.append(r)
+    dedup.reverse()
+    if len(dedup) < 5:
+        raise RuntimeError(f"Fuyao期货日K不足 {th}")
+    return dedup[-n:]
+
+
 def _fetch_sina_fut_quote(full):
     """国内期货快照：新浪 nf_ 报价（字段口径同盘口 _order_book_fut）；
     返回 fetch_market_quote 同构 dict。"""
@@ -8002,7 +8805,19 @@ def fetch_market_daily(full, count=None):
         fns.append(("sina", lambda: _fetch_sina_fut_daily(full, n)))
     else:
         fns.append(("yahoo", lambda: _yf_rows(_yf_chart(yf, "1d", "10y"), "1d")))
-    name, rows = _race_sources(fns, timeout=40)
+    try:
+        name, rows = _race_sources(fns, timeout=40)
+    except Exception:
+        # v7.5.82：国内期货竞速全失败时，配置了 Fuyao Key 可作末位兜底
+        if _fuyao_ready() and mk == "futures" and _fut_is_domestic(full):
+            try:
+                rows = _fetch_fuyao_fut_daily(full, n)
+                name = "fuyao"
+            except Exception as e2:
+                flog.info("Fuyao 期货日K兜底失败 %s: %s", full, e2)
+                raise
+        else:
+            raise
     _MKT_DAILY_SRC["src"] = name
     return rows[-n:] if n and len(rows) > n else rows
 
