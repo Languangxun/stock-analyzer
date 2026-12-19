@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.5.98，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.5.99，默认渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -158,6 +158,28 @@ if QT_AVAILABLE:
                 self.error.emit(f"{type(e).__name__}: {e}")
 
 
+    class ProgressiveWorker(QtCore.QThread):
+        """后台样本池渐进加载：每批更新发一次信号。"""
+        update = Signal(object)
+        progress = Signal(str)
+        failed = Signal(str)
+
+        def __init__(self, full, ctx, parent=None):
+            super().__init__(parent)
+            self.full = full
+            self.ctx = ctx
+
+        def run(self):
+            try:
+                sg = _sg()
+                for pack in sg.load_pools_progressive(
+                        self.full, self.ctx,
+                        progress=lambda m: self.progress.emit(str(m))):
+                    self.update.emit(pack)
+            except Exception as e:
+                self.failed.emit(f"{type(e).__name__}: {e}")
+
+
     class ChartWidget(QtWidgets.QWidget):
         """QPainter 矢量K线主图（价格/量/指标 + 缩放/平移/未来留白/画线）。"""
         hoverChanged = Signal(str)
@@ -190,6 +212,10 @@ if QT_AVAILABLE:
             self.setMouseTracking(True)
             self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
             self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self._hover_timer = QtCore.QTimer(self)
+            self._hover_timer.setSingleShot(True)
+            self._hover_timer.setInterval(16)
+            self._hover_timer.timeout.connect(self.update)
 
         # ---- 数据/状态 ----
         def set_res(self, res, reset=True):
@@ -331,7 +357,8 @@ if QT_AVAILABLE:
             if self.res is not None and self._geom:
                 self._hover = (pos.x(), pos.y())
                 self._update_hover(pos.x(), pos.y())
-                self.update()
+                if not self._hover_timer.isActive():
+                    self._hover_timer.start()
 
         def mouseReleaseEvent(self, e):
             if self._draw is not None:
@@ -3935,7 +3962,10 @@ if QT_AVAILABLE:
             self.btn_run.setEnabled(False)
 
             def work(prog):
-                return _sg().analyze(full, progress=prog)
+                # v7.5.99：首屏只做 quick 快速L1预测（秒出K线），
+                # 样本池/重信号后台渐进补齐（与 Tk 同口径）
+                return _sg().analyze(full, progress=prog, quick=True,
+                                     defer_signals=True)
 
             w = Worker(work)
             w.progress.connect(self.status_msg)
@@ -3954,11 +3984,95 @@ if QT_AVAILABLE:
             self._add_or_update_watch_quote(full, res.get("quote") or {})
             if pane is self.current_pane():
                 self._sync_res(res, pane)
-            self.status_msg(f"完成 {full} {time.strftime('%H:%M:%S')}")
+            self.status_msg(f"K线已显示 {full} {time.strftime('%H:%M:%S')}")
+            if res.get("quick"):
+                self._start_progressive(pane, res, gen)
+            if res.get("pending_signals"):
+                self._finish_signals(pane, res, gen)
             try:
                 self._maybe_auto_strategy(pane, res)
             except Exception:
                 pass
+
+        def _start_progressive(self, pane, res, gen):
+            ctx = res.get("_ctx")
+            if not ctx or getattr(pane, "_prog_busy", False):
+                return
+            pane._prog_busy = True
+            w = ProgressiveWorker(ctx.get("full") or pane.code, ctx)
+            w.progress.connect(self.status_msg)
+
+            def upd(pack, p=pane, r=res, g=gen):
+                if p.gen != g or not p.code:
+                    return
+                try:
+                    sg = _sg()
+                    lm, tp, pd, cl, tpb, note, mp = pack
+                    r["t_pred"] = tp
+                    r["pred"] = pd
+                    r["clamped"] = cl
+                    r["tpred_bar"] = tpb
+                    r["pool_note"] = note
+                    r["multi_pred"] = mp
+                    r["ghosts"] = sg._build_ghosts(
+                        r.get("o_today"), mp) or r.get("ghosts") or []
+                    r["t5_pred"] = tp.get("t5")
+                    r["levels"] = [
+                        {"key": k, "label": sg.LV_LABEL[k], "n": len(smp),
+                         "samples": smp,
+                         "up_prob": (len([s for s in smp
+                                          if s.get("n1_cl") is not None
+                                          and s["n1_cl"] > 0]) / len(smp))
+                         if smp else 0.5}
+                        for k, smp in sorted(lm.items()) if smp]
+                    p.res = r
+                    p.chart._cache_key = None
+                    p.chart.update()
+                    if p is self.current_pane():
+                        self.panel_pred.set_res(r)
+                except Exception:
+                    pass
+
+            def end():
+                pane._prog_busy = False
+            w.update.connect(upd)
+            w.finished.connect(end)
+            w.failed.connect(lambda e: self.log(f"样本池增量失败: {e}"))
+            pane._prog_worker = w
+            self._keep_worker(w)
+            w.start()
+
+        def _finish_signals(self, pane, res, gen):
+            if getattr(pane, "_sig_busy", False):
+                return
+            pane._sig_busy = True
+
+            def work(prog):
+                return _sg().analyze_finish_signals(res, progress=prog)
+
+            def done(r2):
+                pane._sig_busy = False
+                if pane.gen != gen:
+                    return
+                try:
+                    pane.res = r2 if isinstance(r2, dict) else res
+                    pane.chart._cache_key = None
+                    pane.chart.update()
+                    if pane is self.current_pane():
+                        self.panel_pred.set_res(pane.res)
+                        self.status_msg("买卖点/回测统计已补齐")
+                except Exception:
+                    pass
+
+            w = Worker(work)
+            w.progress.connect(self.status_msg)
+            w.result.connect(done)
+            w.error.connect(lambda e: (
+                setattr(pane, "_sig_busy", False),
+                self.log(f"后台信号补算失败: {e}")))
+            pane._sig_worker = w
+            self._keep_worker(w)
+            w.start()
 
         def _analyze_fail(self, pane, gen, err):
             if pane.gen != gen:
