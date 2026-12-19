@@ -305,14 +305,16 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   KDJ N/M1/M2、RSI 短/长、BOLL 周期/倍数、**ADX 周期/平滑/趋势阈值**，
   带范围钳制与「恢复默认指标参数」；默认值与原硬编码一致，保存后重新分析生效；
   分析页标签（RSI/BOLL/ADX）随参数动态显示；作者信息移至「关于」页最下方；
-- **渲染模式：PySide6 新渲染 / Tkinter 兼容（v7.5.96）**：设置→外观→「渲染模式」
-  可选 **Tkinter 兼容**（默认，功能完整）或 **PySide6**（新实验渲染，首次使用
-  `pip install -r requirements-client.txt` 安装 PySide6；本地缺省也兼容同 API 的
-  Qt 绑定）；也可用 `python stock_gui.py --renderer pyside6|tk` 或环境变量
-  `STOCK_RENDERER` / ini `[ui] renderer` 指定；PySide6 不可用或启动异常自动回退
-  Tkinter。Qt 模式采用 QPainter 矢量绘制（蜡烛/MA/成交量/预测幽灵/右侧未来留白、
-  滚轮缩放与拖拽）、后台分析线程与可见窗口切片优化；两套渲染共用
-  `stock_gui.py` 唯一算法源与缓存层。
+- **渲染模式：PySide6 完整 GUI（默认）/ Tkinter 兼容（v7.5.97）**：默认启动
+  **PySide6 完整界面**（首次使用 `pip install -r requirements-client.txt` 安装
+  PySide6；本地缺省也兼容同 API 的 Qt 绑定，均不可用自动回退 Tkinter）：
+  完整顶栏/自选池/图表布局与工具标签页/新标签页/右侧栏（预测参考、盘口、数据
+  表格、AI Agent、Fuyao 盘面、画线指导）/全部工具页/设置对话框/QPainter 矢量
+  K线（缩放平移未来留白/画线/信号/预测幽灵/副图指标）/后台线程与切片缓存优化。
+  原 Tkinter 全功能界面保留为兼容模式，设置→外观→渲染模式或菜单可切换（重启
+  生效），也可用 `python stock_gui.py --renderer pyside6|tk` 或环境变量
+  `STOCK_RENDERER` / ini `[ui] renderer` 指定；两套渲染共用 `stock_gui.py`
+  唯一算法源与缓存层。
 - **K线缩放与未来留白（v7.5.95）**：日K显示根数范围 **10~800**（原 20~250），
   滚轮/键盘缩放步长随根数自适应，最大缩放更宽容；最新交易日（T 日）及预测
   幽灵K线右侧可继续拖拽出空白未来区域（Shift+滚轮/←→/拖拽均可，双击回到
