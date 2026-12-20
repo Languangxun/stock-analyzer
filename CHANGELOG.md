@@ -5,6 +5,16 @@
 
 ## 版本历史
 
+> **v7.8.1：一键依赖修复脚本（Windows / Linux / macOS 通用）（2026-12-20）**：
+> 新增 `setup_deps.py`（纯标准库，跨平台核心）+ `setup_deps.sh`（Linux/macOS 包装，
+> 自动找 python3）+ `setup_deps.bat`（Windows 包装，`py -3`/`python` 查找 + 暂停看结果）。
+> 流程：复用已有 `.venv` 或自动创建 → 用目标解释器 pip 安装
+> `requirements-client.txt` → 失败自动按 默认源→清华→阿里云 轮换重试 →
+> 子进程逐个 import 自检报告版本 → Linux 输出 tk / Qt `xcb` 平台插件缺库提示
+> （不自动 sudo）。参数：`--check` 只体检、`--skip-qt` 跳过 PySide6、`--no-mirror`、
+> `--pip-args`、`--venv`、`--system`。`build_client_zip.py` 随客户端包分发三脚本；
+> README 快速开始/项目文件、ARCHITECTURE 1.1 同步；`APP_VERSION` 不变，算法未改。
+
 > **v7.8.0：Qt Fuyao 盘面四页结构化表格（不再显示原始 JSON）（2026-12-20）**：
 > ①**龙虎榜**：全部/机构榜/游资榜切换；股票表展示代码/名称/涨跌%/净买入/
 > 净占比/机构净买/游资净买/区间/上榜原因与概念，游资榜展示游资/净买入/

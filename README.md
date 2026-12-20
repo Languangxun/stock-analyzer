@@ -444,6 +444,15 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
 - GUI / 回测依赖 `numpy + pandas + scikit-learn + lightgbm`（`pip install -r requirements-client.txt`；sm701 实时复算需要 pandas）；
   数据层与基础 CLI 纯标准库即可运行。
 
+**一键修复依赖（Windows / Linux / macOS 通用，推荐）**：自动创建/复用 `.venv` 虚拟环境、
+安装 `requirements-client.txt`、失败自动切换国内镜像重试、装完逐个 import 自检：
+
+```bash
+python setup_deps.py            # 或 Linux/macOS: bash setup_deps.sh；Windows: 双击 setup_deps.bat
+python setup_deps.py --check    # 只体检依赖，不安装
+python setup_deps.py --skip-qt  # 不装 PySide6（仅核心算法依赖）
+```
+
 ### GUI（推荐）
 
 ```bash
@@ -1562,6 +1571,7 @@ python auto_lines.py --csv bars.csv --days 240
 | `assets/smlogo.png` | 关于页「Powered by」品牌图（仅检测到外接 sm70x 时显示） |
 | `sync_adjust.py` | 批量刷新 `adjust` 现价缩放系数 + 末根毛刺修复（乘法后复权 → 前复权） |
 | `stock_firstaid.py` | **数据源急救箱**（独立于 GUI）：体检全部候选域 `--check`、把实测可用K线源写回 ini、`--ai` 向 DeepSeek 求救（只提议URL，程序实测验证后才采用） |
+| `setup_deps.py` / `setup_deps.sh` / `setup_deps.bat` | **一键依赖修复**（Windows/Linux/macOS 通用，纯标准库）：创建/复用 `.venv` → pip 安装 `requirements-client.txt` → 失败自动切国内镜像重试 → import 自检；`--check` 只体检 / `--skip-qt` 跳过 PySide6 / `--system` 装当前解释器 / `--venv` 指定环境目录 |
 | `progress.py` | **后台长任务进度看板**（纯标准库）：显示深历史拉取/四口径回测/因子实验室阶段与产物，以及全量策略消融进度（④，读 `research/ablation_progress.json`，与 GUI「进度查询」同源）；`python3 progress.py -w 30` 自动刷新 |
 | `stock_gui.py` → `refresh_etf_codes()` | 东财 ETF/LOF 代码表刷新（剔除货币类），写入 `stocks`（`industry='ETF'`） |
 | `stock_gui.py` → `backfill_etf_history()` | ETF 历史回填（hfq 口径、断点续传、6 线程、同步 `adjust`） |

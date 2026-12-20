@@ -32,6 +32,7 @@ FILES = [
     "tools/migrate_bars.py",
     "README.md", "LICENSE", "PLUGIN_API.md", "requirements-client.txt",
     "CHANGELOG.md",
+    "setup_deps.py", "setup_deps.sh", "setup_deps.bat",
 ]
 PLUGIN_DIR = "plugins"
 PLUGIN_FILES = ["__init__.py", "api.py", "base.py", "trade_log.py",

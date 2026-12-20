@@ -47,6 +47,7 @@
 | `build_cli.py` | GUI → CLI 打包器；按锚点注释抽取「缓存块」「算法块」，并做 tkinter 残留 / 语法校验 |
 | `run_backtest.sh` | **一键全量回测**（GUI 工具菜单/数据工具页与桌面快捷方式共用入口）：全期/样本外/强势段 → 全市场逐股，`--yearly` 加逐年；日志 `research/oneclick_backtest_*.log`，结束自动打开仪表盘；GUI 侧由 `_ext_spawn` 子进程承载、日志回流 |
 | `stock_firstaid.py` | 数据源急救箱（独立于 GUI）：候选域体检 `--check` / 把实测可用K线源写回 ini / `--ai` 求救（AI 只提议 URL，实测验证后才采用） |
+| `setup_deps.py` / `setup_deps.sh` / `setup_deps.bat` | **一键依赖修复**（v7.8.1，纯标准库，Win/Linux/macOS 通用）：复用或创建 `.venv`（Windows 为 `Scripts\python.exe`，POSIX 为 `bin/python`）→ 用目标解释器 pip 安装 `requirements-client.txt` → 失败按 默认源→清华→阿里云 轮换重试 → 子进程 import 自检（可选包 PySide6 缺失不阻断）→ 输出 tk/Qt 平台插件排错提示；`--check` 仅体检、`--skip-qt` 过滤 PySide6、`--system` 装当前解释器、`--venv` 指定目录；客户端包随包分发 |
 | `backtests/` | 研究脚本：标准回测、三档分段、荐股逐笔、10 万组合回测、策略消融，以及历史实验（因子/退出/横截面/激进双引擎）。全部带项目根路径引导，根目录直接运行 |
 | `factor_lab/` | 因子级消融框架（21 原子因子、**面板窗口 2000 交易日**（2026-09-25 由 1000 提升）、2^21 穷举、BH-FDR 过拟合治理）+ 筹码特征；**2000 日全库面板（1431 只）结论：top 1 万组合全过 BH-FDR、训练/验证相关 0.869、WF 10 折 OOS IC +0.032（9 折正），稳定因子 量能/板块/布林带** |
 | `plugins/` | 插件体系（`plugins/api.py` 暴露受控 API，`trade_log.py` 做交易记录与账户联动） |
@@ -2495,6 +2496,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.8.1**<br>（2026-12-20） | **一键依赖修复脚本**：新增 `setup_deps.py` + `setup_deps.sh` + `setup_deps.bat`（Win/Linux/macOS），创建/复用 `.venv` → pip 安装 `requirements-client.txt` → 镜像轮换重试 → import 自检，`--check/--skip-qt/--system/--venv`；随客户端包分发 |
 | **v7.8.0**<br>（2026-12-20） | **Qt Fuyao 盘面表格化**：涨停情绪/热股雷达/龙虎榜/异动监控四页由原始 JSON 改为结构化 QTableWidget（视图/榜单切换、统计摘要、双表/双页、双击打开主图、60s 缓存）；`APP_VERSION=7.8.0`，CLI 重新生成 |
 | **v7.7.9**<br>（2026-12-20） | **Qt 会话持久化**：`[ui] qt_tabs/qt_tab_active/qt_rt_panel/qt_fy_tab` 保存并恢复标签页（图表布局/分屏/标的、工具页、首页）、右侧面板与 Fuyao 子页（含龙虎榜）；350ms 防抖 + closeEvent 落盘；`+` 垂直居中；`APP_VERSION=7.7.9`，CLI 重新生成 |
 | **v7.7.8**<br>（2026-12-20） | **dock 独立窗口修复 + Chrome 标签“+”**：新增 `stock_launcher.py` 独立启动路由（直接分发 Qt/Tk，不再 gui 转 qt）+ `stock_gui.run_tk()`；Qt 设置 `applicationName/desktopFileName=stock-predict` 对齐 `StartupWMClass` 修复 dock 归组；标签栏 `+` 改为紧贴最后一个标签右侧并随增删/拖拽重排；`APP_VERSION=7.7.8`，CLI 重新生成 |
