@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.7.3，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.7.4，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -39,6 +39,9 @@ except Exception:
         _QT_BACKEND = ""
 
 QT_AVAILABLE = QtWidgets is not None
+# v7.7.4：全局字体回退（MainWindow._apply_style 启动时刷新，ChartWidget 复用）
+_UI_FONT_FAMILY = "Microsoft YaHei"
+_MONO_FONT_FAMILY = "Consolas"
 HERE = os.path.dirname(os.path.abspath(__file__))
 INI_PATH = os.path.join(HERE, "stock_gui.ini")
 
@@ -493,6 +496,8 @@ if QT_AVAILABLE:
             self.show_ai_lines = True
             self.show_auto_lines = True
             self.fold_sub = False        # v7.7.3：折叠成交量/指标副图
+            self._ui_font_family = _UI_FONT_FAMILY
+            self._mono_font_family = _MONO_FONT_FAMILY
             self.tool = None             # None/line/hline/rect
             self.user_lines = []
             self._drag = None
@@ -998,8 +1003,40 @@ if QT_AVAILABLE:
                           "price_h": price_h, "lo": lo, "hi": hi,
                           "span": span, "xs": xs, "ymap": ymap}
 
+            # v7.7.4：主图左上角信息（对齐 Tk：MA 图例 / T+5 标注）
+            ghost_lab = ("T+1预测", "T日预测", "T+5预测", "T+10预测",
+                         "今日(T)")
+            lx = float(L + 2)
+            p.setFont(self._font(7, bold=True,
+                                 family=self._mono_font_family))
+            for nn in (5, 20, 60):
+                if self.show_ma.get(nn):
+                    txt = f"MA{nn}"
+                    p.setPen(QtGui.QColor(C_MA.get(nn, C_GOLD)))
+                    p.drawText(QtCore.QPointF(lx, 10), txt)
+                    lx += p.fontMetrics().horizontalAdvance(txt) + 6
+            if self.show_boll:
+                txt = "BOLL(20,2)"
+                p.setPen(QtGui.QColor(C_BOLL.get("up", C_GOLD)))
+                p.drawText(QtCore.QPointF(lx, 10), txt)
+            t5v = (self.res or {}).get("t5_pred")
+            if t5v and v.get("at_latest", True):
+                try:
+                    c5 = t5v["cl"]
+                    up = float(t5v.get("up_prob") or 0) * 100
+                    p.setFont(self._font(7, bold=True,
+                                         family=self._ui_font_family))
+                    p.setPen(QtGui.QColor(C_PRED))
+                    p.drawText(
+                        QtCore.QPointF(L + 2, T + 10),
+                        f"T+5: {float(c5[50]):.2f} "
+                        f"({float(c5[25]):.2f}~{float(c5[75]):.2f}) "
+                        f"↑{up:.0f}%")
+                except Exception:
+                    pass
+
             # 网格/价格刻度
-            p.setFont(self._font(8, family="Consolas"))
+            p.setFont(self._font(7, family="Consolas"))
             for k in range(5):
                 val = lo + (hi - lo) * k / 4
                 y = ymap(val)
@@ -1077,10 +1114,43 @@ if QT_AVAILABLE:
                                              vol_rect[1] + (vol_h - hgt),
                                              max(1.0, bw * 0.62), hgt),
                                self._brush(C_UP if up else C_DOWN))
+                # 5 日均量移动平均（对齐 Tk 量图：橙色逐根折线 + 末值标注）
+                if len(vols) >= 5:
+                    seg, last_mv = [], None
+                    for i in range(4, len(vols)):
+                        win = vols[i - 4:i + 1]
+                        try:
+                            mv = sum(float(x) for x in win) / 5.0
+                        except Exception:
+                            continue
+                        last_mv = mv
+                        yy = vol_rect[1] + (
+                            vol_h - mv / vmax * max(8, vol_h - 2))
+                        seg.append(QtCore.QPointF(xs(i), yy))
+                    if len(seg) > 1:
+                        p.setPen(self._pen(C_ORANGE, 1))
+                        p.drawPolyline(QtGui.QPolygonF(seg))
+                    if last_mv is not None:
+                        try:
+                            _fmt = getattr(_sg(), "fmt_vol_cn",
+                                           lambda x: f"{x:.0f}")
+                            mvtxt = f"5日均量 {_fmt(last_mv)}手"
+                        except Exception:
+                            mvtxt = f"5日均量 {last_mv:.0f}"
+                        p.setFont(self._font(7, family=self._ui_font_family))
+                        p.setPen(QtGui.QColor(C_ORANGE))
+                        p.drawText(
+                            QtCore.QRectF(W - R - 116, vol_rect[1] - 13,
+                                          112, 12),
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter, mvtxt)
+                p.setFont(self._font(7, family=self._ui_font_family))
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.drawText(QtCore.QPointF(L + 2, vol_rect[1] - 2), "VOL(手)")
+                # 指标副图（MACD/KDJ/RSI…，此前只预留高度未绘制）
+                self._paint_indicator(p, ind_rect, v, n_slots, xs, bars)
 
             # 蜡烛/预测幽灵
-            ghost_lab = ("T+1预测", "T日预测", "T+5预测", "T+10预测",
-                         "今日(T)")
             cw = max(1.0, min(12.0, bw * 0.62))
             p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
             for i, b in enumerate(bars):
@@ -1173,6 +1243,23 @@ if QT_AVAILABLE:
                 except Exception:
                     continue
 
+            # 现价标签挂在最后一根真实K线上（跳过预测幽灵，对齐 Tk）
+            pb_i = len(bars) - 1
+            while pb_i >= 0 and str(bars[pb_i].get("date") or "") in ghost_lab:
+                pb_i -= 1
+            if pb_i >= 0:
+                try:
+                    p.setFont(self._font(7, bold=True,
+                                         family=self._ui_font_family))
+                    p.setPen(QtGui.QColor(C_PRED))
+                    p.drawText(
+                        QtCore.QRectF(xs(pb_i) - 30, 1, 60, T - 3),
+                        QtCore.Qt.AlignmentFlag.AlignCenter
+                        | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                        f"C:{float(bars[pb_i]['close']):.2f}")
+                except Exception:
+                    pass
+
             # 画线（用户/AI/自动）
             self._paint_drawings(p, v, n_slots, xs, ymap, lo, hi)
 
@@ -1226,7 +1313,7 @@ if QT_AVAILABLE:
             def ym(val):
                 return T + (hi - float(val)) / span * price_h
 
-            p.setFont(QtGui.QFont("Consolas", 8))
+            p.setFont(QtGui.QFont("Consolas", 7))
             for k in range(5):
                 val = lo + (hi - lo) * k / 4
                 y = ym(val)
@@ -1384,25 +1471,25 @@ if QT_AVAILABLE:
             guides, series, hist = [], [], None
             key = None
             if name == "MACD":
-                series = [("dif", v.get("dif"), C_ORANGE),
-                          ("dea", v.get("dea"), C_BLUE)]
+                series = [("DIF", v.get("dif"), C_ORANGE),
+                          ("DEA", v.get("dea"), C_BLUE)]
                 hist = v.get("mhist"); guides = [0]
             elif name == "KDJ":
-                series = [("k", v.get("k"), C_ORANGE),
-                          ("d", v.get("d"), C_BLUE),
-                          ("j", v.get("j"), C_PURPLE)]
+                series = [("K", v.get("k"), C_ORANGE),
+                          ("D", v.get("d"), C_BLUE),
+                          ("J", v.get("j"), C_PURPLE)]
                 guides = [20, 50, 80]
             elif name == "RSI":
-                series = [("rsi", v.get("rsi6"), C_ORANGE),
-                          ("rsi", v.get("rsi12"), C_BLUE)]
+                series = [("RSI6", v.get("rsi6"), C_ORANGE),
+                          ("RSI12", v.get("rsi12"), C_BLUE)]
                 guides = [30, 50, 70]
             elif name == "ADX":
-                series = [("pdi", v.get("pdi"), C_ORANGE),
-                          ("mdi", v.get("mdi"), C_BLUE),
-                          ("adx", v.get("adx"), C_PURPLE)]
+                series = [("PDI", v.get("pdi"), C_ORANGE),
+                          ("MDI", v.get("mdi"), C_BLUE),
+                          ("ADX", v.get("adx"), C_PURPLE)]
                 guides = [20, 25]
             elif name == "量比":
-                series = [("vr", v.get("vr_arr"), C_PURPLE)]
+                series = [("VR", v.get("vr_arr"), C_PURPLE)]
                 guides = [0.8, 1.0, 1.2]
             else:
                 try:
@@ -1433,7 +1520,7 @@ if QT_AVAILABLE:
             def yv(val):
                 return top + 6 + (hi - float(val)) / span * (ih - 12)
 
-            p.setFont(QtGui.QFont("Consolas", 7))
+            p.setFont(QtGui.QFont("Consolas", 6))
             for gv in guides:
                 if not (lo <= gv <= hi):
                     continue
@@ -1463,8 +1550,33 @@ if QT_AVAILABLE:
                         continue
             for _n, arr, col in series:
                 self._path_line(p, xs, arr, yv, col)
-            p.setPen(QtGui.QColor(C_TITLE))
-            p.drawText(QtCore.QPointF(L + 4, top + 12), name)
+            # 图例带最新值（对齐 Tk：MACD DIF/DEA/柱值 + 多头/空头）
+            p.setFont(self._font(7, bold=True,
+                                 family=self._mono_font_family))
+            lx = float(L + 4)
+            ly = top + 12
+            parts = [(name + " ", C_TITLE)]
+            for label, arr, col in series:
+                vals2 = [float(x) for x in (arr or []) if x is not None]
+                if vals2:
+                    parts.append((f"{label}:{vals2[-1]:.3f} ", col))
+            if name == "MACD":
+                hv = [float(x) for x in (hist or []) if x is not None]
+                if hv:
+                    parts.append((f"MACD:{hv[-1]:.3f} ",
+                                  C_UP if hv[-1] >= 0 else C_DOWN))
+                ds = [float(x) for x in (v.get("dif") or [])
+                      if x is not None]
+                aas = [float(x) for x in (v.get("dea") or [])
+                       if x is not None]
+                if ds and aas:
+                    bull = ds[-1] > aas[-1]
+                    parts.append(("多头" if bull else "空头",
+                                  C_UP if bull else C_DOWN))
+            for txt, col in parts:
+                p.setPen(QtGui.QColor(col))
+                p.drawText(QtCore.QPointF(lx, ly), txt)
+                lx += p.fontMetrics().horizontalAdvance(txt)
 
         def _paint_drawings(self, p, v, n_slots, xs, ymap, lo, hi):
             dates = v.get("dates") or []
@@ -6752,25 +6864,26 @@ if QT_AVAILABLE:
 
         def _apply_style(self):
             # v7.7.3：对齐 Tk 高对比「交易所 / 同花顺 Win 版」观感——
-            # 9pt 中文字体、纯黑背景、1px 细边框、紧凑加粗按钮/表头、
+            # 8pt 中文字体、纯黑背景、1px 细边框、紧凑加粗按钮/表头、
             # 方角复选指示、细滚动条，去掉 Fusion 默认厚边与浅色把手。
             fam = _pick_ui_font_family()
             mono = _pick_mono_family()
             try:
                 app = QtWidgets.QApplication.instance()
                 if app is not None:
-                    app.setFont(QtGui.QFont(fam, 9))
+                    app.setFont(QtGui.QFont(fam, 8))
             except Exception:
                 pass
-            self.setFont(QtGui.QFont(fam, 9))
+            self.setFont(QtGui.QFont(fam, 8))
             self._ui_font_family = fam
             self._mono_font_family = mono
-            # v7.7.3：复选勾选图标用运行时生成的 14px PNG（避免纯色块
-            # 覆盖勾号，深底 + 主题色 tick 对齐 Tk Checkbutton 观感）
+            global _UI_FONT_FAMILY, _MONO_FONT_FAMILY
+            _UI_FONT_FAMILY, _MONO_FONT_FAMILY = fam, mono
+            # v7.7.4：复选勾选图标 12px（配合 8pt 全局字号 / 小控件）
             chk_path = os.path.join(tempfile.gettempdir(),
                                     "stock_qt_check.png")
             try:
-                img = QtGui.QImage(14, 14,
+                img = QtGui.QImage(12, 12,
                                    QtGui.QImage.Format.Format_ARGB32)
                 img.fill(QtCore.Qt.GlobalColor.transparent)
                 ip = QtGui.QPainter(img)
@@ -6779,8 +6892,8 @@ if QT_AVAILABLE:
                 pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
                 pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
                 ip.setPen(pen)
-                ip.drawLine(3, 7, 6, 10)
-                ip.drawLine(6, 10, 11, 4)
+                ip.drawLine(2, 6, 5, 9)
+                ip.drawLine(5, 9, 10, 3)
                 ip.end()
                 img.save(chk_path, "PNG")
                 chk_qss = chk_path.replace("\\", "/")
@@ -6789,7 +6902,7 @@ if QT_AVAILABLE:
             qss = """
 QMainWindow, QWidget {
     background:%(bg)s; color:%(title)s;
-    font-family:"%(fam)s"; font-size:9pt;
+    font-family:"%(fam)s"; font-size:8pt;
 }
 QMainWindow::separator { background:%(bg)s; width:1px; height:1px; }
 QMenuBar {
@@ -6807,26 +6920,26 @@ QMenu::item:selected { background:%(hover)s; color:%(accent)s; }
 QMenu::item:disabled { color:%(axis)s; }
 QMenu::separator { height:1px; background:%(border)s; margin:4px 6px; }
 QToolBar {
-    background:%(bg)s; border:0; spacing:3px; padding:5px 7px;
+    background:%(bg)s; border:0; spacing:2px; padding:3px 5px;
 }
 QToolBar#infoBar {
     border:0; border-top:1px solid %(border)s;
-    spacing:6px; padding:2px 8px;
+    spacing:5px; padding:1px 6px;
 }
 QToolBar::separator {
-    background:#666666; width:1px; margin:4px 5px;
+    background:#666666; width:1px; margin:3px 3px;
 }
 QToolBar QLabel {
     background:transparent; color:%(title)s; padding:0 2px;
 }
 QToolBar QLineEdit, QToolBar QComboBox, QToolBar QSpinBox {
     background:%(field)s; color:%(title)s;
-    border:1px solid #c8c8c8; padding:3px 6px;
-    min-height:20px; font-weight:bold;
+    border:1px solid #c8c8c8; padding:2px 5px;
+    min-height:17px; font-weight:bold;
 }
 QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit, QTextBrowser {
     background:%(field)s; color:%(title)s;
-    border:1px solid %(border)s; padding:3px 5px;
+    border:1px solid %(border)s; padding:2px 4px;
     selection-background-color:%(sel)s; selection-color:%(title)s;
 }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus,
@@ -6836,7 +6949,7 @@ QPlainTextEdit:focus, QTextEdit:focus, QTextBrowser:focus {
 QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {
     color:%(axis)s; background:%(panel)s;
 }
-QComboBox { padding:3px 6px; min-height:18px; }
+QComboBox { padding:2px 5px; min-height:16px; }
 QComboBox::drop-down {
     subcontrol-origin:padding; subcontrol-position:top right;
     width:18px; border:0; border-left:1px solid #444444;
@@ -6849,8 +6962,8 @@ QComboBox QAbstractItemView {
 }
 QPushButton {
     background:%(panel)s; color:%(title)s;
-    border:1px solid %(border)s; padding:3px 10px;
-    min-height:18px;
+    border:1px solid %(border)s; padding:2px 7px;
+    min-height:16px;
 }
 QPushButton:hover { background:%(hover)s; border-color:%(accent)s; }
 QPushButton:pressed { background:%(field)s; }
@@ -6861,7 +6974,7 @@ QPushButton:checked {
 QPushButton:disabled { color:%(axis)s; border-color:#444444; }
 QToolBar QPushButton {
     background:%(panel)s; border:1px solid #c8c8c8;
-    color:%(title)s; padding:4px 12px; min-height:20px;
+    color:%(title)s; padding:3px 8px; min-height:17px;
     font-weight:bold;
 }
 QToolBar QPushButton:hover {
@@ -6869,7 +6982,7 @@ QToolBar QPushButton:hover {
 }
 QToolButton {
     background:transparent; color:%(title)s;
-    border:1px solid transparent; padding:2px;
+    border:1px solid transparent; padding:1px;
 }
 QToolButton:hover { background:%(hover)s; border:1px solid %(border)s; }
 QToolButton:pressed { background:%(field)s; }
@@ -6878,11 +6991,11 @@ QToolButton:checked {
 }
 QToolButton::menu-indicator { image:none; width:0; }
 QCheckBox {
-    color:%(title)s; spacing:5px; padding:2px 3px;
+    color:%(title)s; spacing:3px; padding:1px 2px;
     font-weight:bold; background:transparent;
 }
 QCheckBox::indicator {
-    width:14px; height:14px;
+    width:12px; height:12px;
     border:1px solid #cfcfcf; background:%(field)s;
 }
 QCheckBox::indicator:hover { border-color:%(accent)s; }
@@ -6903,8 +7016,8 @@ QRadioButton::indicator:checked {
 }
 QGroupBox {
     background:%(bg)s; color:%(title)s;
-    border:1px solid %(border)s; margin-top:8px;
-    padding-top:6px; font-weight:bold;
+    border:1px solid %(border)s; margin-top:6px;
+    padding-top:4px; font-weight:bold;
 }
 QGroupBox::title {
     subcontrol-origin:margin; subcontrol-position:top left;
@@ -6915,10 +7028,10 @@ QTableWidget, QTableView, QListWidget, QTreeWidget, QTreeView {
     color:%(title)s; border:1px solid #3c3c3c;
     gridline-color:#2a2a2a; outline:0;
     selection-background-color:%(sel)s; selection-color:%(title)s;
-    font-size:9pt;
+    font-size:8pt;
 }
-QTableWidget::item, QTreeWidget::item { padding:1px 4px; }
-QListWidget::item { padding:3px 5px; }
+QTableWidget::item, QTreeWidget::item { padding:0px 3px; }
+QListWidget::item { padding:2px 4px; }
 QListWidget::item:selected, QTableWidget::item:selected,
 QTreeWidget::item:selected {
     background:%(sel)s; color:%(title)s;
@@ -6928,7 +7041,7 @@ QHeaderView::section {
     background:%(field)s; color:%(title)s;
     border:0; border-right:1px solid #333333;
     border-bottom:1px solid #666666;
-    padding:3px 6px; font-weight:bold;
+    padding:2px 4px; font-weight:bold;
 }
 QHeaderView::section:hover { background:%(hover)s; }
 QTableCornerButton::section {
@@ -6943,7 +7056,7 @@ QTabBar { background:%(bg)s; }
 QTabBar::tab {
     background:%(panel)s; color:%(axis)s;
     border:1px solid #444444; border-bottom:2px solid transparent;
-    padding:5px 14px; margin:0 2px 0 0; min-width:64px;
+    padding:3px 10px; margin:0 2px 0 0; min-width:54px;
 }
 QTabBar::tab:selected {
     background:%(bg)s; color:%(title)s;
@@ -7296,12 +7409,12 @@ QToolTip {
             self.watch.setEditTriggers(
                 QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
             self.watch.verticalHeader().setVisible(False)
-            self.watch.verticalHeader().setDefaultSectionSize(20)
+            self.watch.verticalHeader().setDefaultSectionSize(18)
             self.watch.setShowGrid(False)
             self.watch.setAlternatingRowColors(False)
-            self.watch.setFont(QtGui.QFont(self._mono_font_family, 8))
+            self.watch.setFont(QtGui.QFont(self._mono_font_family, 7))
             wh = self.watch.horizontalHeader()
-            wh.setFixedHeight(24)
+            wh.setFixedHeight(20)
             wh.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             for j, al in ((0, QtCore.Qt.AlignmentFlag.AlignLeft),
                           (1, QtCore.Qt.AlignmentFlag.AlignLeft),
@@ -7422,9 +7535,9 @@ QToolTip {
             self.log_view = QtWidgets.QPlainTextEdit()
             self.log_view.setReadOnly(True)
             self.log_view.setMaximumBlockCount(3000)
-            self.log_view.setMaximumHeight(150)
+            self.log_view.setMaximumHeight(120)
             self.log_view.setFont(
-                QtGui.QFont(self._mono_font_family, 9))
+                QtGui.QFont(self._mono_font_family, 8))
             self.log_view.setStyleSheet(
                 f"QPlainTextEdit{{background:{C_LOG};color:{C_TITLE};"
                 f"border:1px solid #333333;padding:2px 4px;}}")
@@ -8405,10 +8518,15 @@ QToolTip {
                 chg = (px / prev - 1) * 100 if prev else 0.0
             except Exception:
                 chg, px, prev = 0.0, 0.0, 0.0
+            vr = res.get("vr_now")
+            try:
+                vr_txt = f"{float(vr):.2f}" if vr not in (None, "") else "-"
+            except (TypeError, ValueError):
+                vr_txt = str(vr)[:12] if vr else "-"
             self.info_lbl.setText(
                 f"{q.get('name','')} ({res.get('full_code','')})  "
                 f"昨收{prev:.2f} 现价{px:.2f}({chg:+.2f}%)  "
-                f"量比{res.get('vr_now')}  板块 {res.get('sector_name') or '-'}")
+                f"量比{vr_txt}  板块 {res.get('sector_name') or '-'}")
 
         def _close_tab(self, idx):
             w = self.tabs.widget(idx)
@@ -9129,7 +9247,7 @@ QToolTip {
         def status_msg(self, msg):
             try:
                 self.statusBar().showMessage(str(msg))
-                self.progress_lbl.setText(str(msg)[:90])
+                self.progress_lbl.setText(str(msg))
             except Exception:
                 pass
 

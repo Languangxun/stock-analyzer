@@ -1,6 +1,6 @@
 # 架构说明 · 股票形态相似度预测系统
 
-> **版本 v7.7.3　更新于 2026-12-20（Qt 界面视觉对齐 Tk 高对比交易所风格）**
+> **版本 v7.7.4　更新于 2026-12-20（Qt 字号收紧 / 图表信息补齐 / dock 强制 Qt）**
 > 配套：《README.md》（用户向：功能/快速开始/回测摘要/数据）、`CHANGELOG.md`（版本变更史）、
 > `reports/回测复核报告_20260913.md`（审计报告）。
 > 本文只讲两件事：**这套东西的架构**、**每个环节用的什么算法**。历史版本（v3.2/v3.3）的架构描述已被本文取代。
@@ -2166,6 +2166,20 @@ QPlainTextEdit / QSplitter / QScrollBar / QStatusBar，全部按 Tk 主题口径
 约 18/64/18。`ChartWidget.fold_sub` 纳入绘制缓存 key，折叠时跳过成交量与
 指标副图仅绘制主图（`_toggle_fold_sub` 同步所有分屏）。
 
+### 3.27 Qt 小字号与图表信息补齐（v7.7.4）
+
+全局字体 9→8pt，自选表 8→7pt、日志 9→8pt、主图坐标 8→7pt、指标副图
+7→6pt；QSS 的 toolbar/button/header/tab/checkbox padding 与行高同步收紧。
+`ChartWidget` 通过模块级 `_UI_FONT_FAMILY`/`_MONO_FONT_FAMILY` 复用
+`MainWindow._apply_style()` 选出的字体回退链（此前实例未初始化导致绘制异常）。
+`_paint_scene` 新增 Tk 同款文字层：`MA5/20/60` 与 `BOLL(20,2)` 图例、
+`T+5 P50/区间/上行%`、`C:现价`；量图新增 `VOL(手)`、橙色 5 日均量折线与
+末值标注；`_paint_indicator` 从「仅预留高度」改为真正绘制 MACD/KDJ/RSI/
+ADX/量比等，图例带 DIF/DEA/MACD 最新值与多空。信息行量比格式化为两位
+小数，`status_msg` 不再 90 字截断。
+dock/桌面 `.desktop` 的 `Exec` 统一显式加 `--renderer=pyside6`，绕过 ini
+与已运行旧 Tk 窗口的焦点复用；GUI 内设置/ini 仍保留切回 Tk 的能力。
+
 ### 3.25 图表标签页与内嵌工具页（v7.5.86）
 
 **工具页内嵌**：移除独立工具窗口，`open_tools(tab=None)` 改为切换主界面
@@ -2373,6 +2387,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.7.4**<br>（2026-12-20） | **Qt 字号再收紧 + 图表信息补齐 + dock 强制 Qt**：全局 8pt/自选 7pt/日志 8pt/图表坐标 7pt + 紧凑 padding；主图 MA/BOLL 图例 + T+5 + C:现价，量图 VOL(手)+5日均量折线，指标副图真正绘制并带 DIF/DEA/MACD 多空图例；信息行量比格式化、进度不截断；桌面 `.desktop` Exec 显式 `--renderer=pyside6`；`APP_VERSION=7.7.4`，CLI 重新生成 |
 | **v7.7.3**<br>（2026-12-20） | **Qt 视觉对齐 Tk 高对比交易所风格**：9pt 中文字体 + 重写 QSS（纯黑底/1px 细边/加粗紧凑控件/勾号复选框/细滚动条）；隐藏 QMenuBar 但工具按钮保留完整菜单；顶栏改 Tk 同款 AI线/均线单钩子/BOLL/筹码峰/折叠副图；信息行独立、statusBar 隐藏；左右 GroupBox 侧栏 + 自选表四列红绿右对齐 + 三栏 18/64/18；`ChartWidget.fold_sub` 折叠副图纳入缓存 key；`APP_VERSION=7.7.3`，CLI 重新生成 |
 | **v7.7.2**<br>（2026-12-20） | **Tk 新标签页悬浮修复 + 启动动画仿 Qt**：卡片 `pack_propagate(False)` 固定 88/92px 高度、Enter/Leave 延迟复查消除经过第三行按钮跳动/高亮闪烁；`AppSplash` 改纯黑全屏 164px 圆角 Logo+200×2px 进度条+280ms 淡入/320ms 淡出；`APP_VERSION=7.7.2`，CLI 重新生成 |
 | **v7.7.1**<br>（2026-12-19） | **默认渲染改回 Tkinter**：`_configured_renderer` / 设置默认 `renderer=tk`，仅显式 `pyside6/qt/pyside` 才启动 Qt；Qt 完整界面保留可选（`--renderer`/`STOCK_RENDERER`/ini/设置切换）；`APP_VERSION=7.7.1`，CLI 重新生成 |
