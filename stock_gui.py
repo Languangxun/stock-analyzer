@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.7.1"
+APP_VERSION = "7.7.3"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -24981,135 +24981,117 @@ def _splash_logo(size, master=None):
 
 
 class AppSplash(tk.Toplevel):
-    """启动动画（v7.5.77 呼吸式，仿 OpenCode/ZCode 极简启动页）：
+    """启动动画（v7.7.2，仿 Qt `StartupSplash`）：纯黑全屏启动页。
 
-    居中 Logo 呼吸缩放 + 光晕扩散渐隐（颜色向背景插值模拟透明度）+
-    窗口 `-alpha` 正弦呼吸（0.90~1.0，不支持的平台静默跳过）；底部
-    powered-by 行常驻可见（PIL 平滑缩放 smlogo 到 40px 高，老 Tk
-    subsample 丢像素会发虚）；加载省略号动画。加载完成淡出销毁。
+    居中 164px 圆角 Logo（PIL 圆角裁剪，缺图回落金色 S）+ 12pt 细标题 +
+    200×2px 极简进度条 + 灰色加载提示（「正在加载行情、K线与预测引擎…」）。
+    窗口 `-alpha` 280ms OutCubic 淡入；`fade_out` 320ms InOutCubic 淡出
+    后回调销毁并 deiconify 主窗；平台不支持 alpha 时静默降级为直接切换。
     """
-
-    W, H = 520, 340
-    CYCLE_MS = 2600                 # 呼吸周期
 
     def __init__(self, root):
         super().__init__(root)
         self.overrideredirect(True)
-        self.configure(bg=DARK_BG)
+        self.configure(bg="#000000")
         try:
             self.attributes("-topmost", True)
         except Exception:
             pass
         self._alpha_ok = False
         self._alpha_last = 1.0
-        try:                        # 窗口透明呼吸（X11/Win 支持；不支持忽略）
-            self.attributes("-alpha", 1.0)
+        self._alive = True
+        self._closing = False
+        self._progress = 0.0
+        self._fade_done = None
+        self._step_job = None
+        self._fade_job = None
+        try:
+            self.attributes("-alpha", 0.0)
             self._alpha_ok = True
         except Exception:
             pass
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        self.geometry(f"{self.W}x{self.H}"
-                      f"+{(sw - self.W) // 2}+{(sh - self.H) // 2}")
-        self.cv = tk.Canvas(self, width=self.W, height=self.H, bg=DARK_BG,
-                            highlightthickness=0)
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+        self.W, self.H = sw, sh
+        self.geometry(f"{sw}x{sh}+0+0")
+        self.cv = tk.Canvas(self, width=sw, height=sh, bg="#000000",
+                            highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
-        cx = self.W // 2
-        cy = 118
+        cx, cy = sw // 2, sh // 2 - 30
         self.cx, self.cy = cx, cy
-        # 光晕环（先画，压在 Logo 下层；逐圈扩散+渐隐）
-        self._rings = [self.cv.create_oval(cx - 56, cy - 56, cx + 56,
-                                           cy + 56, outline=ACCENT,
-                                           width=2) for _ in range(3)]
-        self._logo_imgs = []
-        self._logo_item = None
-        self._logo_fallback = None
-        try:
-            # PIL 平滑缩放 → 内存 PNG → Tk PhotoImage(data=)（本机 Pillow
-            # 无 ImageTk 模块时也能用；Tk subsample 是丢点采样会发虚）
-            import io as _io
-            from PIL import Image
-            _lp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "assets", "logo.png")
-            _im = Image.open(_lp).convert("RGBA")
-            for _sz in (88, 92, 96, 100, 104):
-                _buf = _io.BytesIO()
-                _im.resize((_sz, _sz), Image.LANCZOS).save(
-                    _buf, format="PNG")
-                self._logo_imgs.append(tk.PhotoImage(
-                    master=self, data=_buf.getvalue()))
-        except Exception:
-            self._logo_imgs = []
-        if self._logo_imgs:
-            self._logo_item = self.cv.create_image(
-                cx, cy, image=self._logo_imgs[2])
+        self._logo_img = self._load_logo(164)
+        if self._logo_img is not None:
+            self.cv.create_image(cx, cy, image=self._logo_img)
         else:
-            try:
-                self._logo_fallback = _splash_logo(96, master=self)
-            except Exception:
-                self._logo_fallback = None
-            if self._logo_fallback is not None:
-                self._logo_item = self.cv.create_image(
-                    cx, cy, image=self._logo_fallback)
-            else:
-                self.cv.create_oval(cx - 48, cy - 48, cx + 48, cy + 48,
-                                    fill=ACCENT, width=0)
-        _famp = _ui_font_family()
-        self.cv.create_text(cx, cy + 92, text="股票形态相似度预测工具",
-                            fill=FG_MAIN, font=(_famp, 15, "bold"))
-        self._sub = self.cv.create_text(
-            cx, cy + 120, text="正在加载行情、K线与预测引擎",
-            fill=AXIS_TXT, font=(_famp, 10))
-        # 标题下呼吸小横条（宽度+颜色随呼吸相位）
-        self._bar = self.cv.create_rectangle(
-            cx - 14, cy + 138, cx + 14, cy + 141, fill=ACCENT, width=0)
-        # ---- 底部 powered-by 行（常驻，距底 34px，保证 smlogo 可见）----
-        if _sm701_powered():
-            by = self.H - 34
-            self._sm_img = None
+            self.cv.create_text(cx, cy, text="S", fill="#f0b90b",
+                                font=(_ui_font_family(), 30, "bold"))
+        famp = _ui_font_family()
+        self.cv.create_text(cx, cy + 118, text="股票形态相似度预测工具",
+                            fill="#f5f5f5", font=(famp, 12))
+        # 极简细进度条（200×2px，底槽 #242424 / 填充 #e8e8e8）
+        self._bw, self._bh = 200, 2
+        self._bx, self._by = cx - self._bw // 2, cy + 146
+        self.cv.create_rectangle(self._bx, self._by,
+                                 self._bx + self._bw,
+                                 self._by + self._bh,
+                                 fill="#242424", outline="", width=0)
+        self._bar_fill = self.cv.create_rectangle(
+            self._bx, self._by, self._bx, self._by + self._bh,
+            fill="#e8e8e8", outline="", width=0)
+        self.cv.create_text(cx, self._by + 23,
+                            text="正在加载行情、K线与预测引擎…",
+                            fill="#777777", font=(famp, 8))
+        self.bind("<Destroy>", self._on_destroy)
+        self.after(30, self._step)
+        self._fade_in()
+
+    def _load_logo(self, size):
+        """PIL 平滑缩放 + 圆角裁剪到透明底 PNG；失败回落 Tk subsample。"""
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [os.path.join(here, "assets", "logo.png"),
+                 os.path.join(here, "assets", "smlogo.png"),
+                 os.path.join(here, "logo.png"),
+                 os.path.join(here, "smlogo.png")]
+        for path in cands:
+            if not os.path.isfile(path):
+                continue
             try:
                 import io as _io
-                from PIL import Image
-                _pp = os.path.join(
-                    os.path.dirname(os.path.abspath(__file__)),
-                    "assets", "smlogo.png")
-                _pim = Image.open(_pp).convert("RGBA")
-                _w = max(1, int(round(_pim.width * 40.0 / _pim.height)))
-                _buf = _io.BytesIO()
-                _pim.resize((_w, 40), Image.LANCZOS).save(
-                    _buf, format="PNG")
-                self._sm_img = tk.PhotoImage(
-                    master=self, data=_buf.getvalue())
+                from PIL import Image, ImageDraw, ImageChops
+                im = Image.open(path).convert("RGBA")
+                w0, h0 = im.size
+                if w0 <= 0 or h0 <= 0:
+                    continue
+                scale = min(size / float(w0), size / float(h0))
+                nw = max(1, int(round(w0 * scale)))
+                nh = max(1, int(round(h0 * scale)))
+                im = im.resize((nw, nh), Image.LANCZOS)
+                radius = int(round(min(nw, nh) * 0.22))
+                mask = Image.new("L", (nw, nh), 0)
+                ImageDraw.Draw(mask).rounded_rectangle(
+                    (0, 0, nw - 1, nh - 1), radius=radius, fill=255)
+                im.putalpha(ImageChops.multiply(im.getchannel("A"), mask))
+                buf = _io.BytesIO()
+                im.save(buf, format="PNG")
+                self._logo_photo = tk.PhotoImage(
+                    master=self, data=buf.getvalue())
+                return self._logo_photo
             except Exception:
-                self._sm_img = _load_sm_brand_logo(self, width=120)
-            self.cv.create_text(cx - 10, by, anchor="e", text="powered by",
-                                fill=AXIS_TXT, font=(_famp, 9))
-            if self._sm_img is not None:
-                self.cv.create_image(cx + 2, by, anchor="w",
-                                     image=self._sm_img)
-            else:
-                self.cv.create_text(cx + 2, by, anchor="w", text="sm701",
-                                    fill=ACCENT, font=(_famp, 11, "bold"))
-        self._t0 = None
+                continue
         try:
-            import time as _time
-            self._t0 = _time.time()
+            return _splash_logo(size, master=self)
         except Exception:
-            pass
-        self._alive = True
-        self._dots_n = -1
-        self.bind("<Destroy>", self._on_destroy)
-        self.after(40, self._tick)
+            return None
 
-    @staticmethod
-    def _lerp_color(c1, c2, t):
-        def _rgb(c):
-            return (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16))
-        a, b = _rgb(c1), _rgb(c2)
-        return "#%02x%02x%02x" % tuple(
-            int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+    def _fade_in(self):
+        if not self._alpha_ok:
+            return
+        self._fade_anim(0.0, 1.0, 0.28, "out_cubic")
 
-    def _set_alpha(self, v):
-        if not self._alpha_ok or abs(v - self._alpha_last) < 0.01:
+    def _set_alpha(self, v, force=False):
+        if not self._alpha_ok:
+            return
+        if not force and abs(v - self._alpha_last) < 0.01:
             return
         self._alpha_last = v
         try:
@@ -25117,73 +25099,103 @@ class AppSplash(tk.Toplevel):
         except Exception:
             self._alpha_ok = False
 
-    def fade_out(self, done):
-        """关窗淡出（窗口透明，~180ms）；不支持 alpha 时直接回调。"""
-        if not self._alpha_ok:
-            done()
-            return
-        self._alive = False
-        _steps = [0.82, 0.66, 0.50, 0.35, 0.22, 0.10]
+    def _fade_anim(self, start, end, duration, kind, done=None):
+        try:
+            import time as _time
+            t0 = _time.time()
+        except Exception:
+            t0 = 0.0
 
-        def _step(k=0):
-            if k >= len(_steps):
-                done()
+        def _tick():
+            if not self._alive:
                 return
-            self._alpha_last = -1.0          # 强制写入
-            self._set_alpha(_steps[k])
             try:
-                self.after(30, lambda: _step(k + 1))
+                import time as _time
+                p = min(1.0, max(0.0, (_time.time() - t0) / duration))
             except Exception:
+                p = 1.0
+            if kind == "out_cubic":
+                q = 1.0 - (1.0 - p) ** 3
+            elif kind == "in_out_cubic":
+                q = (4.0 * p * p * p if p < 0.5
+                     else 1.0 - ((-2.0 * p + 2.0) ** 3) / 2.0)
+            else:
+                q = p
+            self._set_alpha(start + (end - start) * q, force=True)
+            if p < 1.0 and self._alive:
+                try:
+                    self._fade_job = self.after(16, _tick)
+                except Exception:
+                    self._fade_job = None
+            else:
+                self._fade_job = None
+                if callable(done):
+                    try:
+                        done()
+                    except Exception:
+                        pass
+        try:
+            self._fade_job = self.after(16, _tick)
+        except Exception:
+            if callable(done):
                 done()
-        _step()
+
+    def _step(self):
+        if not self._alive or self._closing:
+            return
+        try:
+            self._progress = min(1.0, self._progress + 0.022)
+            self.cv.coords(self._bar_fill, self._bx, self._by,
+                           self._bx + int(self._bw * self._progress),
+                           self._by + self._bh)
+            if self._progress < 1.0:
+                self._step_job = self.after(30, self._step)
+            else:
+                self._step_job = None
+        except Exception:
+            self._alive = False
+
+    def fade_out(self, done=None):
+        """关窗淡出（320ms InOutCubic 到全透明）；无 alpha 支持直接回调。"""
+        if self._closing:
+            if callable(done):
+                self._fade_done = done
+            return
+        self._closing = True
+        self._fade_done = done
+        for attr in ("_step_job", "_fade_job"):
+            job = getattr(self, attr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if not self._alpha_ok:
+            self._fade_finished()
+            return
+        start = max(0.0, min(1.0, float(self._alpha_last)))
+        self._fade_anim(start, 0.0, 0.32, "in_out_cubic",
+                        self._fade_finished)
+
+    def _fade_finished(self):
+        cb, self._fade_done = self._fade_done, None
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _on_destroy(self, _e=None):
         self._alive = False
-
-    def _tick(self):
-        if not self._alive:
-            return
-        try:
-            import math
-            import time as _time
-            el = ((_time.time() - self._t0) * 1000.0
-                  if self._t0 else 0.0)
-            ph = (el % self.CYCLE_MS) / float(self.CYCLE_MS)   # 0~1
-            br = 0.5 + 0.5 * math.sin(2 * math.pi * ph - math.pi / 2)
-            # 窗口透明呼吸（smlogo/文字最低 0.90 可读）
-            self._set_alpha(0.90 + 0.10 * br)
-            # Logo 呼吸缩放（多尺寸图切换；无 PIL 时静态）
-            if self._logo_imgs and self._logo_item is not None:
-                _idx = int(round(br * (len(self._logo_imgs) - 1)))
-                self.cv.itemconfigure(self._logo_item,
-                                      image=self._logo_imgs[_idx])
-            # 光晕三圈扩散渐隐（颜色向底色插值 ≈ 透明度衰减）
-            for k, item in enumerate(self._rings):
-                p = (ph + k / 3.0) % 1.0
-                r = 56 + 54 * p
-                self.cv.coords(item, self.cx - r, self.cy - r,
-                               self.cx + r, self.cy + r)
-                self.cv.itemconfigure(
-                    item, outline=self._lerp_color(ACCENT, DARK_BG, p),
-                    width=2 if p < 0.7 else 1)
-            # 呼吸小横条
-            hw = 14 + 20 * br
-            byy = self.cy + 138
-            self.cv.coords(self._bar, self.cx - hw, byy,
-                           self.cx + hw, byy + 3)
-            self.cv.itemconfigure(
-                self._bar,
-                fill=self._lerp_color("#2c4a66", ACCENT, br))
-            # 加载省略号
-            dn = 1 + int(el // 400) % 3
-            if dn != self._dots_n:
-                self._dots_n = dn
-                self.cv.itemconfigure(
-                    self._sub,
-                    text="正在加载行情、K线与预测引擎" + "." * dn)
-            self.after(40, self._tick)
-        except Exception:
-            self._alive = False
+        for attr in ("_step_job", "_fade_job"):
+            job = getattr(self, attr, None)
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
 
 class App:
@@ -40408,7 +40420,8 @@ class App:
                             cursor="hand2")
             card.grid(row=row, column=col, columnspan=span, sticky="nsew",
                       padx=5, pady=5)
-            card.grid_propagate(False)
+            # 子控件用 pack：固定卡片高度，避免内容换行导致各行高矮跳动
+            card.pack_propagate(False)
             t = tk.Label(card, text=title, bg=PANEL_BG, fg=TITLE_TXT,
                          font=("Microsoft YaHei", 10, "bold"), anchor="w")
             t.pack(fill="x", padx=12, pady=(11, 2))
@@ -40417,20 +40430,57 @@ class App:
                          justify="left", wraplength=220)
             d.pack(fill="x", padx=12)
             widgets = (card, t, d)
+            hover = {"on": False, "job": None}
 
-            def _enter(_e):
+            def _paint(color):
                 for w in widgets:
                     try:
-                        w.configure(bg=BTN_HOVER)
+                        w.configure(bg=color)
                     except Exception:
                         pass
 
-            def _leave(_e):
-                for w in widgets:
+            def _inside():
+                try:
+                    if not card.winfo_ismapped():
+                        return False
+                    px, py = card.winfo_pointerxy()
+                    x0, y0 = card.winfo_rootx(), card.winfo_rooty()
+                    return (x0 <= px < x0 + card.winfo_width()
+                            and y0 <= py < y0 + card.winfo_height())
+                except Exception:
+                    return False
+
+            def _enter(_e=None):
+                job = hover.get("job")
+                if job is not None:
                     try:
-                        w.configure(bg=PANEL_BG)
+                        card.after_cancel(job)
                     except Exception:
                         pass
+                    hover["job"] = None
+                if not hover["on"]:
+                    hover["on"] = True
+                    _paint(BTN_HOVER)
+
+            def _leave(_e=None):
+                # 鼠标在卡片→标题/描述子控件间移动会先触发父级 Leave：
+                # 延迟复查是否仍在卡片内，避免高亮闪烁/按钮视觉跳动
+                if hover.get("job") is not None:
+                    return
+
+                def _chk():
+                    hover["job"] = None
+                    if _inside():
+                        return
+                    if hover["on"]:
+                        hover["on"] = False
+                        _paint(PANEL_BG)
+                try:
+                    hover["job"] = card.after(30, _chk)
+                except Exception:
+                    if not _inside():
+                        hover["on"] = False
+                        _paint(PANEL_BG)
 
             def _click(_e):
                 try:

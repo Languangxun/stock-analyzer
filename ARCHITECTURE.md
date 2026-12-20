@@ -1,6 +1,6 @@
 # 架构说明 · 股票形态相似度预测系统
 
-> **版本 v7.0.7　更新于 2026-11-06（左侧自选池按最长行自动加宽）**
+> **版本 v7.7.3　更新于 2026-12-20（Qt 界面视觉对齐 Tk 高对比交易所风格）**
 > 配套：《README.md》（用户向：功能/快速开始/回测摘要/数据）、`CHANGELOG.md`（版本变更史）、
 > `reports/回测复核报告_20260913.md`（审计报告）。
 > 本文只讲两件事：**这套东西的架构**、**每个环节用的什么算法**。历史版本（v3.2/v3.3）的架构描述已被本文取代。
@@ -2125,23 +2125,46 @@ asof+三模型文件，命中跳过 ~90s 全市场复算；存定长 unicode dty
 `_splash_done`（最短展示 900ms、首帧 idle+150ms 后）才 deiconify；
 全市场逐股类长跑（`run_backtest.sh` 第 5 步）为独立子进程脚本。
 
-### 3.24 启动页呼吸动画（`AppSplash`，v7.5.39/v7.5.77）
+### 3.24 启动动画（`AppSplash`，v7.5.39/v7.7.2 仿 Qt 纯黑启动页）
 
-520×340 无边框置顶深色页（仿 OpenCode/ZCode 极简式）：中心 Logo、
-三圈光晕、标题、加载省略号、底部呼吸横条、底部 powered-by 行。
-周期 `CYCLE_MS=2600`，相位 `br=0.5+0.5·sin(2π·t/C-T π/2)`：
-(1) Logo 在预渲染 5 档尺寸（88/92/96/100/104px，PIL LANCZOS→内存
-PNG→`tk.PhotoImage(data=)`，绕开无 ImageTk 的 Pillow；失败回落
-Tk subsample 静态图）间按 br 取档切换实现缩放呼吸（Tk Canvas 不能
-平滑缩放图片）；(2) 三圈光晕轮流扩散（半径 56→110，错相 1/3 周期），
-描边色在 ACCENT→DARK_BG 间线性插值模拟透明度渐隐（Canvas 无单项
-alpha）；(3) 窗口 `-alpha` 在 0.90~1.0 按 br 呼吸（`_set_alpha` 缓存
-上次值、变化 <0.01 不写，平台不支持则 `_alpha_ok=False` 永久降级）；
-(4) 横条宽 28~68px 与颜色随 br；(5) 省略号每 400ms 轮转 1~3 点。
-smlogo 行固定距窗底 34px：powered 时以 PIL 平滑缩放至高 40px 居中
-显示（Tk subsample 丢像素会发虚），图缺失回落文字「sm701」。
-关闭：`fade_out` 以 30ms 步进把 alpha 0.82→0.10（约 180ms）后回调
-销毁并 deiconify 主窗（`App._splash_done`），无 alpha 支持时直接关。
+全屏纯黑无边框置顶启动页（`overrideredirect` + `-topmost`，尺寸=屏幕宽高）：
+居中 164px 圆角 Logo（`assets/logo.png` 优先，PIL LANCZOS 等比缩放 +
+`rounded_rectangle` 圆角半径 0.22·min(w,h) 裁透明底，内存 PNG →
+`tk.PhotoImage(data=)`，绕开无 ImageTk 的 Pillow；缺图回落 `#f0b90b`
+金色字母 S）+ 12pt 细标题「股票形态相似度预测工具」+ 200×2px 极简进度条
+（底槽 `#242424`、填充 `#e8e8e8`，30ms 步进 +0.022 至 100%）+ 灰色
+「正在加载行情、K线与预测引擎…」。窗口 `-alpha` 280ms OutCubic 淡入
+（16ms 帧步进，`_set_alpha` 写失败则 `_alpha_ok=False` 静默降级）；
+关闭 `fade_out(done)` 停进度计时器后 320ms InOutCubic 淡出至 0 再回调
+销毁并 deiconify 主窗（`App._splash_done`，最短展示 900ms、首帧
+idle+150ms 后触发；无 alpha 支持直接回调）。
+
+### 3.25 图表标签页与内嵌工具页（v7.5.86；v7.7.2 新标签页卡片悬浮修复）
+
+**新标签页（v7.5.94；v7.7.2）**：`_build_home_host` 的「超级图表/新建图表
+标签」卡片 + 7 个工具卡片用 `pack_propagate(False)` 固定高度（88/92px），
+子控件标题/描述共用卡片悬停态；`<Leave>` 不立即复位，延迟 30ms 复查
+`winfo_pointerxy()` 是否仍在卡片矩形内（`<Enter>` 取消上一任务），避免
+鼠标经过第三行卡片内部子控件切换时高亮闪烁/按钮跳动。
+
+### 3.26 Qt 高对比交易所风格（v7.7.3）
+
+`stock_qt.py` 的 `MainWindow._apply_style()` 统一设置 9pt 中文字体回退链
+（`Microsoft YaHei` → `Noto Sans CJK SC` → `Source Han Sans SC` →
+`WenQuanYi Micro Hei` → `SimHei`），数字/日志/自选表用 Consolas/等宽回退；
+QSS 覆盖 QToolBar / QPushButton / QToolButton / QComboBox / QLineEdit /
+QSpinBox / QCheckBox / QTableWidget / QHeaderView / QTabBar / QGroupBox /
+QPlainTextEdit / QSplitter / QScrollBar / QStatusBar，全部按 Tk 主题口径：
+纯黑背景、1px 白/灰细边框、紧凑加粗控件、方角复选框（主题色勾号 PNG
+在运行时画到系统临时目录，避免纯色块吞掉 tick）、细滚动条与暗色分隔把手。
+`QMenuBar` 保留动作/快捷键但 `setVisible(False)` 隐藏整行，`工具` 按钮弹出
+完整报告/回测/渲染切换/设置菜单，避免功能丢失。
+顶栏与 Tk 对齐：`AI线 / 均线（单钩子同步 MA5/20/60）/ BOLL / 筹码峰 /
+折叠副图 / 工具 / ⚙设置`，K线根数 spinbox 隐藏但仍供缩放同步；信息行独立
+为第二工具条，statusBar 隐藏。左右侧栏改为 QGroupBox 标题框，自选表隐藏行号、
+四列口径与 Tk 一致（代码/名称白字，现价/涨跌%红绿右对齐），三栏初始比例
+约 18/64/18。`ChartWidget.fold_sub` 纳入绘制缓存 key，折叠时跳过成交量与
+指标副图仅绘制主图（`_toggle_fold_sub` 同步所有分屏）。
 
 ### 3.25 图表标签页与内嵌工具页（v7.5.86）
 
@@ -2350,6 +2373,8 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.7.3**<br>（2026-12-20） | **Qt 视觉对齐 Tk 高对比交易所风格**：9pt 中文字体 + 重写 QSS（纯黑底/1px 细边/加粗紧凑控件/勾号复选框/细滚动条）；隐藏 QMenuBar 但工具按钮保留完整菜单；顶栏改 Tk 同款 AI线/均线单钩子/BOLL/筹码峰/折叠副图；信息行独立、statusBar 隐藏；左右 GroupBox 侧栏 + 自选表四列红绿右对齐 + 三栏 18/64/18；`ChartWidget.fold_sub` 折叠副图纳入缓存 key；`APP_VERSION=7.7.3`，CLI 重新生成 |
+| **v7.7.2**<br>（2026-12-20） | **Tk 新标签页悬浮修复 + 启动动画仿 Qt**：卡片 `pack_propagate(False)` 固定 88/92px 高度、Enter/Leave 延迟复查消除经过第三行按钮跳动/高亮闪烁；`AppSplash` 改纯黑全屏 164px 圆角 Logo+200×2px 进度条+280ms 淡入/320ms 淡出；`APP_VERSION=7.7.2`，CLI 重新生成 |
 | **v7.7.1**<br>（2026-12-19） | **默认渲染改回 Tkinter**：`_configured_renderer` / 设置默认 `renderer=tk`，仅显式 `pyside6/qt/pyside` 才启动 Qt；Qt 完整界面保留可选（`--renderer`/`STOCK_RENDERER`/ini/设置切换）；`APP_VERSION=7.7.1`，CLI 重新生成 |
 | **v7.7.0**<br>（2026-12-19） | **Qt 全功能/信息对齐 Tk**：信号胜率页净值/回撤曲线+11列交易明细表+筛选排序+方向切换+导出+自动重算+全部组合策略表；预测参考完整分区/表格/2位小数/市场状态行；关于页 smlogo+完整声明/作者；设置9页含交易融资/外部策略/sm70x/荐股；右侧原生插件（交易记录/模拟交易/价格提醒/仓位计算/市场时钟，数据文件互通）；盘口/数据表/基本面/数据工具/AI/多股同屏/策略工坊补齐；`APP_VERSION=7.7.0`，CLI 重新生成 |
 | **v7.6.1**<br>（2026-12-19） | **Qt 配色/布局/性能修正**：Qt 从 ini `[ui]` 同步旧版主题色板（MA/BOLL 自定义色、涨跌方向），K线/网格/预测线/十字光标全部对齐旧版；自选池整行涨跌色；两行工具栏合并为单行紧凑工具栏（分屏菜单、矢量图标画线/撤销/自动画线/自动线眼睛开关），状态移入状态栏；`ChartWidget` 静态场景 `QPixmap` 缓存（悬停约 0.4ms/帧）；退出收敛后台线程；`APP_VERSION=7.6.1`，CLI 重新生成 |

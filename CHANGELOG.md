@@ -5,6 +5,35 @@
 
 ## 版本历史
 
+> **v7.7.3：Qt 界面视觉对齐 Tk 高对比交易所风格（2026-12-20）**：
+> ①**全局字体/控件样式**：自动挑选可用中文字体（微软雅黑→思源黑体→文泉驿
+> 等）统一 9pt，控件加粗紧凑；重写 QSS——纯黑底、1px 白/灰细边框、方角
+> 复勾选框（运行时生成 14px 主题色勾号图标，不再是纯黄色块）、深色细滚动条
+> 与分隔把手，QToolBar/QPushButton/QComboBox/QLineEdit/QSpinBox/QCheckBox/
+> QTableWidget/QHeaderView/QTabBar/QGroupBox/QPlainTextEdit 全部按 Tk 观感
+> 重绘；`QMenuBar` 隐藏但仍保留动作/快捷键，工具按钮弹出原完整菜单项。
+> ②**顶栏/布局对齐**：工具栏改为 Tk 同款「AI线 / 均线（单钩子控制
+> MA5/20/60）/ BOLL / 筹码峰 / 折叠副图 / 工具 / ⚙设置」，K线根数微调保留
+> 后台同步但不在工具栏显示；信息行独立成第二行（股票信息/进度/悬停），
+> statusBar 隐藏；窗口标题与 Tk 一致；中部标签页边框改深灰，左右侧栏用
+> GroupBox 标题框（自选池/今日行业/预测参考），三栏比例约 18/64/18。
+> ③**自选池/折叠副图**：自选表隐藏行号，代码/名称白字、现价/涨跌%红绿
+> 右对齐（与 Tk 四列口径一致），列宽压缩后名称完整可见；`ChartWidget`
+> 新增 `fold_sub`（缓存 key 同步），折叠时跳过成交量与指标区仅画主图。
+> `APP_VERSION=7.7.3`，`stock_predict.py` 重新生成；README / ARCHITECTURE 同步。
+
+> **v7.7.2：Tk 新标签页悬浮跳动修复 + 启动动画仿 Qt 纯黑启动页（2026-12-20）**：
+> ①**Tk 新标签页卡片（`_build_home_host`）**：修复新建标签页后鼠标经过第三行
+> 工具卡片时按钮高亮闪烁/跳动——卡片内标题/描述子控件切换时触发父级 `Leave`
+> 导致高亮复位；改为卡片延迟 30ms 复查指针仍在卡片内则不复位（卡片间切换
+> 取消上一悬停任务），并用 `pack_propagate(False)` 固定卡片 88/92px 高度，
+> 不再因文案换行造成各行高矮差异。②**Tk 启动动画（`AppSplash`）改为仿 Qt
+> `StartupSplash`**：纯黑全屏无边框置顶，居中 164px PIL 圆角裁剪 Logo（缺图
+> 回落金色 S）+「股票形态相似度预测工具」+ 200×2px 极简进度条 + 灰色
+> 「正在加载行情、K线与预测引擎…」；`-alpha` 280ms OutCubic 淡入、就绪后
+> 320ms InOutCubic 淡出再 deiconify 主窗；无 alpha 平台静默降级。
+> `APP_VERSION=7.7.2`，`stock_predict.py` 重新生成；README / ARCHITECTURE 同步。
+
 > **v7.7.1：默认渲染模式改回 Tkinter 兼容（2026-12-19）**：
 > 按用户要求默认启动恢复旧版 Tkinter 全功能界面；Qt（PySide6/PyQt6）完整界面
 > 保留为可选渲染模式，可通过 `--renderer pyside6`、环境变量

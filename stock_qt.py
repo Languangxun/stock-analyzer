@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.7.1，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.7.3，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -19,6 +19,7 @@ import configparser
 import html as _html
 import os
 import sys
+import tempfile
 import time
 
 # 优先 PySide6；未安装本机允许 PyQt6 同 API 备选
@@ -153,6 +154,34 @@ def load_palette_from_ini():
 
 def backend_name() -> str:
     return _QT_BACKEND or "未安装"
+
+
+def _pick_ui_font_family():
+    """v7.7.3：挑一个可用的中文界面字体（对齐 Tk 的 9pt 观感）。"""
+    fams = set()
+    try:
+        fams = set(QtGui.QFontDatabase.families())
+    except Exception:
+        pass
+    for name in ("Microsoft YaHei", "Microsoft YaHei UI",
+                 "Noto Sans CJK SC", "Source Han Sans SC",
+                 "WenQuanYi Micro Hei", "SimHei", "Droid Sans Fallback"):
+        if not fams or name in fams:
+            return name
+    return "Sans Serif"
+
+
+def _pick_mono_family():
+    fams = set()
+    try:
+        fams = set(QtGui.QFontDatabase.families())
+    except Exception:
+        pass
+    for name in ("Consolas", "DejaVu Sans Mono", "Noto Sans Mono",
+                 "Liberation Mono"):
+        if not fams or name in fams:
+            return name
+    return "monospace"
 
 
 def _sg():
@@ -463,6 +492,7 @@ if QT_AVAILABLE:
             self.show_chips = False
             self.show_ai_lines = True
             self.show_auto_lines = True
+            self.fold_sub = False        # v7.7.3：折叠成交量/指标副图
             self.tool = None             # None/line/hline/rect
             self.user_lines = []
             self._drag = None
@@ -854,6 +884,7 @@ if QT_AVAILABLE:
                                 for k, v in self.show_ma.items())),
                    bool(self.show_boll), bool(self.show_chips),
                    bool(self.show_ai_lines), bool(self.show_auto_lines),
+                   bool(self.fold_sub),
                    len(self.user_lines or []), id(self.res))
             pm = getattr(self, "_base_pm", None)
             if pm is None or getattr(self, "_base_key", None) != key:
@@ -905,10 +936,17 @@ if QT_AVAILABLE:
             n_real = int(v.get("n_real") or len(bars))
             n_extras = int(v.get("n_extras") or 0)
             content_h = max(120, H - T - B)
-            vol_h = int(content_h * 0.17)
-            ind_h = int(content_h * 0.21)
-            gap = 8
-            price_h = max(60, content_h - vol_h - ind_h - gap * 2)
+            fold = bool(self.fold_sub)
+            if fold:
+                vol_h = 0
+                ind_h = 0
+                gap = 0
+                price_h = content_h
+            else:
+                vol_h = int(content_h * 0.17)
+                ind_h = int(content_h * 0.21)
+                gap = 8
+                price_h = max(60, content_h - vol_h - ind_h - gap * 2)
             plot_w = max(60, W - L - R)
             bw = plot_w / max(1, n_slots)
             price_rect = (L, T, plot_w, price_h)
@@ -1014,30 +1052,31 @@ if QT_AVAILABLE:
                                   ("boll_low", "low")):
                     self._path_line(p, xs, v.get(key), ymap, C_BOLL[ckey])
 
-            # 成交量
-            p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1))
-            p.drawLine(int(L), int(vol_rect[1]), int(W - R), int(vol_rect[1]))
-            vols = v.get("vols") or []
-            vmax = 0.0
-            for val in vols:
-                try:
-                    if val is not None and float(val) > vmax:
-                        vmax = float(val)
-                except Exception:
-                    pass
-            vmax = vmax or 1.0
-            for i, val in enumerate(vols):
-                if val is None or i >= len(bars):
-                    continue
-                try:
-                    up = float(bars[i]["close"]) >= float(bars[i]["open"])
-                    hgt = max(1.0, float(val) / vmax * max(8, vol_h - 2))
-                except Exception:
-                    continue
-                p.fillRect(QtCore.QRectF(xs(i) - bw * 0.31,
-                                         vol_rect[1] + (vol_h - hgt),
-                                         max(1.0, bw * 0.62), hgt),
-                           self._brush(C_UP if up else C_DOWN))
+            # 成交量（折叠副图时跳过）
+            if not fold:
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1))
+                p.drawLine(int(L), int(vol_rect[1]), int(W - R), int(vol_rect[1]))
+                vols = v.get("vols") or []
+                vmax = 0.0
+                for val in vols:
+                    try:
+                        if val is not None and float(val) > vmax:
+                            vmax = float(val)
+                    except Exception:
+                        pass
+                vmax = vmax or 1.0
+                for i, val in enumerate(vols):
+                    if val is None or i >= len(bars):
+                        continue
+                    try:
+                        up = float(bars[i]["close"]) >= float(bars[i]["open"])
+                        hgt = max(1.0, float(val) / vmax * max(8, vol_h - 2))
+                    except Exception:
+                        continue
+                    p.fillRect(QtCore.QRectF(xs(i) - bw * 0.31,
+                                             vol_rect[1] + (vol_h - hgt),
+                                             max(1.0, bw * 0.62), hgt),
+                               self._brush(C_UP if up else C_DOWN))
 
             # 蜡烛/预测幽灵
             ghost_lab = ("T+1预测", "T日预测", "T+5预测", "T+10预测",
@@ -6686,9 +6725,7 @@ if QT_AVAILABLE:
             except Exception:
                 pass
             load_palette_from_ini()
-            self.setWindowTitle(
-                f"股票形态相似度预测工具 v{getattr(_sg(), 'APP_VERSION', '?')}"
-                f" · Qt渲染({_QT_BACKEND})")
+            self.setWindowTitle("股票形态相似度预测工具 · 增强版")
             self.resize(1500, 920)
             self._apply_style()
             self._build_ui()
@@ -6714,43 +6751,244 @@ if QT_AVAILABLE:
                 self.open_home_tab()
 
         def _apply_style(self):
-            self.setStyleSheet(
-                f"QMainWindow,QWidget{{background:{C_BG};color:{C_TITLE};}}"
-                f"QMenuBar{{background:{C_BG};color:{C_TITLE};}}"
-                f"QMenuBar::item:selected{{background:{C_HOVER};}}"
-                f"QMenu{{background:{C_PANEL};color:{C_TITLE};"
-                f"border:1px solid {C_BORDER};}}"
-                f"QMenu::item:selected{{background:{C_HOVER};}}"
-                f"QToolBar{{background:{C_PANEL};border:0;spacing:4px;}}"
-                f"QLineEdit,QSpinBox,QComboBox,QPlainTextEdit,QTextEdit{{"
-                f"background:{C_FIELD};border:1px solid {C_BORDER};"
-                f"padding:3px;color:{C_TITLE};}}"
-                f"QPushButton{{background:{C_FIELD};border:1px solid {C_BORDER};"
-                f"padding:4px 10px;color:{C_TITLE};}}"
-                f"QPushButton:hover{{background:{C_HOVER};}}"
-                f"QPushButton:checked{{background:{C_FIELD};"
-                f"color:{C_ACCENT};border:1px solid {C_ACCENT};"
-                f"font-weight:bold;}}"
-                f"QTabWidget::pane{{border:1px solid {C_BORDER};}}"
-                f"QTabBar::tab{{background:{C_PANEL};color:{C_TITLE};"
-                f"padding:5px 12px;margin-right:2px;border:1px solid {C_BORDER};}}"
-                f"QTabBar::tab:selected{{background:{C_PANEL};"
-                f"color:{C_ACCENT};font-weight:bold;"
-                f"border-bottom:2px solid {C_ACCENT};}}"
-                f"QTabBar::tab:hover{{background:{C_HOVER};}}"
-                f"QListWidget,QTableWidget,QTreeWidget,QTextBrowser{{"
-                f"background:{C_PANEL};border:1px solid {C_BORDER};"
-                f"alternate-background-color:{C_FIELD};}}"
-                f"QHeaderView::section{{background:{C_FIELD};color:{C_TITLE};"
-                f"border:1px solid {C_BORDER};padding:3px;}}"
-                f"QSplitter::handle{{background:{C_BORDER};}}"
-                f"QToolButton{{background:transparent;"
-                f"border:1px solid transparent;padding:1px;}}"
-                f"QToolButton:hover{{background:{C_HOVER};"
-                f"border:1px solid {C_BORDER};}}"
-                f"QToolButton:checked{{background:{C_FIELD};"
-                f"border:1px solid {C_ACCENT};}}"
-                f"QStatusBar{{background:{C_PANEL};color:{C_AXIS};}}")
+            # v7.7.3：对齐 Tk 高对比「交易所 / 同花顺 Win 版」观感——
+            # 9pt 中文字体、纯黑背景、1px 细边框、紧凑加粗按钮/表头、
+            # 方角复选指示、细滚动条，去掉 Fusion 默认厚边与浅色把手。
+            fam = _pick_ui_font_family()
+            mono = _pick_mono_family()
+            try:
+                app = QtWidgets.QApplication.instance()
+                if app is not None:
+                    app.setFont(QtGui.QFont(fam, 9))
+            except Exception:
+                pass
+            self.setFont(QtGui.QFont(fam, 9))
+            self._ui_font_family = fam
+            self._mono_font_family = mono
+            # v7.7.3：复选勾选图标用运行时生成的 14px PNG（避免纯色块
+            # 覆盖勾号，深底 + 主题色 tick 对齐 Tk Checkbutton 观感）
+            chk_path = os.path.join(tempfile.gettempdir(),
+                                    "stock_qt_check.png")
+            try:
+                img = QtGui.QImage(14, 14,
+                                   QtGui.QImage.Format.Format_ARGB32)
+                img.fill(QtCore.Qt.GlobalColor.transparent)
+                ip = QtGui.QPainter(img)
+                ip.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                pen = QtGui.QPen(QtGui.QColor(C_ACCENT), 2.0)
+                pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+                ip.setPen(pen)
+                ip.drawLine(3, 7, 6, 10)
+                ip.drawLine(6, 10, 11, 4)
+                ip.end()
+                img.save(chk_path, "PNG")
+                chk_qss = chk_path.replace("\\", "/")
+            except Exception:
+                chk_qss = ""
+            qss = """
+QMainWindow, QWidget {
+    background:%(bg)s; color:%(title)s;
+    font-family:"%(fam)s"; font-size:9pt;
+}
+QMainWindow::separator { background:%(bg)s; width:1px; height:1px; }
+QMenuBar {
+    background:%(bg)s; color:%(title)s;
+    border-bottom:1px solid %(border)s;
+}
+QMenuBar::item { background:transparent; padding:4px 10px; }
+QMenuBar::item:selected { background:%(hover)s; }
+QMenu {
+    background:%(panel)s; color:%(title)s;
+    border:1px solid %(border)s; padding:2px;
+}
+QMenu::item { padding:5px 26px 5px 18px; }
+QMenu::item:selected { background:%(hover)s; color:%(accent)s; }
+QMenu::item:disabled { color:%(axis)s; }
+QMenu::separator { height:1px; background:%(border)s; margin:4px 6px; }
+QToolBar {
+    background:%(bg)s; border:0; spacing:3px; padding:5px 7px;
+}
+QToolBar#infoBar {
+    border:0; border-top:1px solid %(border)s;
+    spacing:6px; padding:2px 8px;
+}
+QToolBar::separator {
+    background:#666666; width:1px; margin:4px 5px;
+}
+QToolBar QLabel {
+    background:transparent; color:%(title)s; padding:0 2px;
+}
+QToolBar QLineEdit, QToolBar QComboBox, QToolBar QSpinBox {
+    background:%(field)s; color:%(title)s;
+    border:1px solid #c8c8c8; padding:3px 6px;
+    min-height:20px; font-weight:bold;
+}
+QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit, QTextBrowser {
+    background:%(field)s; color:%(title)s;
+    border:1px solid %(border)s; padding:3px 5px;
+    selection-background-color:%(sel)s; selection-color:%(title)s;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus,
+QPlainTextEdit:focus, QTextEdit:focus, QTextBrowser:focus {
+    border:1px solid %(accent)s;
+}
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {
+    color:%(axis)s; background:%(panel)s;
+}
+QComboBox { padding:3px 6px; min-height:18px; }
+QComboBox::drop-down {
+    subcontrol-origin:padding; subcontrol-position:top right;
+    width:18px; border:0; border-left:1px solid #444444;
+    background:%(panel)s;
+}
+QComboBox QAbstractItemView {
+    background:%(panel)s; color:%(title)s;
+    border:1px solid %(border)s; outline:0;
+    selection-background-color:%(sel)s; selection-color:%(title)s;
+}
+QPushButton {
+    background:%(panel)s; color:%(title)s;
+    border:1px solid %(border)s; padding:3px 10px;
+    min-height:18px;
+}
+QPushButton:hover { background:%(hover)s; border-color:%(accent)s; }
+QPushButton:pressed { background:%(field)s; }
+QPushButton:checked {
+    background:%(field)s; color:%(accent)s;
+    border-color:%(accent)s; font-weight:bold;
+}
+QPushButton:disabled { color:%(axis)s; border-color:#444444; }
+QToolBar QPushButton {
+    background:%(panel)s; border:1px solid #c8c8c8;
+    color:%(title)s; padding:4px 12px; min-height:20px;
+    font-weight:bold;
+}
+QToolBar QPushButton:hover {
+    background:%(hover)s; border-color:%(accent)s;
+}
+QToolButton {
+    background:transparent; color:%(title)s;
+    border:1px solid transparent; padding:2px;
+}
+QToolButton:hover { background:%(hover)s; border:1px solid %(border)s; }
+QToolButton:pressed { background:%(field)s; }
+QToolButton:checked {
+    background:%(field)s; border:1px solid %(accent)s;
+}
+QToolButton::menu-indicator { image:none; width:0; }
+QCheckBox {
+    color:%(title)s; spacing:5px; padding:2px 3px;
+    font-weight:bold; background:transparent;
+}
+QCheckBox::indicator {
+    width:14px; height:14px;
+    border:1px solid #cfcfcf; background:%(field)s;
+}
+QCheckBox::indicator:hover { border-color:%(accent)s; }
+QCheckBox::indicator:checked {
+    background:%(field)s; border:1px solid %(accent)s;
+    image:url(%(chk)s);
+}
+QCheckBox::indicator:disabled {
+    border-color:#444444; background:%(panel)s;
+}
+QRadioButton { color:%(title)s; spacing:5px; background:transparent; }
+QRadioButton::indicator {
+    width:12px; height:12px; border-radius:6px;
+    border:1px solid #cfcfcf; background:%(field)s;
+}
+QRadioButton::indicator:checked {
+    background:%(accent)s; border:1px solid %(accent)s;
+}
+QGroupBox {
+    background:%(bg)s; color:%(title)s;
+    border:1px solid %(border)s; margin-top:8px;
+    padding-top:6px; font-weight:bold;
+}
+QGroupBox::title {
+    subcontrol-origin:margin; subcontrol-position:top left;
+    left:9px; padding:0 4px; background:%(bg)s; color:%(title)s;
+}
+QTableWidget, QTableView, QListWidget, QTreeWidget, QTreeView {
+    background:%(panel)s; alternate-background-color:%(field)s;
+    color:%(title)s; border:1px solid #3c3c3c;
+    gridline-color:#2a2a2a; outline:0;
+    selection-background-color:%(sel)s; selection-color:%(title)s;
+    font-size:9pt;
+}
+QTableWidget::item, QTreeWidget::item { padding:1px 4px; }
+QListWidget::item { padding:3px 5px; }
+QListWidget::item:selected, QTableWidget::item:selected,
+QTreeWidget::item:selected {
+    background:%(sel)s; color:%(title)s;
+}
+QHeaderView { background:%(field)s; }
+QHeaderView::section {
+    background:%(field)s; color:%(title)s;
+    border:0; border-right:1px solid #333333;
+    border-bottom:1px solid #666666;
+    padding:3px 6px; font-weight:bold;
+}
+QHeaderView::section:hover { background:%(hover)s; }
+QTableCornerButton::section {
+    background:%(field)s; border:0;
+    border-right:1px solid #333333; border-bottom:1px solid #666666;
+}
+QTabWidget::pane {
+    border:1px solid #333333; background:%(bg)s; top:-1px;
+}
+QTabWidget::tab-bar { left:0px; }
+QTabBar { background:%(bg)s; }
+QTabBar::tab {
+    background:%(panel)s; color:%(axis)s;
+    border:1px solid #444444; border-bottom:2px solid transparent;
+    padding:5px 14px; margin:0 2px 0 0; min-width:64px;
+}
+QTabBar::tab:selected {
+    background:%(bg)s; color:%(title)s;
+    border:1px solid %(border)s; border-bottom:2px solid %(accent)s;
+    font-weight:bold;
+}
+QTabBar::tab:hover { background:%(hover)s; color:%(title)s; }
+QTabBar::close-button { subcontrol-position:right; }
+QSplitter::handle { background:#1e1e1e; }
+QSplitter::handle:horizontal { width:4px; }
+QSplitter::handle:vertical { height:4px; }
+QSplitter::handle:hover { background:%(accent)s; }
+QScrollBar:vertical {
+    background:%(bg)s; width:12px; margin:0;
+    border-left:1px solid #333333;
+}
+QScrollBar::handle:vertical {
+    background:#4a4a4a; min-height:24px;
+    border:1px solid #666666;
+}
+QScrollBar::handle:vertical:hover { background:#6a6a6a; }
+QScrollBar:horizontal {
+    background:%(bg)s; height:12px; margin:0;
+    border-top:1px solid #333333;
+}
+QScrollBar::handle:horizontal {
+    background:#4a4a4a; min-width:24px;
+    border:1px solid #666666;
+}
+QScrollBar::handle:horizontal:hover { background:#6a6a6a; }
+QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }
+QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }
+QStatusBar { background:%(bg)s; color:%(axis)s; }
+QStatusBar::item { border:0; }
+QToolTip {
+    background:%(panel)s; color:%(title)s;
+    border:1px solid %(border)s; padding:2px 4px;
+}
+""" % {
+                "bg": C_BG, "panel": C_PANEL, "field": C_FIELD,
+                "title": C_TITLE, "axis": C_AXIS, "accent": C_ACCENT,
+                "border": C_BORDER, "hover": C_HOVER, "sel": C_SEL,
+                "fam": fam, "chk": chk_qss,
+            }
+            self.setStyleSheet(qss)
 
         def _icon_button(self, parent, kind, tip, checkable=False,
                          color=None):
@@ -6759,7 +6997,7 @@ if QT_AVAILABLE:
             btn.setToolTip(tip)
             btn.setAutoRaise(True)
             btn.setCheckable(bool(checkable))
-            btn.setFixedSize(24, 24)
+            btn.setFixedSize(28, 28)
             return btn
 
         def _make_icon(self, kind, color=None):
@@ -6864,9 +7102,9 @@ if QT_AVAILABLE:
             if not p:
                 return
             ch = p.chart
-            widgets = [self.n_spin] + list(self.ma_checks.values()) + [
-                self.chk_boll, self.chk_chips, self.chk_ailines,
-                self.btn_auto_eye]
+            widgets = [self.n_spin, self.chk_ma, self.chk_boll,
+                       self.chk_chips, self.chk_ailines, self.chk_fold,
+                       self.btn_auto_eye]
             for w in widgets:
                 try:
                     w.blockSignals(True)
@@ -6874,11 +7112,12 @@ if QT_AVAILABLE:
                     pass
             try:
                 self.n_spin.setValue(int(ch.show_n))
-                for nn, c in self.ma_checks.items():
-                    c.setChecked(bool(ch.show_ma.get(nn, True)))
+                self.chk_ma.setChecked(
+                    any(bool(v) for v in (ch.show_ma or {}).values()))
                 self.chk_boll.setChecked(bool(ch.show_boll))
                 self.chk_chips.setChecked(bool(ch.show_chips))
                 self.chk_ailines.setChecked(bool(ch.show_ai_lines))
+                self.chk_fold.setChecked(bool(getattr(ch, "fold_sub", False)))
                 self.btn_auto_eye.setChecked(bool(ch.show_auto_lines))
             finally:
                 for w in widgets:
@@ -6892,27 +7131,26 @@ if QT_AVAILABLE:
                 pass
 
         def _build_ui(self):
-            # v7.6.1：紧凑单行工具栏（对齐旧版布局，去掉冗余 1/2/4 按钮和
-            # 第二行大按钮；分屏收进单个菜单，画线/自动线用图标按钮）
+            # v7.7.3：工具栏与 Tk 版逐项对齐（代码/分析/分屏/画线图标/市场/
+            # 周期/AI线/均线/BOLL/筹码峰/折叠副图/工具/设置）；单行紧凑黑底
+            # 细框，信息行独立放工具栏下方（不再塞在底部 statusBar）。
             tb = QtWidgets.QToolBar()
+            tb.setObjectName("mainToolBar")
             tb.setMovable(False)
             tb.setFloatable(False)
-            tb.setIconSize(QtCore.QSize(18, 18))
+            tb.setIconSize(QtCore.QSize(20, 20))
             tb.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.PreventContextMenu)
             self.addToolBar(tb)
             tb.addWidget(QtWidgets.QLabel("代码:"))
             self.code_edit = QtWidgets.QLineEdit("600519")
-            self.code_edit.setFixedWidth(118)
+            self.code_edit.setFixedWidth(112)
             self.code_edit.returnPressed.connect(self._analyze_entry)
             tb.addWidget(self.code_edit)
             self.btn_run = QtWidgets.QPushButton("分析预测")
             self.btn_run.clicked.connect(self._analyze_entry)
             tb.addWidget(self.btn_run)
-            # 分屏：单个菜单按钮（不浪费工具栏空间）
-            self.btn_split = QtWidgets.QToolButton()
-            self.btn_split.setText("分屏")
-            self.btn_split.setPopupMode(
-                QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+            # 分屏菜单按钮（对齐 Tk 的「分屏」按钮）
+            self.btn_split = QtWidgets.QPushButton("分屏")
             split_menu = QtWidgets.QMenu(self.btn_split)
             for n, lab in ((1, "1 屏"), (2, "2 屏（左右）"),
                            (4, "4 屏（2×2）")):
@@ -6961,7 +7199,7 @@ if QT_AVAILABLE:
             tb.addWidget(QtWidgets.QLabel("市场:"))
             self.market_cb = QtWidgets.QComboBox()
             self.market_cb.addItems(["A股", "港股", "美股", "期货", "加密"])
-            self.market_cb.setFixedWidth(72)
+            self.market_cb.setFixedWidth(76)
             self.market_cb.setCurrentText(
                 MARKET_LABELS.get(self._market_key, "A股"))
             self.market_cb.currentTextChanged.connect(self._market_changed)
@@ -6969,26 +7207,29 @@ if QT_AVAILABLE:
             tb.addWidget(QtWidgets.QLabel("周期:"))
             self.period_cb = QtWidgets.QComboBox()
             self.period_cb.addItems(MINUTE_VIEWS)
-            self.period_cb.setFixedWidth(66)
+            self.period_cb.setFixedWidth(72)
             self.period_cb.currentTextChanged.connect(self._period_changed)
             tb.addWidget(self.period_cb)
-            # 保留 K线数微调（紧凑）
-            self.n_spin = QtWidgets.QSpinBox()
+            # K线数微调保留对象供同步（对齐 Tk：工具栏不再显示根数）
+            self.n_spin = QtWidgets.QSpinBox(self)
             self.n_spin.setRange(10, 800)
             self.n_spin.setValue(60)
             self.n_spin.setSingleStep(10)
             self.n_spin.setFixedWidth(58)
             self.n_spin.setToolTip("K线显示根数（滚轮缩放 10~800）")
             self.n_spin.valueChanged.connect(self._n_changed)
-            tb.addWidget(self.n_spin)
+            self.n_spin.hide()
             tb.addSeparator()
-            self.ma_checks = {}
-            for nn in (5, 20, 60):
-                c = QtWidgets.QCheckBox(f"MA{nn}")
-                c.setChecked(True)
-                c.toggled.connect(lambda v, k=nn: self._ma_toggled(k, v))
-                self.ma_checks[nn] = c
-                tb.addWidget(c)
+            self.chk_ailines = QtWidgets.QCheckBox("AI线")
+            self.chk_ailines.setChecked(True)
+            self.chk_ailines.toggled.connect(
+                lambda v: self._chart_flag("show_ai_lines", v))
+            tb.addWidget(self.chk_ailines)
+            self.chk_ma = QtWidgets.QCheckBox("均线")
+            self.chk_ma.setChecked(True)
+            self.chk_ma.setToolTip("显示/隐藏均线（MA5/20/60）")
+            self.chk_ma.toggled.connect(self._toggle_all_ma)
+            tb.addWidget(self.chk_ma)
             self.chk_boll = QtWidgets.QCheckBox("BOLL")
             self.chk_boll.toggled.connect(
                 lambda v: self._chart_flag("show_boll", v))
@@ -6997,60 +7238,113 @@ if QT_AVAILABLE:
             self.chk_chips.toggled.connect(
                 lambda v: self._chart_flag("show_chips", v))
             tb.addWidget(self.chk_chips)
-            self.chk_ailines = QtWidgets.QCheckBox("AI线")
-            self.chk_ailines.setChecked(True)
-            self.chk_ailines.toggled.connect(
-                lambda v: self._chart_flag("show_ai_lines", v))
-            tb.addWidget(self.chk_ailines)
+            self.chk_fold = QtWidgets.QCheckBox("折叠副图")
+            self.chk_fold.setToolTip("折叠成交量/指标副图，仅保留主图")
+            self.chk_fold.toggled.connect(self._toggle_fold_sub)
+            tb.addWidget(self.chk_fold)
+            tb.addSeparator()
             self.tools_menu_btn = QtWidgets.QPushButton("工具")
             self.tools_menu_btn.clicked.connect(self._open_tools_menu)
             tb.addWidget(self.tools_menu_btn)
             self.btn_settings = QtWidgets.QPushButton("⚙设置")
             self.btn_settings.clicked.connect(self.open_settings)
             tb.addWidget(self.btn_settings)
-            # 状态信息放 statusBar（节省一整行工具栏空间）
-            self.info_lbl = QtWidgets.QLabel("输入代码如 002241 / 600519")
+
+            # 信息行：股票信息(左) + 加载进度(中) + 悬停(右)，对齐 Tk 顶栏下方
+            info_bar = QtWidgets.QToolBar()
+            info_bar.setObjectName("infoBar")
+            info_bar.setMovable(False)
+            info_bar.setFloatable(False)
+            info_bar.setContextMenuPolicy(
+                QtCore.Qt.ContextMenuPolicy.PreventContextMenu)
+            self.addToolBarBreak()
+            self.addToolBar(info_bar)
+            self.info_lbl = QtWidgets.QLabel(
+                "输入代码如 002241 / 600519，点击【分析预测】")
             self.info_lbl.setStyleSheet(f"color:{C_TITLE};")
             self.progress_lbl = QtWidgets.QLabel("")
             self.progress_lbl.setStyleSheet(f"color:{C_ACCENT};")
             self.hover_lbl = QtWidgets.QLabel("")
-            self.hover_lbl.setStyleSheet(f"color:{C_ACCENT};")
+            self.hover_lbl.setStyleSheet(
+                f"color:{C_ACCENT};font-family:'{self._mono_font_family}';")
+            info_bar.addWidget(self.info_lbl)
+            info_bar.addWidget(self.progress_lbl)
+            spacer = QtWidgets.QWidget()
+            spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                                 QtWidgets.QSizePolicy.Policy.Preferred)
+            spacer.setStyleSheet("background:transparent;")
+            info_bar.addWidget(spacer)
+            info_bar.addWidget(self.hover_lbl)
             sb = self.statusBar()
-            sb.addWidget(self.info_lbl, 1)
-            sb.addPermanentWidget(self.progress_lbl)
-            sb.addPermanentWidget(self.hover_lbl)
+            sb.setVisible(False)
 
             outer = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
             self.setCentralWidget(outer)
             body = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
             outer.addWidget(body)
-            # 左：自选池
-            left = QtWidgets.QWidget()
+            # 左：自选池（Tk LabelFrame 观感）
+            left = QtWidgets.QGroupBox("自选池")
             ll = QtWidgets.QVBoxLayout(left)
-            ll.setContentsMargins(4, 4, 4, 4)
-            ll.addWidget(QtWidgets.QLabel("自选池"))
+            ll.setContentsMargins(6, 10, 6, 6)
+            ll.setSpacing(4)
             self.watch = QtWidgets.QTableWidget(0, 4)
-            self.watch.setHorizontalHeaderLabels(["代码", "名称", "现价", "涨跌%"])
+            self.watch.setHorizontalHeaderLabels(["", "名称", "现价", "涨跌%"])
             self.watch.setSelectionBehavior(
                 QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.watch.setSelectionMode(
+                QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
             self.watch.setEditTriggers(
                 QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-            self.watch.horizontalHeader().setStretchLastSection(True)
+            self.watch.verticalHeader().setVisible(False)
+            self.watch.verticalHeader().setDefaultSectionSize(20)
+            self.watch.setShowGrid(False)
+            self.watch.setAlternatingRowColors(False)
+            self.watch.setFont(QtGui.QFont(self._mono_font_family, 8))
+            wh = self.watch.horizontalHeader()
+            wh.setFixedHeight(24)
+            wh.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            for j, al in ((0, QtCore.Qt.AlignmentFlag.AlignLeft),
+                          (1, QtCore.Qt.AlignmentFlag.AlignLeft),
+                          (2, QtCore.Qt.AlignmentFlag.AlignRight),
+                          (3, QtCore.Qt.AlignmentFlag.AlignRight)):
+                hi = self.watch.horizontalHeaderItem(j)
+                if hi is not None:
+                    hi.setTextAlignment(int(al
+                                            | QtCore.Qt.AlignmentFlag.AlignVCenter))
+            wh.setStretchLastSection(False)
+            wh.setSectionResizeMode(
+                0, QtWidgets.QHeaderView.ResizeMode.Fixed)
+            wh.setSectionResizeMode(
+                1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            wh.setSectionResizeMode(
+                2, QtWidgets.QHeaderView.ResizeMode.Fixed)
+            wh.setSectionResizeMode(
+                3, QtWidgets.QHeaderView.ResizeMode.Fixed)
+            self.watch.setColumnWidth(0, 68)
+            self.watch.setColumnWidth(2, 54)
+            self.watch.setColumnWidth(3, 56)
             self.watch.cellDoubleClicked.connect(self._watch_pick)
-            ll.addWidget(self.watch, 1)
+            ll.addWidget(self.watch, 3)
             row = QtWidgets.QHBoxLayout()
+            row.setSpacing(4)
             for text, fn in (("+ 加自选", self._watch_add),
-                             ("- 删除", self._watch_del),
-                             ("刷新", self._refresh_watch_quotes)):
+                             ("- 删除", self._watch_del)):
                 b = QtWidgets.QPushButton(text)
                 b.clicked.connect(fn)
                 row.addWidget(b)
+            row.addStretch(1)
             ll.addLayout(row)
-            ll.addWidget(QtWidgets.QLabel("今日行业 / 指数"))
+            sector_box = QtWidgets.QGroupBox("今日行业")
+            sl = QtWidgets.QVBoxLayout(sector_box)
+            sl.setContentsMargins(4, 9, 4, 4)
+            sl.setSpacing(0)
             self.sector_txt = QtWidgets.QTextBrowser()
-            self.sector_txt.setMaximumHeight(200)
-            ll.addWidget(self.sector_txt)
-            left.setMinimumWidth(190)
+            self.sector_txt.setOpenExternalLinks(False)
+            self.sector_txt.setStyleSheet(
+                "QTextBrowser{background:transparent;border:0;padding:0px;}")
+            sl.addWidget(self.sector_txt)
+            ll.addWidget(sector_box, 2)
+            left.setMinimumWidth(270)
             body.addWidget(left)
 
             # 中：标签页（图表布局 / 工具 / 新标签页）
@@ -7075,10 +7369,11 @@ if QT_AVAILABLE:
             self._tool_widgets = {}
             self._chart_pages = []
 
-            # 右：侧栏面板
-            right = QtWidgets.QWidget()
+            # 右：侧栏面板（Tk LabelFrame 观感，标题固定「预测参考」）
+            right = QtWidgets.QGroupBox("预测参考")
             rl = QtWidgets.QVBoxLayout(right)
-            rl.setContentsMargins(4, 4, 4, 4)
+            rl.setContentsMargins(6, 10, 6, 6)
+            rl.setSpacing(4)
             rrow = QtWidgets.QHBoxLayout()
             self.rt_combo = QtWidgets.QComboBox()
             self.rt_names = ["预测参考", "盘口", "数据表格",
@@ -7090,10 +7385,12 @@ if QT_AVAILABLE:
             rrow.addWidget(self.rt_combo, 1)
             rl.addLayout(rrow)
             self.rt_stack = QtWidgets.QStackedWidget()
+            self.rt_stack.setStyleSheet(
+                f"QStackedWidget{{background:{C_PANEL};border:0;}}")
             rl.addWidget(self.rt_stack, 1)
             self.phase_lbl = QtWidgets.QLabel("市场状态 ● -")
             self.phase_lbl.setStyleSheet(
-                f"color:{C_ACCENT};font-weight:bold;padding:2px;")
+                f"color:{C_ACCENT};font-weight:bold;padding:2px 0px;")
             rl.addWidget(self.phase_lbl)
             self.panel_pred = PredictionPanel()
             self.panel_ob = OrderBookPanel(self)
@@ -7111,27 +7408,31 @@ if QT_AVAILABLE:
                       self.panel_trade, self.panel_paper, self.panel_alert,
                       self.panel_pos, self.panel_clock):
                 self.rt_stack.addWidget(w)
-            right.setMinimumWidth(320)
+            right.setMinimumWidth(268)
             body.addWidget(right)
-            body.setSizes([220, 1000, 360])
+            body.setStretchFactor(0, 0)
+            body.setStretchFactor(1, 1)
+            body.setStretchFactor(2, 0)
+            body.setSizes([270, 958, 266])
+            # 底部：运行日志（对齐 Tk 简洁文本区，不再加标题行占高）
             log_wrap = QtWidgets.QWidget()
             llog = QtWidgets.QVBoxLayout(log_wrap)
-            llog.setContentsMargins(4, 2, 4, 4)
-            lhead = QtWidgets.QHBoxLayout()
-            lhead.addWidget(QtWidgets.QLabel("运行日志"))
-            lhead.addStretch(1)
-            b_clear_log = QtWidgets.QPushButton("清空日志")
-            b_clear_log.clicked.connect(lambda: self.log_view.clear())
-            lhead.addWidget(b_clear_log)
-            llog.addLayout(lhead)
+            llog.setContentsMargins(4, 3, 4, 4)
+            llog.setSpacing(0)
             self.log_view = QtWidgets.QPlainTextEdit()
             self.log_view.setReadOnly(True)
             self.log_view.setMaximumBlockCount(3000)
             self.log_view.setMaximumHeight(150)
+            self.log_view.setFont(
+                QtGui.QFont(self._mono_font_family, 9))
+            self.log_view.setStyleSheet(
+                f"QPlainTextEdit{{background:{C_LOG};color:{C_TITLE};"
+                f"border:1px solid #333333;padding:2px 4px;}}")
             llog.addWidget(self.log_view)
             outer.addWidget(log_wrap)
-            outer.setSizes([820, 110])
-            self.statusBar().showMessage("就绪")
+            outer.setStretchFactor(0, 1)
+            outer.setStretchFactor(1, 0)
+            outer.setSizes([820, 100])
             self._ob_timer = QtCore.QTimer(self)
             self._ob_timer.setInterval(3000)
             self._ob_timer.timeout.connect(self._ob_tick)
@@ -7143,6 +7444,8 @@ if QT_AVAILABLE:
 
         def _build_menu(self):
             mb = self.menuBar()
+            # v7.7.3：保留菜单动作/快捷键，但隐藏整条 QMenuBar 行以对齐 Tk 布局
+            mb.setVisible(False)
             m_file = mb.addMenu("文件")
             a = QtGui.QAction("打开代码…", self)
             a.triggered.connect(lambda: self.code_edit.setFocus())
@@ -7986,6 +8289,40 @@ if QT_AVAILABLE:
             m.addSeparator()
             m.addAction("新标签页", self.open_home_tab)
             m.addAction("新建图表标签", lambda: self._new_chart_tab())
+            m.addAction("复制报告", self.copy_report)
+            m.addAction("导出报告", self.export_report)
+            m.addAction("每日荐股 / 三档目标持仓", self.show_picks)
+            m.addAction("样本明细", self.show_samples)
+            m.addSeparator()
+            m.addAction("重选策略（全部组合）", self._rerun_strategy)
+            m.addAction("三档组合（当前目标持仓）",
+                        lambda: self._run_report("三档组合", "tiers"))
+            sub_bt = m.addMenu("三档回测（相位平均）")
+            for label, uni in (("全A", "all"), ("主板", "main"),
+                               ("ETF", "etf"), ("全A含ETF", "all_etf")):
+                sub_bt.addAction(label,
+                                 lambda _=False, u=uni:
+                                 self._run_report("三档回测", "bt", u))
+            m.addAction("荐股收益回测（全A）",
+                        lambda: self._run_report("荐股回测", "picks"))
+            m.addAction("ETF：刷新代码表 + 回填历史",
+                        self._run_etf_sync)
+            m.addAction("同步 quant 每日消融", self._run_quant_sync)
+            m.addAction("一键全量回测（后台脚本）",
+                        self._run_full_backtest)
+            m.addAction("打开回测仪表盘", self._open_dashboard)
+            sub_rt = m.addMenu("切换右侧面板")
+            for label in self.rt_names:
+                sub_rt.addAction(
+                    label, lambda _=False, k=label: self._switch_rt(k))
+            sub_r = m.addMenu("渲染模式（重启生效）")
+            sub_r.addAction("Tkinter 兼容渲染模式",
+                            lambda: self._set_renderer("tk"))
+            sub_r.addAction("PySide6 渲染模式",
+                            lambda: self._set_renderer("pyside6"))
+            m.addSeparator()
+            m.addAction("设置…", self.open_settings)
+            m.addAction("关于", self._show_about_dialog)
             m.exec(self.tools_menu_btn.mapToGlobal(
                 QtCore.QPoint(0, self.tools_menu_btn.height())))
 
@@ -8336,6 +8673,23 @@ if QT_AVAILABLE:
                 ch._cache_key = None
                 ch.update()
 
+        def _toggle_all_ma(self, v):
+            """工具栏「均线」总开关：同时显示/隐藏 MA5/20/60。"""
+            for ch in self._all_charts():
+                for nn in list((ch.show_ma or {}).keys()):
+                    ch.show_ma[nn] = bool(v)
+                ch._cache_key = None
+                ch.update()
+            self.status_msg("均线：" + ("显示" if v else "隐藏"))
+
+        def _toggle_fold_sub(self, v):
+            """工具栏「折叠副图」：隐藏成交量/指标区，仅保留主图。"""
+            for ch in self._all_charts():
+                ch.fold_sub = bool(v)
+                ch._cache_key = None
+                ch.update()
+            self.status_msg("副图已" + ("折叠" if v else "展开"))
+
         def _chart_flag(self, attr, v):
             for ch in self._all_charts():
                 setattr(ch, attr, bool(v))
@@ -8488,7 +8842,12 @@ if QT_AVAILABLE:
             self.watch.setRowCount(len(codes))
             for i, c in enumerate(codes):
                 for j, val in enumerate([c, "", "-", "-"]):
-                    self.watch.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+                    it = QtWidgets.QTableWidgetItem(val)
+                    if j >= 2:
+                        it.setTextAlignment(
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                    self.watch.setItem(i, j, it)
 
         def _watch_codes(self):
             out = []
@@ -8586,7 +8945,12 @@ if QT_AVAILABLE:
                         self.watch.setItem(row, j, item)
                     else:
                         item.setText(v)
-                    item.setForeground(QtGui.QColor(col))
+                    item.setForeground(
+                        QtGui.QColor(C_TITLE if j < 2 else col))
+                    if j >= 2:
+                        item.setTextAlignment(
+                            QtCore.Qt.AlignmentFlag.AlignRight
+                            | QtCore.Qt.AlignmentFlag.AlignVCenter)
             except Exception:
                 pass
 
