@@ -13,7 +13,8 @@
 > 子进程逐个 import 自检报告版本 → Linux 输出 tk / Qt `xcb` 平台插件缺库提示
 > （不自动 sudo）。参数：`--check` 只体检、`--skip-qt` 跳过 PySide6、`--no-mirror`、
 > `--pip-args`、`--venv`、`--system`。`build_client_zip.py` 随客户端包分发三脚本；
-> README 快速开始/项目文件、ARCHITECTURE 1.1 同步；`APP_VERSION` 不变，算法未改。
+> README 快速开始/项目文件、ARCHITECTURE 1.1 同步；`APP_VERSION=7.8.1`，
+> `stock_predict.py` 由 `build_cli.py` 重新生成（算法未改）。
 
 > **v7.8.0：Qt Fuyao 盘面四页结构化表格（不再显示原始 JSON）（2026-12-20）**：
 > ①**龙虎榜**：全部/机构榜/游资榜切换；股票表展示代码/名称/涨跌%/净买入/

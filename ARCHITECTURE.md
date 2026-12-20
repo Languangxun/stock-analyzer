@@ -2496,7 +2496,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
-| **v7.8.1**<br>（2026-12-20） | **一键依赖修复脚本**：新增 `setup_deps.py` + `setup_deps.sh` + `setup_deps.bat`（Win/Linux/macOS），创建/复用 `.venv` → pip 安装 `requirements-client.txt` → 镜像轮换重试 → import 自检，`--check/--skip-qt/--system/--venv`；随客户端包分发 |
+| **v7.8.1**<br>（2026-12-20） | **一键依赖修复脚本**：新增 `setup_deps.py` + `setup_deps.sh` + `setup_deps.bat`（Win/Linux/macOS），创建/复用 `.venv` → pip 安装 `requirements-client.txt` → 镜像轮换重试 → import 自检，`--check/--skip-qt/--system/--venv`；随客户端包分发；`APP_VERSION=7.8.1`，CLI 重新生成 |
 | **v7.8.0**<br>（2026-12-20） | **Qt Fuyao 盘面表格化**：涨停情绪/热股雷达/龙虎榜/异动监控四页由原始 JSON 改为结构化 QTableWidget（视图/榜单切换、统计摘要、双表/双页、双击打开主图、60s 缓存）；`APP_VERSION=7.8.0`，CLI 重新生成 |
 | **v7.7.9**<br>（2026-12-20） | **Qt 会话持久化**：`[ui] qt_tabs/qt_tab_active/qt_rt_panel/qt_fy_tab` 保存并恢复标签页（图表布局/分屏/标的、工具页、首页）、右侧面板与 Fuyao 子页（含龙虎榜）；350ms 防抖 + closeEvent 落盘；`+` 垂直居中；`APP_VERSION=7.7.9`，CLI 重新生成 |
 | **v7.7.8**<br>（2026-12-20） | **dock 独立窗口修复 + Chrome 标签“+”**：新增 `stock_launcher.py` 独立启动路由（直接分发 Qt/Tk，不再 gui 转 qt）+ `stock_gui.run_tk()`；Qt 设置 `applicationName/desktopFileName=stock-predict` 对齐 `StartupWMClass` 修复 dock 归组；标签栏 `+` 改为紧贴最后一个标签右侧并随增删/拖拽重排；`APP_VERSION=7.7.8`，CLI 重新生成 |
