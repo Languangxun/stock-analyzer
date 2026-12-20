@@ -1,6 +1,6 @@
 # 架构说明 · 股票形态相似度预测系统
 
-> **版本 v7.7.5　更新于 2026-12-20（Qt 画线手势/菜单全面对齐 Tk）**
+> **版本 v7.7.6　更新于 2026-12-20（Qt 键盘精灵 / 布局标签显示股票名）**
 > 配套：《README.md》（用户向：功能/快速开始/回测摘要/数据）、`CHANGELOG.md`（版本变更史）、
 > `reports/回测复核报告_20260913.md`（审计报告）。
 > 本文只讲两件事：**这套东西的架构**、**每个环节用的什么算法**。历史版本（v3.2/v3.3）的架构描述已被本文取代。
@@ -2180,6 +2180,22 @@ ADX/量比等，图例带 DIF/DEA/MACD 最新值与多空。信息行量比格�
 dock/桌面 `.desktop` 的 `Exec` 统一显式加 `--renderer=pyside6`，绕过 ini
 与已运行旧 Tk 窗口的焦点复用；GUI 内设置/ini 仍保留切回 Tk 的能力。
 
+### 3.29 Qt 键盘精灵与布局标签股票名（v7.7.6）
+
+MainWindow `_init_search` 后台线程读 `stocks(code,name,industry)` 填
+`_stock_items`（不触碰 UI），并在 `QApplication` 安装事件过滤器实现 Tk
+`_global_key` 同口径：非文本输入控件处可打印字符自动聚焦 `code_edit`、
+清空旧代码写入首字符并弹候选；`_wiz_filter` 代码前缀优先 + 代码/名称子串
+匹配，最多 12 条；`_wiz_show` 以 MainWindow 子控件 QFrame+QListWidget 浮层
+显示（`WA_ShowWithoutActivating`/`NoFocus`，不抢焦点），`↑/↓` 循环选择、
+`Enter` 提交并分析、`Esc` 关闭、点击条目提交；`textEdited` 在会话内刷新候选，
+FocusOut 180ms 后结束会话；会话空闲 30s 失效。标签侧 `_chart_tab_display_text`
+复刻 Tk `_tab_display_text`（布局名 · 代码 名称，限 26 字），
+`_refresh_chart_tab_title`/`_refresh_tab_title_for_pane` 在加载/分析完成/
+分屏/重命名时同步 `setTabText`/tooltip；`_rename_tab` 只编辑 `page.name`。
+移除全局 Esc/Del QShortcut，避免吞掉输入框按键（画布内仍由
+`ChartWidget.keyPressEvent` 处理）。
+
 ### 3.28 Qt 画线手势与菜单对齐 Tk（v7.7.5）
 
 `ChartWidget` 鼠标分发改为 Tk 同口径：顶栏工具持续生效（画完不退出），
@@ -2401,6 +2417,7 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.7.6**<br>（2026-12-20） | **Qt 键盘精灵/标签补全**：全局按键搜索股票（代码前缀/名称子串、↑↓/Enter/Esc/点击、子控件浮层不抢焦点）；图表标签显示「布局名 · 代码 名称」并随加载/分析刷新；移除吞键的全局 Esc/Del QShortcut；`APP_VERSION=7.7.6`，CLI 重新生成 |
 | **v7.7.5**<br>（2026-12-20） | **Qt 画线对齐 Tk**：方框工具/Ctrl+左键真正画 rect（半透明预览），右键拖拽直线、右键单击菜单；Esc 退出所有工具、Delete 撤销、方向键平移/缩放；铅笔右键完整画线菜单；主图菜单补折叠副图；加密/期货分钟图可画线；`APP_VERSION=7.7.5`，CLI 重新生成 |
 | **v7.7.4**<br>（2026-12-20） | **Qt 字号再收紧 + 图表信息补齐 + dock 强制 Qt**：全局 8pt/自选 7pt/日志 8pt/图表坐标 7pt + 紧凑 padding；主图 MA/BOLL 图例 + T+5 + C:现价，量图 VOL(手)+5日均量折线，指标副图真正绘制并带 DIF/DEA/MACD 多空图例；信息行量比格式化、进度不截断；桌面 `.desktop` Exec 显式 `--renderer=pyside6`；`APP_VERSION=7.7.4`，CLI 重新生成 |
 | **v7.7.3**<br>（2026-12-20） | **Qt 视觉对齐 Tk 高对比交易所风格**：9pt 中文字体 + 重写 QSS（纯黑底/1px 细边/加粗紧凑控件/勾号复选框/细滚动条）；隐藏 QMenuBar 但工具按钮保留完整菜单；顶栏改 Tk 同款 AI线/均线单钩子/BOLL/筹码峰/折叠副图；信息行独立、statusBar 隐藏；左右 GroupBox 侧栏 + 自选表四列红绿右对齐 + 三栏 18/64/18；`ChartWidget.fold_sub` 折叠副图纳入缓存 key；`APP_VERSION=7.7.3`，CLI 重新生成 |

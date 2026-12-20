@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.7.5，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.7.6，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -20,6 +20,7 @@ import html as _html
 import os
 import sys
 import tempfile
+import threading
 import time
 
 # 优先 PySide6；未安装本机允许 PyQt6 同 API 备选
@@ -1893,6 +1894,10 @@ if QT_AVAILABLE:
             self.gen += 1
             gen = self.gen
             self.name_lbl.setText("加载中...")
+            try:
+                self.main._refresh_tab_title_for_pane(self)
+            except Exception:
+                pass
             self.main._start_analyze(full, pane=self, gen=gen)
 
         def on_res(self, res):
@@ -1971,6 +1976,10 @@ if QT_AVAILABLE:
                 self.grid.setColumnStretch(c, 1 if c < (2 if n >= 2 else 1) else 0)
             self.active_idx = min(self.active_idx, len(self.panes) - 1)
             self._focus(self.panes[self.active_idx])
+            try:
+                self.main._refresh_chart_tab_title(self)
+            except Exception:
+                pass
 
         def set_split(self, n, watch_codes=None):
             self._set_split(n)
@@ -6993,6 +7002,7 @@ if QT_AVAILABLE:
             self.resize(1500, 920)
             self._apply_style()
             self._build_ui()
+            self._init_search()
             self._build_menu()
             self._bind_shortcuts()
             self._load_watchlist()
@@ -7483,7 +7493,10 @@ QToolTip {
             tb.addWidget(QtWidgets.QLabel("代码:"))
             self.code_edit = QtWidgets.QLineEdit("600519")
             self.code_edit.setFixedWidth(112)
-            self.code_edit.returnPressed.connect(self._analyze_entry)
+            self.code_edit.setToolTip(
+                "键盘精灵：任意处直接输入代码/拼音/名称；↑↓选择，Enter确认，Esc关闭")
+            self.code_edit.returnPressed.connect(self._wiz_enter)
+            self.code_edit.textEdited.connect(self._wiz_on_edit)
             tb.addWidget(self.code_edit)
             self.btn_run = QtWidgets.QPushButton("分析预测")
             self.btn_run.clicked.connect(self._analyze_entry)
@@ -8510,8 +8523,6 @@ QToolTip {
                     sh.activated.connect(guarded)
                 except Exception:
                     pass
-            sc("Esc", self._cancel_draw_tools)
-            sc("Del", self._undo_user_line)
             sc("Ctrl+T", self.open_home_tab)
             sc("Ctrl+W", self._close_current_tab)
             sc("Ctrl+Tab", lambda: self._cycle_tab(1))
@@ -8521,7 +8532,223 @@ QToolTip {
             for n in (1, 2, 4):
                 sc(f"Ctrl+{n}", lambda n=n: self.set_split(n))
 
+        # ---------------- 键盘精灵（对齐 Tk _global_key/_search_*） ----------------
+        def _init_search(self):
+            """后台加载股票清单，并安装全局按键过滤（任意处输入即搜）。"""
+            self._stock_items = []
+            self._wiz_active = False
+            self._wiz_ts = 0.0
+            self._wiz_open = False
+            self._wiz_popup = None
+            self._wiz_list = None
+            self._wiz_codes = []
+            self._app = QtWidgets.QApplication.instance()
+            if self._app is not None:
+                try:
+                    self._app.installEventFilter(self)
+                except Exception:
+                    pass
+
+            def load():
+                try:
+                    sg = _sg()
+                    with sg.db_conn() as conn:
+                        rows = conn.execute(
+                            "select code,name,industry from stocks "
+                            "order by code").fetchall()
+                    self._stock_items = [
+                        (str(c), n or "", ind or "") for c, n, ind in rows]
+                except Exception:
+                    pass
+            threading.Thread(target=load, daemon=True).start()
+
+        def _wiz_filter(self, txt):
+            txt = (txt or "").strip().lower()
+            items = getattr(self, "_stock_items", []) or []
+            if not txt:
+                return []
+            pre, sub = [], []
+            for c, n, ind in items:
+                cl, nl = c.lower(), n.lower()
+                if cl.startswith(txt):
+                    pre.append((c, n, ind))
+                elif txt in cl or txt in nl:
+                    sub.append((c, n, ind))
+                if len(pre) >= 12:
+                    break
+            return (pre + sub)[:12]
+
+        def _wiz_ensure_popup(self):
+            if self._wiz_popup is not None:
+                return
+            # 子控件浮层（非顶层窗口）：不抢焦点/不激活主窗，输入焦点始终留在代码框
+            pop = QtWidgets.QFrame(self)
+            pop.setAttribute(
+                QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            pop.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            lay = QtWidgets.QVBoxLayout(pop)
+            lay.setContentsMargins(1, 1, 1, 1)
+            lay.setSpacing(0)
+            lb = QtWidgets.QListWidget(pop)
+            lb.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+            lb.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            lb.setHorizontalScrollBarPolicy(
+                QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            lb.setVerticalScrollBarPolicy(
+                QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            lb.setFont(QtGui.QFont(self._mono_font_family, 9))
+            lb.setUniformItemSizes(True)
+            lb.itemClicked.connect(lambda _it: self._wiz_commit())
+            lb.itemDoubleClicked.connect(lambda _it: self._wiz_commit())
+            lay.addWidget(lb)
+            self._wiz_popup = pop
+            self._wiz_list = lb
+
+        def _wiz_show(self, items):
+            if not items:
+                self._wiz_hide()
+                return
+            try:
+                self._wiz_ensure_popup()
+                pop, lb = self._wiz_popup, self._wiz_list
+                pop.setStyleSheet(
+                    f"QFrame{{background:{C_LOG};border:1px solid {C_BORDER};}}"
+                    f"QListWidget{{background:{C_LOG};color:{C_TITLE};"
+                    f"border:0;outline:0;"
+                    f"selection-background-color:{C_SEL};"
+                    f"selection-color:{C_TITLE};}}")
+                lb.clear()
+                for c, n, ind in items:
+                    it = QtWidgets.QListWidgetItem(
+                        f"{c}  {n}" + (f"  [{ind}]" if ind else ""))
+                    it.setSizeHint(QtCore.QSize(0, 18))
+                    lb.addItem(it)
+                self._wiz_codes = [c for c, _, _ in items]
+                lb.setCurrentRow(0)
+                wdt = max(240, self.code_edit.width() + 200)
+                hgt = min(14, len(items)) * 18 + 6
+                pop.setFixedSize(wdt, hgt)
+                pos = self.mapFromGlobal(
+                    self.code_edit.mapToGlobal(
+                        QtCore.QPoint(0, self.code_edit.height())))
+                if pos.x() + wdt > self.width():
+                    pos.setX(max(0, self.width() - wdt))
+                if pos.y() + hgt > self.height():
+                    pos.setY(max(0, self.height() - hgt))
+                pop.move(pos)
+                pop.show()
+                pop.raise_()
+                self._wiz_open = True
+            except Exception:
+                self._wiz_open = False
+
+        def _wiz_hide(self):
+            self._wiz_open = False
+            try:
+                if self._wiz_popup is not None:
+                    self._wiz_popup.hide()
+            except Exception:
+                pass
+
+        def _wiz_end(self):
+            """结束键盘精灵本次搜索会话（下次输入从空搜索栏开始）。"""
+            self._wiz_active = False
+            self._wiz_hide()
+
+        def _wiz_end_if_blurred(self):
+            try:
+                app = self._app or QtWidgets.QApplication.instance()
+                if app is not None and app.focusWidget() is self.code_edit:
+                    return
+            except Exception:
+                pass
+            self._wiz_end()
+
+        def _wiz_move(self, delta):
+            if not self._wiz_open or self._wiz_list is None:
+                return
+            n = self._wiz_list.count()
+            if n <= 0:
+                return
+            row = self._wiz_list.currentRow()
+            row = (row + delta) % n if row >= 0 else 0
+            self._wiz_list.setCurrentRow(row)
+            self._wiz_list.scrollToItem(self._wiz_list.item(row))
+
+        def _wiz_commit(self):
+            if not self._wiz_open or self._wiz_list is None:
+                return False
+            row = self._wiz_list.currentRow()
+            codes = getattr(self, "_wiz_codes", []) or []
+            if row < 0 or row >= len(codes):
+                return False
+            code = codes[row]
+            self._wiz_end()
+            self.code_edit.setText(code)
+            self.code_edit.setCursorPosition(len(code))
+            self._analyze_entry()
+            return True
+
+        def _wiz_enter(self):
+            if self._wiz_commit():
+                return
+            self._wiz_end()
+            self._analyze_entry()
+
+        def _wiz_on_edit(self, text):
+            """用户在代码框正常输入（会话内）时刷新候选。"""
+            txt = text or ""
+            if txt:
+                self._wiz_active = True
+                self._wiz_ts = time.time()
+                self._wiz_show(self._wiz_filter(txt))
+            else:
+                self._wiz_hide()
+
+        def _wiz_start(self, ch):
+            """全局按键开启新会话：聚焦代码框、清空旧代码并写入首字符。"""
+            try:
+                self.code_edit.setFocus()
+                self.code_edit.setText(ch)
+                self.code_edit.setCursorPosition(len(ch))
+                self._wiz_active = True
+                self._wiz_ts = time.time()
+                self._wiz_show(self._wiz_filter(ch))
+            except Exception:
+                pass
+
         # ---------------- 标签页管理 ----------------
+        def _chart_tab_display_text(self, page):
+            """标签文本（桌面行情式）：布局名 + 首个标的代码/名称（对齐 Tk）。"""
+            p0 = page.panes[0] if getattr(page, "panes", None) else None
+            sym = (p0.code if p0 is not None else "") or ""
+            nm = ""
+            if p0 is not None and p0.res:
+                nm = ((p0.res.get("quote") or {}).get("name") or "")[:6]
+            base = str(getattr(page, "name", "") or "布局").strip() or "布局"
+            if sym:
+                tail = sym + (f" {nm}" if nm else "")
+                return f"{base} · {tail}"[:26]
+            return base[:18]
+
+        def _refresh_chart_tab_title(self, page=None):
+            pages = ([page] if page is not None
+                     else list(getattr(self, "_chart_pages", []) or []))
+            for pg in pages:
+                if pg is None:
+                    continue
+                idx = self.tabs.indexOf(pg)
+                if idx >= 0:
+                    txt = self._chart_tab_display_text(pg)
+                    self.tabs.setTabText(idx, txt)
+                    self.tabs.setTabToolTip(idx, txt)
+
+        def _refresh_tab_title_for_pane(self, pane):
+            for pg in self._chart_pages:
+                if pane in pg.panes:
+                    self._refresh_chart_tab_title(pg)
+                    return
+
         def _add_tab(self, widget, title, kind, meta=None, replace_home=False):
             if replace_home:
                 i = self.tabs.currentIndex()
@@ -8566,6 +8793,7 @@ QToolTip {
             self._add_tab(page, name, "chart", {"page": page},
                           replace_home=replace_home)
             page.update_style()
+            self._refresh_chart_tab_title(page)
             return page
 
         def open_home_tab(self):
@@ -8813,10 +9041,11 @@ QToolTip {
             if w is None or self._tab_kind(w) != "chart":
                 return
             name, ok = QtWidgets.QInputDialog.getText(
-                self, "重命名标签", "布局名：", text=self.tabs.tabText(idx))
+                self, "重命名标签", "布局名：",
+                text=getattr(w, "name", "") or "布局")
             if ok and name.strip():
                 w.name = name.strip()[:12]
-                self.tabs.setTabText(idx, w.name)
+                self._refresh_chart_tab_title(w)
 
         def _rename_current_tab(self):
             self._rename_tab(self.tabs.currentIndex())
@@ -8863,12 +9092,72 @@ QToolTip {
 
         def eventFilter(self, obj, event):
             try:
-                if obj is self.tabs.tabBar() and event.type() == \
+                et = event.type()
+                if obj is self.tabs.tabBar() and et == \
                         QtCore.QEvent.Type.MouseButtonDblClick:
                     idx = obj.tabAt(event.position().toPoint())
                     if idx >= 0 and self._tab_kind(self.tabs.widget(idx)) == "chart":
                         self._rename_tab(idx)
                         return True
+                if obj is self.code_edit:
+                    if et == QtCore.QEvent.Type.KeyPress:
+                        key = event.key()
+                        if key == QtCore.Qt.Key.Key_Down:
+                            self._wiz_move(1)
+                            return True
+                        if key == QtCore.Qt.Key.Key_Up:
+                            self._wiz_move(-1)
+                            return True
+                        if key == QtCore.Qt.Key.Key_Escape:
+                            self._wiz_end()
+                            return True
+                        if key in (QtCore.Qt.Key.Key_Return,
+                                   QtCore.Qt.Key.Key_Enter):
+                            if self._wiz_open and self._wiz_commit():
+                                return True
+                            return False
+                    elif et == QtCore.QEvent.Type.FocusOut:
+                        QtCore.QTimer.singleShot(
+                            180, self._wiz_end_if_blurred)
+                        return False
+                if et == QtCore.QEvent.Type.KeyPress:
+                    mods = event.modifiers()
+                    if mods & (QtCore.Qt.KeyboardModifier.ControlModifier
+                               | QtCore.Qt.KeyboardModifier.AltModifier
+                               | QtCore.Qt.KeyboardModifier.MetaModifier):
+                        return super().eventFilter(obj, event)
+                    ch = event.text() or ""
+                    if not ch or not ch.isprintable() or ch.isspace():
+                        return super().eventFilter(obj, event)
+                    app = self._app or QtWidgets.QApplication.instance()
+                    fw = app.focusWidget() if app is not None else None
+                    if fw is None:
+                        aw = app.activeWindow() if app is not None else None
+                        if aw is not None and aw is not self:
+                            return super().eventFilter(obj, event)
+                    else:
+                        try:
+                            if fw.window() is not self:
+                                return super().eventFilter(obj, event)
+                        except Exception:
+                            return super().eventFilter(obj, event)
+                    is_query = (obj is self.code_edit) or (
+                        fw is self.code_edit)
+                    if is_query:
+                        if (self._wiz_active
+                                and time.time() - self._wiz_ts < 30):
+                            return False
+                        self._wiz_start(ch)
+                        return True
+                    if isinstance(fw, (
+                            QtWidgets.QLineEdit, QtWidgets.QTextEdit,
+                            QtWidgets.QPlainTextEdit,
+                            QtWidgets.QAbstractSpinBox,
+                            QtWidgets.QComboBox,
+                            QtWidgets.QAbstractItemView)):
+                        return super().eventFilter(obj, event)
+                    self._wiz_start(ch)
+                    return True
             except Exception:
                 pass
             return super().eventFilter(obj, event)
@@ -8903,6 +9192,7 @@ QToolTip {
             if pane.gen != gen:
                 return
             pane.on_res(res)
+            self._refresh_tab_title_for_pane(pane)
             self._add_or_update_watch_quote(full, res.get("quote") or {})
             if pane is self.current_pane():
                 self._sync_res(res, pane)
@@ -9005,6 +9295,7 @@ QToolTip {
             self.log(f"分析失败 {pane.code}: {err}")
 
         def _analyze_entry(self):
+            self._wiz_end()
             code = self.code_edit.text().strip()
             if not code:
                 return
@@ -9503,6 +9794,12 @@ QToolTip {
                 self.status_msg(msg)
 
         def closeEvent(self, e):
+            try:
+                self._wiz_end()
+                if getattr(self, "_app", None) is not None:
+                    self._app.removeEventFilter(self)
+            except Exception:
+                pass
             try:
                 self._tick_timer.stop()
                 self._ob_timer.stop()
