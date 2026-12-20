@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.7.4，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.7.5，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
 启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
 在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
@@ -481,6 +481,9 @@ if QT_AVAILABLE:
         clicked = Signal()
         viewChanged = Signal()
         openCode = Signal(str)
+        drawCancelled = Signal()
+        undoRequested = Signal()
+        toolChanged = Signal(str)
 
         def __init__(self, parent=None):
             super().__init__(parent)
@@ -638,8 +641,31 @@ if QT_AVAILABLE:
             self.viewChanged.emit()
             e.accept()
 
+        def _can_draw_now(self):
+            """日K可画线；分钟图仅加密/期货（与 Tk 口径一致）。"""
+            if self.minute_data is None:
+                return True
+            code = (self.res or {}).get("full_code") or ""
+            try:
+                sg = _sg()
+                mk = sg._market_of(code) if hasattr(sg, "_market_of") else ""
+            except Exception:
+                mk = ""
+            return mk in ("crypto", "futures")
+
         def mousePressEvent(self, e):
             if e.button() == QtCore.Qt.MouseButton.RightButton:
+                # 右键拖拽=直线（对齐 Tk）；右键单击=主图菜单
+                if self.res is not None and self._geom and self._can_draw_now():
+                    pt = self._snap(e.position().x(), e.position().y())
+                    if pt:
+                        self.clicked.emit()
+                        self.setFocus()
+                        self._draw = {"kind": "line", "a": pt, "b": pt,
+                                      "moved": False, "right_menu": True}
+                        self.hoverChanged.emit(
+                            "画线：右键拖拽画直线，松开保存；单击=右键菜单")
+                        return
                 self._context_menu(e)
                 return
             if e.button() != QtCore.Qt.MouseButton.LeftButton \
@@ -647,12 +673,20 @@ if QT_AVAILABLE:
                 return
             self.clicked.emit()
             self.setFocus()
-            if self.tool and self._geom:
-                pt = self._snap(e.position().x(), e.position().y())
-                if pt:
-                    self._draw = {"kind": self.tool, "a": pt, "b": pt,
-                                  "moved": False}
-                return
+            ctrl = bool(e.modifiers()
+                        & QtCore.Qt.KeyboardModifier.ControlModifier)
+            if self._geom and self._can_draw_now():
+                kind = self.tool or ("rect" if ctrl else None)
+                if kind:
+                    pt = self._snap(e.position().x(), e.position().y())
+                    if pt:
+                        self._draw = {"kind": kind, "a": pt, "b": pt,
+                                      "moved": False}
+                        if kind == "rect":
+                            self.hoverChanged.emit(
+                                "画线：方框工具，按住左键拖拽后松开保存"
+                                "（Esc 取消）")
+                        return
             self._drag = {"x": e.position().x(), "pan": self.pan}
             self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
 
@@ -693,6 +727,8 @@ if QT_AVAILABLE:
                 self._draw = None
                 if d.get("moved"):
                     self._commit_draw(d)
+                elif d.get("right_menu"):
+                    self._context_menu(e)
                 self.update()
                 return
             if self._drag is not None:
@@ -708,6 +744,58 @@ if QT_AVAILABLE:
                 self._cache_key = None
                 self.update()
                 self.viewChanged.emit()
+
+        def keyPressEvent(self, e):
+            key = e.key()
+            if key == QtCore.Qt.Key.Key_Escape:
+                if self._draw is not None:
+                    self._draw = None
+                    self.update()
+                self.drawCancelled.emit()
+                e.accept()
+                return
+            if key in (QtCore.Qt.Key.Key_Delete,
+                       QtCore.Qt.Key.Key_Backspace):
+                if self.user_lines:
+                    self.undoRequested.emit()
+                e.accept()
+                return
+            if key == QtCore.Qt.Key.Key_Left:
+                self._key_pan(-5)
+            elif key == QtCore.Qt.Key.Key_Right:
+                self._key_pan(5)
+            elif key == QtCore.Qt.Key.Key_Up:
+                self._key_zoom(-1)
+            elif key == QtCore.Qt.Key.Key_Down:
+                self._key_zoom(1)
+            elif key == QtCore.Qt.Key.Key_Home:
+                self._key_pan(0, reset=True)
+            else:
+                super().keyPressEvent(e)
+                return
+            e.accept()
+
+        def _key_pan(self, step, reset=False):
+            if self.res is None:
+                return
+            self.pan = 0 if reset else self._clamp_pan(self.pan + step)
+            self._hover = None
+            self._cache_key = None
+            self.update()
+            self.viewChanged.emit()
+
+        def _key_zoom(self, direction):
+            if self.res is None:
+                return
+            step = max(5, int(self._cur_n() * 0.12))
+            n = max(10, min(800, self._cur_n() + direction * step))
+            if n == self._cur_n():
+                return
+            self.show_n = n
+            self.pan = self._clamp_pan(self.pan, n)
+            self._cache_key = None
+            self.update()
+            self.viewChanged.emit()
 
         def leaveEvent(self, e):
             self._hover = None
@@ -733,6 +821,20 @@ if QT_AVAILABLE:
             a.setChecked(self.show_chips)
             a.toggled.connect(lambda v: self._toggle_flag("show_chips", v))
             m.addAction(a)
+            a = QtGui.QAction("折叠副图", m)
+            a.setCheckable(True)
+            a.setChecked(bool(self.fold_sub))
+            a.toggled.connect(lambda v: self._toggle_flag("fold_sub", v))
+            m.addAction(a)
+            sub_draw = m.addMenu("画线")
+            sub_draw.addAction("直线工具", lambda: self._set_tool_and_notify("line"))
+            sub_draw.addAction("水平线工具",
+                               lambda: self._set_tool_and_notify("hline"))
+            sub_draw.addAction("方框工具", lambda: self._set_tool_and_notify("rect"))
+            sub_draw.addSeparator()
+            sub_draw.addAction("撤销最后一条", self.undoRequested.emit)
+            hint = m.addAction("右键拖拽=直线 · Ctrl+左键=方框 · Esc退出")
+            hint.setEnabled(False)
             sub = m.addMenu("副图指标")
             for nm in IND_NAMES:
                 a = QtGui.QAction(nm, sub)
@@ -741,6 +843,14 @@ if QT_AVAILABLE:
                 a.triggered.connect(lambda _=False, k=nm: self._set_ind(k))
                 sub.addAction(a)
             m.exec(e.globalPosition().toPoint())
+
+        def _set_tool_and_notify(self, kind):
+            self.set_tool(kind)
+            self.toolChanged.emit(kind)
+            names = {"line": "直线", "hline": "水平线", "rect": "方框"}
+            self.hoverChanged.emit(
+                f"画线工具 {names.get(kind, kind)} 已启用："
+                "按住左键拖拽，Esc 或再点图标退出")
 
         def _toggle_ma(self, k, v):
             self.show_ma[k] = bool(v)
@@ -766,7 +876,9 @@ if QT_AVAILABLE:
             bars = v.get("bars") or []
             if not bars:
                 return None
-            idx = int(round((x - L) / max(1e-9, g["bw"]) - 0.5))
+            bw = max(1e-9, g["bw"])
+            x0 = g.get("snap_x0", L + bw * 0.5)
+            idx = int(round((x - x0) / bw))
             idx = max(0, min(len(bars) - 1, idx))
             if idx >= int(v.get("n_real", len(bars))):
                 return None
@@ -791,7 +903,7 @@ if QT_AVAILABLE:
                 price = best
             price = max(lo, min(hi, round(float(price), 3)))
             yy = T + (hi - price) / span * ph
-            xx = L + g["bw"] * (idx + 0.5)
+            xx = g["xs"](idx) if g.get("xs") else (L + bw * (idx + 0.5))
             return {"idx": idx, "date": date, "price": price,
                     "x": xx, "y": yy}
 
@@ -804,7 +916,7 @@ if QT_AVAILABLE:
                     return
                 kind = "line"
             else:
-                if abs(b["x"] - a["x"]) < 4 or abs(b["y"] - a["y"]) < 4:
+                if abs(b["x"] - a["x"]) < 3 or abs(b["y"] - a["y"]) < 3:
                     return
                 kind = "rect"
             item = {"kind": kind,
@@ -1313,6 +1425,33 @@ if QT_AVAILABLE:
             def ym(val):
                 return T + (hi - float(val)) / span * price_h
 
+            # v7.7.4：分钟图也提供吸附几何（加密/期货可画线，与 Tk 一致）
+            dts = [str(r[0]) for r in rows]
+            dbars = bars
+            if not dbars:
+                try:
+                    dbars = _sg()._minute_bars_from_rows(rows, vols)
+                except Exception:
+                    dbars = []
+            if len(dbars) != n:
+                dbars = []
+                for r in rows:
+                    try:
+                        px = float(r[1])
+                    except Exception:
+                        px = prev
+                    dbars.append({"date": str(r[0]), "open": px,
+                                  "high": px, "low": px, "close": px})
+            bw_m = pw / max(1, end - start - 1)
+            self._geom = {
+                "w": W, "h": H, "L": L, "R": R, "T": T, "B": B,
+                "bw": bw_m, "snap_x0": L - start * bw_m,
+                "n_slots": n, "n_real": n,
+                "view": {"bars": dbars, "dates": dts},
+                "price_h": price_h, "lo": lo, "hi": hi, "span": span,
+                "xs": xm, "ymap": ym,
+            }
+
             p.setFont(QtGui.QFont("Consolas", 7))
             for k in range(5):
                 val = lo + (hi - lo) * k / 4
@@ -1435,8 +1574,10 @@ if QT_AVAILABLE:
                     f"昨收 {prev:.2f}  现价 {prices[-1]:.2f}  "
                     f"({(prices[-1]/prev-1)*100:+.2f}%)")
             p.setPen(QtGui.QColor(C_TITLE))
-            p.setFont(QtGui.QFont("Microsoft YaHei", 9, QtGui.QFont.Weight.Bold))
+            p.setFont(QtGui.QFont("Microsoft YaHei", 8, QtGui.QFont.Weight.Bold))
             p.drawText(QtCore.QPointF(L, T - 6), head)
+            if self._can_draw_now():
+                self._paint_drawings(p, {"dates": dts}, n, xm, ym, lo, hi)
 
         def _path_line(self, p, xs, arr, ymap, color, width=1.2,
                        dash=None):
@@ -1672,10 +1813,18 @@ if QT_AVAILABLE:
             if d["kind"] == "rect":
                 x0, x1 = sorted((a["x"], b["x"]))
                 y0, y1 = sorted((a["y"], b["y"]))
+                p.setOpacity(0.12)
+                p.fillRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0),
+                           QtGui.QColor(C_DRAW).lighter(150))
                 p.drawRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
+                p.setOpacity(1.0)
             else:
                 p.drawLine(QtCore.QPointF(a["x"], a["y"]),
                            QtCore.QPointF(b["x"], b["y"]))
+            p.setBrush(QtGui.QColor(C_DRAW))
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.drawEllipse(QtCore.QPointF(b["x"], b["y"]), 3, 3)
+            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             p.drawText(QtCore.QPointF(b["x"] + 6, b["y"] - 6),
                        f"{b['price']:.2f}")
 
@@ -1721,6 +1870,9 @@ if QT_AVAILABLE:
             self.chart.hoverChanged.connect(self.main.on_chart_hover)
             self.chart.openCode.connect(self.main.open_code)
             self.chart.viewChanged.connect(self.main.on_chart_view)
+            self.chart.drawCancelled.connect(self.main._cancel_draw_tools)
+            self.chart.undoRequested.connect(self.main._undo_user_line)
+            self.chart.toolChanged.connect(self.main._sync_draw_buttons)
 
         def _entry_run(self):
             self.load_code(self.ent.text().strip())
@@ -7156,6 +7308,80 @@ QToolTip {
             p.end()
             return QtGui.QIcon(pm)
 
+        def _sync_draw_buttons(self, kind):
+            btns = [getattr(self, "_btn_pencil", None)] + list(
+                (getattr(self, "_draw_btns", {}) or {}).values())
+            for b in btns:
+                if b is None:
+                    continue
+                try:
+                    b.blockSignals(True)
+                    b.setChecked(False)
+                finally:
+                    b.blockSignals(False)
+            target = {"line": getattr(self, "_btn_pencil", None),
+                      "hline": (getattr(self, "_draw_btns", {}) or {}).get("hline"),
+                      "rect": (getattr(self, "_draw_btns", {}) or {}).get("rect")}.get(kind)
+            if target is not None and target.isEnabled():
+                target.setChecked(True)
+
+        def _cancel_draw_tools(self):
+            """Esc：取消预览并退出所有分屏的画线工具（对齐 Tk）。"""
+            for b in ([getattr(self, "_btn_pencil", None)]
+                      + list((getattr(self, "_draw_btns", {}) or {}).values())):
+                if b is None:
+                    continue
+                try:
+                    b.blockSignals(True)
+                    b.setChecked(False)
+                finally:
+                    b.blockSignals(False)
+            for page in self._chart_pages:
+                for pane in page.panes:
+                    pane.chart.set_tool(None)
+                    pane.chart._draw = None
+                    pane.chart.update()
+            self.status_msg("已退出画线工具")
+
+        def _open_draw_menu(self, pos=None):
+            """铅笔右键完整画线菜单（对齐 Tk 的 _draw_menu）。"""
+            m = QtWidgets.QMenu(self)
+            p = self.current_pane()
+            cur = p.chart.tool if p else None
+            for kind, label in (("line", "直线工具（左键拖拽）"),
+                                ("hline", "水平线工具（锁定起始价）"),
+                                ("rect", "方框工具（左键拖拽）")):
+                a = m.addAction(label, lambda _=False, k=kind:
+                                self._set_draw_tool_global(k))
+                if cur == kind:
+                    a.setCheckable(True)
+                    a.setChecked(True)
+            m.addSeparator()
+            m.addAction("撤销最后一条线", self._undo_user_line)
+            m.addAction("清空本股画线", self._clear_user_lines)
+            m.addSeparator()
+            m.addAction("自动画线（脚本·多轮优化）", self.auto_draw)
+            a = m.addAction("显示自动线图层")
+            a.setCheckable(True)
+            a.setChecked(bool(self.btn_auto_eye.isChecked()))
+            a.triggered.connect(self.btn_auto_eye.click)
+            m.addSeparator()
+            for hint in ("右键拖拽 = 直线", "Ctrl+左键拖拽 = 方框",
+                         "Esc = 退出画线工具（再次点击图标也可）"):
+                a = m.addAction(hint)
+                a.setEnabled(False)
+            btn = getattr(self, "_btn_pencil", None) or self.tools_menu_btn
+            pt = pos if pos is not None else QtCore.QPoint(0, btn.height())
+            m.exec(btn.mapToGlobal(pt))
+
+        def _set_draw_tool_global(self, kind):
+            """菜单里切换工具：同步按钮状态 + 当前 pane 的 ChartWidget。"""
+            self._sync_draw_buttons(kind)
+            p = self.current_pane()
+            if p:
+                p.chart.set_tool(kind)
+                p.chart.toolChanged.emit(kind)
+
         def _undo_user_line(self):
             p = self.current_pane()
             if not p or not p.code:
@@ -7276,9 +7502,9 @@ QToolTip {
             # 画线工具图标组（直线/水平线/方框/撤销/清空/自动画线/自动线显隐）
             self._draw_btns = {}
             for kind, tip in (
-                    ("pencil", "直线工具：按下立即启用，主图左键拖拽连续画线"),
+                    ("pencil", "直线工具（右键有完整菜单）：按下立即启用，主图左键拖拽连续画线"),
                     ("hline", "水平线工具：价格锁定在起点"),
-                    ("rect", "方框工具：主图左键拖拽画方框")):
+                    ("rect", "方框工具：主图左键拖拽画方框；Ctrl+左键也可直接画方框")):
                 b = self._icon_button(tb, "line" if kind == "pencil" else kind,
                                       tip, checkable=True)
                 b.clicked.connect(lambda _=False, k=kind, b=b:
@@ -7288,6 +7514,10 @@ QToolTip {
                 else:
                     self._draw_btns[kind] = b
                 tb.addWidget(b)
+            self._btn_pencil.setContextMenuPolicy(
+                QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+            self._btn_pencil.customContextMenuRequested.connect(
+                self._open_draw_menu)
             tb.addSeparator()
             b_undo = self._icon_button(tb, "undo",
                                        "撤销最后一条手动画线（图上按 Delete）")
@@ -8266,9 +8496,22 @@ QToolTip {
             def sc(seq, fn):
                 try:
                     sh = QtGui.QShortcut(QtGui.QKeySequence(seq), self)
-                    sh.activated.connect(fn)
+                    sh.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
+
+                    def guarded():
+                        w = QtWidgets.QApplication.focusWidget()
+                        if isinstance(w, (QtWidgets.QLineEdit,
+                                          QtWidgets.QTextEdit,
+                                          QtWidgets.QPlainTextEdit,
+                                          QtWidgets.QComboBox,
+                                          QtWidgets.QSpinBox)):
+                            return
+                        fn()
+                    sh.activated.connect(guarded)
                 except Exception:
                     pass
+            sc("Esc", self._cancel_draw_tools)
+            sc("Del", self._undo_user_line)
             sc("Ctrl+T", self.open_home_tab)
             sc("Ctrl+W", self._close_current_tab)
             sc("Ctrl+Tab", lambda: self._cycle_tab(1))
