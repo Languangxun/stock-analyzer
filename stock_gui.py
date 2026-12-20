@@ -171,7 +171,7 @@ def setup_logging():
 setup_logging()
 
 # 应用版本号（回测产物目录/关于/UA 共用；2026-12-12 审计修复批:期货today口径/图标hover/配对缓存/重试去重）
-APP_VERSION = "7.7.6"
+APP_VERSION = "7.8.0"
 
 
 # ---- 缓存/拉取统计：定期汇总，回答"缓存够新为何还联网" ----
@@ -45515,6 +45515,13 @@ def _configured_renderer():
         return "tk"
 
 
+def run_tk():
+    """启动 Tkinter 兼容渲染（stock_launcher 与 main 共用）。"""
+    root = tk.Tk(className="stock-predict")
+    App(root)
+    root.mainloop()
+
+
 def main():
     try:
         import sys
@@ -45536,9 +45543,7 @@ def main():
             print(msg, file=sys.stderr)
         except Exception:
             pass
-    root = tk.Tk(className="stock-predict")
-    App(root)
-    root.mainloop()
+    run_tk()
 
 
 if __name__ == "__main__":

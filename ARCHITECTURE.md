@@ -1,6 +1,6 @@
 # 架构说明 · 股票形态相似度预测系统
 
-> **版本 v7.7.6　更新于 2026-12-20（Qt 键盘精灵 / 布局标签显示股票名）**
+> **版本 v7.8.0　更新于 2026-12-20（Qt Fuyao 盘面四页结构化表格）**
 > 配套：《README.md》（用户向：功能/快速开始/回测摘要/数据）、`CHANGELOG.md`（版本变更史）、
 > `reports/回测复核报告_20260913.md`（审计报告）。
 > 本文只讲两件事：**这套东西的架构**、**每个环节用的什么算法**。历史版本（v3.2/v3.3）的架构描述已被本文取代。
@@ -2180,6 +2180,84 @@ ADX/量比等，图例带 DIF/DEA/MACD 最新值与多空。信息行量比格�
 dock/桌面 `.desktop` 的 `Exec` 统一显式加 `--renderer=pyside6`，绕过 ini
 与已运行旧 Tk 窗口的焦点复用；GUI 内设置/ini 仍保留切回 Tk 的能力。
 
+### 3.33 Qt Fuyao 盘面结构化表格（v7.8.0）
+
+`FuyaoPage` 四个数据子页不再输出原始 JSON，改用 `QTableWidget` 结构化渲染：
+涨停情绪（视图下拉 + 统计/晋级摘要 + 明细表）、热股雷达（周期下拉 + 热股榜/
+飙升榜双表）、龙虎榜（榜单下拉 + 股票 9 列表 / 游资 3 列表 QStackedWidget）、
+异动监控（自选异动表 + 严重异动监控表，可仅看有异动）。统一由
+`_mk_table/_fill_table` 构建只读表格，保留后台 `Worker`、60s 缓存、刷新按钮、
+未配置 Key 提示；表格首列 `UserRole` 存代码，双击行调用 `main.open_code`。
+热力图子页仍用 `HeatmapCanvas(compact=True)`。
+
+### 3.32 Qt 会话持久化（v7.7.9）
+
+`MainWindow` 在 `[ui]` 持久化 Qt 会话：`qt_tabs`（JSON 列表，按标签顺序记录
+`chart` 的 `name/split/active/symbols`、`tool` 的 `key`、`home`）、
+`qt_tab_active`、`qt_rt_panel`、`qt_fy_tab`。`_save_qt_session()` 读取最新 ini
+后原子写回；`_session_save_later()` 以 350ms 单次 QTimer 防抖，在 `_add_tab` /
+`_close_tab` / `_tab_changed` / `_rename_tab` / `tabMoved` / `set_split` /
+`ChartPane.load_code` / `_switch_rt` / `FuyaoPage._tab_changed` 触发，并在
+`closeEvent` 强制落盘。启动时 `_restore_qt_session()` 在 `_restoring_session`
+保护下重建各标签页（`_add_tab(..., select=False)` 避免逐页触发加载，最后恢复
+活动标签）、恢复 Fuyao 子标签与右侧面板（`_switch_rt`），并回填 `code_edit`
+与 `_last_chart_page`；无 `qt_tabs` 记录时回退原来的「自选首只 / 首页」逻辑。
+`+` 按钮 `_place_tab_plus()` 在标签高度内垂直居中，并在 `showEvent` 与标签栏
+`Resize/LayoutRequest/Show` 后延迟 60ms 重排，确保标签宽度最终确定后仍紧贴末标签。
+
+### 3.31 独立启动路由、dock 窗口归组与 Chrome 标签“+”（v7.7.8）
+
+**启动路由**：新增顶层 `stock_launcher.py`，按 `--renderer` /
+`STOCK_RENDERER` / ini `[ui] renderer` 选择渲染器，Qt 路径直接 `import
+stock_qt; stock_qt.run(clean_argv)`（去掉 `--renderer` 参数），Tk 路径直接
+`import stock_gui; stock_gui.run_tk()`；Qt 不可用或启动异常打印原因并回退
+Tk。`stock_gui.py` 抽出 `run_tk()`（`tk.Tk(className="stock-predict")` +
+`App(root).mainloop()`）供路由与 `main()` 共用；桌面 `.desktop` 统一指向
+`stock_launcher.py --renderer=pyside6`，不再先经过 `stock_gui.main()` 转 Qt。
+
+**dock 归组**：`stock_qt.run()` 在创建窗口前设置
+`QApplication.setApplicationName("stock-predict")`、
+`setOrganizationName("stock-predict")`、`setDesktopFileName("stock-predict")`；
+Wayland 下作为 xdg app_id、X11 下作为 WM_CLASS 类名，与
+`stock-predict.desktop` 的 `StartupWMClass=stock-predict` 对齐，GNOME dock
+把窗口归到同一应用图标，不再显示为独立窗口/独立图标。
+
+**Chrome 风格“+”**：`MainWindow._build_ui` 不再使用
+`QTabWidget.setCornerWidget`；`+` 为 `tabBar()` 的子控件
+（`QPushButton#tabPlus`），`_place_tab_plus()` 读取最后一个标签的
+`tabRect()` 定位到其右侧 4px 并限制在 tabBar 内，在 `_add_tab`/`_close_tab`/
+`_tab_changed`/`tabMoved` 以及 tabBar 的 Resize/LayoutRequest/Show 事件后
+通过 `QTimer.singleShot(0, ...)` 重排；QSS 单独为 `#tabPlus` 设定透明背景
+与 hover 边框。
+
+### 3.30 Qt 自动画线补齐与热力图多图表（v7.7.7）
+
+**自动画线渲染（`stock_qt.py` `ChartWidget._paint_drawings`）**：日期索引由
+可见 `dates` 改为完整 `disp_rows` 相对 `view.off` 的槽位（负值/超界锚点
+经 Liang-Barsky 裁剪到主图价格区仍可绘制，修复趋势线/通道/箱体因端点落在
+视窗外而整条缺失）；语义与 Tk `_draw_auto_lines` 对齐：支撑=跌色/压力=涨色/
+趋势=金/通道=紫/区间=蓝/破位=金，最近支撑压力加粗，区间淡填充，趋势
+`extend` 延伸至右边界，虚线/幽灵线样式，破位 note 引线（同文去重），近 45
+根外历史疏密过滤（仅留箱体与跨度 ≥40 根大趋势线）；标签统一在线条之后
+绘制并做深色底框 + 同列上下/左右避让；`MainWindow.auto_draw` 对齐 Tk 两段式
+（1 轮预览 → 3 轮精修，`n_auto=max(400,min(600,n_view*2))`，`_auto_gen`
+代际校验），新增 `MainWindow._auto_lines` 按代码会话缓存并在 `ChartPane.on_res`
+回填，切股/重析不丢图层。
+
+**热力图（`HeatmapCanvas` 重写 + `HeatmapPage` 多图表）**：本地实现
+`_squarify`（与 Tk `_squarify` 同算法）、`_heat_color`（中性色→UP/DOWN，
+周期 cap 10/18/35%，幂次 0.72，`_contrast_text` 选黑白字）、`_fmt_big`；
+`HeatmapCanvas` 外层行业按总市值 squarify、标题带独立高度并裁剪省略、内层
+个股（TopN，聚焦 25）二次 squarify，全部文字按矩形裁剪防重叠；支持单击
+行业下钻 / `focusChanged` 返回按钮、`equal_area` 等面积模式、悬停高亮、
+底部渐变图例，紧凑版（`compact=True`，右侧栏 Fuyao 盘面）共用。工具页
+`HeatmapPage` 增加 KPI 卡片（涨跌/平均/中位/成交额/样本）与 6 个共享数据
+标签页：`HeatmapCanvas` 行业树图、`HeatDistCanvas` 涨跌分布直方图、
+`HeatMoversCanvas` 领涨领跌 Top10、`SectorRankCanvas` 行业排行、
+`SectorBubbleCanvas` 行业气泡、`SectorMatrixCanvas` 板块热力矩阵（滚轮
+滚动）；各画布通过 `HeatChartCanvas` 公共基类复用命中检测/悬停明细/双击
+个股 `openCode`/单击行业 `sectorClicked`（切回树图并聚焦）。
+
 ### 3.29 Qt 键盘精灵与布局标签股票名（v7.7.6）
 
 MainWindow `_init_search` 后台线程读 `stocks(code,name,industry)` 填
@@ -2417,6 +2495,10 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.8.0**<br>（2026-12-20） | **Qt Fuyao 盘面表格化**：涨停情绪/热股雷达/龙虎榜/异动监控四页由原始 JSON 改为结构化 QTableWidget（视图/榜单切换、统计摘要、双表/双页、双击打开主图、60s 缓存）；`APP_VERSION=7.8.0`，CLI 重新生成 |
+| **v7.7.9**<br>（2026-12-20） | **Qt 会话持久化**：`[ui] qt_tabs/qt_tab_active/qt_rt_panel/qt_fy_tab` 保存并恢复标签页（图表布局/分屏/标的、工具页、首页）、右侧面板与 Fuyao 子页（含龙虎榜）；350ms 防抖 + closeEvent 落盘；`+` 垂直居中；`APP_VERSION=7.7.9`，CLI 重新生成 |
+| **v7.7.8**<br>（2026-12-20） | **dock 独立窗口修复 + Chrome 标签“+”**：新增 `stock_launcher.py` 独立启动路由（直接分发 Qt/Tk，不再 gui 转 qt）+ `stock_gui.run_tk()`；Qt 设置 `applicationName/desktopFileName=stock-predict` 对齐 `StartupWMClass` 修复 dock 归组；标签栏 `+` 改为紧贴最后一个标签右侧并随增删/拖拽重排；`APP_VERSION=7.7.8`，CLI 重新生成 |
+| **v7.7.7**<br>（2026-12-20） | **Qt 自动画线补齐 + 热力图重写/多图表**：自动线完整日期索引+裁剪、语义分色/图例/避让/历史疏密/两段式+会话缓存；热力图 squarified treemap 修复重叠并支持下钻/等面积/图例；工具页新增涨跌分布/领涨领跌/行业排行/行业气泡/热力矩阵 + KPI 卡片；`APP_VERSION=7.7.7`，CLI 重新生成 |
 | **v7.7.6**<br>（2026-12-20） | **Qt 键盘精灵/标签补全**：全局按键搜索股票（代码前缀/名称子串、↑↓/Enter/Esc/点击、子控件浮层不抢焦点）；图表标签显示「布局名 · 代码 名称」并随加载/分析刷新；移除吞键的全局 Esc/Del QShortcut；`APP_VERSION=7.7.6`，CLI 重新生成 |
 | **v7.7.5**<br>（2026-12-20） | **Qt 画线对齐 Tk**：方框工具/Ctrl+左键真正画 rect（半透明预览），右键拖拽直线、右键单击菜单；Esc 退出所有工具、Delete 撤销、方向键平移/缩放；铅笔右键完整画线菜单；主图菜单补折叠副图；加密/期货分钟图可画线；`APP_VERSION=7.7.5`，CLI 重新生成 |
 | **v7.7.4**<br>（2026-12-20） | **Qt 字号再收紧 + 图表信息补齐 + dock 强制 Qt**：全局 8pt/自选 7pt/日志 8pt/图表坐标 7pt + 紧凑 padding；主图 MA/BOLL 图例 + T+5 + C:现价，量图 VOL(手)+5日均量折线，指标副图真正绘制并带 DIF/DEA/MACD 多空图例；信息行量比格式化、进度不截断；桌面 `.desktop` Exec 显式 `--renderer=pyside6`；`APP_VERSION=7.7.4`，CLI 重新生成 |

@@ -78,16 +78,20 @@ def pack_research(tag="v6.1", out=None, include_legacy=False):
     """把 research/ 产物打成 dist/research_<tag>.zip，返回路径。"""
     out = out or os.path.join(DIST, f"research_{tag}.zip")
     os.makedirs(os.path.dirname(out), exist_ok=True)
-    skip_dirs = () if include_legacy else ("legacy",)
+    skip_dirs = ("legacy",) if not include_legacy else ()
     n = 0
     t0 = time.time()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for root, dirs, files in os.walk(os.path.join(HERE, "research")):
             rel_root = os.path.relpath(root, HERE)
-            if skip_dirs and rel_root.split(os.sep)[0] in skip_dirs:
+            parts = rel_root.replace(os.sep, "/").split("/")
+            # 排除 research/legacy/、research/factor_lab/ 与 research/ablation_v*/
+            # （后者在 .gitignore 中标注为「可重跑、不入库」的中间产物）
+            if any(seg in skip_dirs for seg in parts):
                 dirs[:] = []
                 continue
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            dirs[:] = [d for d in dirs
+                       if d not in skip_dirs and not d.startswith("ablation_v")]
             for f in files:
                 if f.endswith((".pkl", ".npz", ".bak")):
                     continue

@@ -27,15 +27,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(HERE, "dist")
 DB = os.path.join(HERE, "stock_cache.db")
 FILES = [
-    "stock_gui.py", "stock_predict.py", "auto_lines.py", "ablation_quant.py",
-    "stock_store.py", "stock_qt.py", "tools/migrate_bars.py",
+    "stock_gui.py", "stock_predict.py", "stock_launcher.py", "auto_lines.py",
+    "ablation_quant.py", "stock_store.py", "stock_qt.py",
+    "tools/migrate_bars.py",
     "README.md", "LICENSE", "PLUGIN_API.md", "requirements-client.txt",
+    "CHANGELOG.md",
 ]
 PLUGIN_DIR = "plugins"
-PLUGIN_FILES = ["__init__.py", "api.py", "base.py", "trade_log.py"]
+PLUGIN_FILES = ["__init__.py", "api.py", "base.py", "trade_log.py",
+                "paper_trading.py", "price_alert.py", "position_calc.py",
+                "market_clock.py"]
 # sm701 外接算法适配层（v7.3.0；数据/模型不入包——客户端自备桌面 sm701 目录）
 EXT_DIR = "external"
-EXT_FILES = ["__init__.py", "sm701_ext.py"]
+EXT_FILES = ["__init__.py", "sm701_ext.py", "sm701_cloud.py",
+             "sm701_quality.py"]
 # 关于页品牌图（v7.5.2；仅外接模型存在时显示，不是模型/数据）
 ASSET_DIR = "assets"
 ASSET_FILES = ["smlogo.png"]

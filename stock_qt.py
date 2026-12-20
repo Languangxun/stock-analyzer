@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""PySide6 完整渲染模式（v7.7.6，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
+"""PySide6 完整渲染模式（v7.8.0，可选渲染，可替代 Tkinter；原 Tk 模式保留兼容）。
 
-启动入口：stock_gui.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
-在 PySide6 与 Tkinter 兼容模式间切换；未安装 PySide6 时尝试 PyQt6（同 API），
-都不可用或启动异常自动回退 Tkinter。
+启动入口：stock_launcher.py 按 --renderer / STOCK_RENDERER / ini [ui] renderer
+路由到 Qt（本模块）或 Tkinter（stock_gui.run_tk）；未安装 PySide6 时尝试
+PyQt6（同 API），都不可用或启动异常自动回退 Tkinter。
 
 设计：
 - 唯一算法源仍是 stock_gui.py（analyze / slice_view / 消融 / 数据源 / 工具）。
@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import configparser
 import html as _html
+import json
+import math
 import os
 import sys
 import tempfile
@@ -245,6 +247,146 @@ def _mix(c1, c2, t):
     return QtGui.QColor(int(a.red() + (b.red() - a.red()) * t),
                         int(a.green() + (b.green() - a.green()) * t),
                         int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+def _lum(c):
+    col = QtGui.QColor(c)
+    return (0.299 * col.red() + 0.587 * col.green()
+            + 0.114 * col.blue()) / 255.0
+
+
+def _contrast_text(bg):
+    return "#0b1220" if _lum(bg) > 0.58 else "#ffffff"
+
+
+def _heat_color(chg, period="day"):
+    """涨跌幅 → (QColor 填充, 对比文字色)，红涨绿跌，随 Qt 主题。"""
+    try:
+        x = float(chg or 0.0)
+    except (TypeError, ValueError):
+        x = 0.0
+    light = _lum(C_BG) > 0.5
+    neutral = _mix(C_PANEL, "#ffffff" if light else "#000000", 0.06)
+    cap = {"day": 10.0, "5d": 18.0, "20d": 35.0}.get(period, 10.0)
+    t = (min(abs(x), cap) / cap) ** 0.72
+    base = C_UP if x >= 0 else C_DOWN
+    fill = _mix(neutral, base, 0.14 + 0.86 * t)
+    return fill, _contrast_text(fill.name())
+
+
+def _breadth_color(b):
+    """上涨占比 0~100 → 热力色（50 为中性）。"""
+    try:
+        v = float(b or 0.0)
+    except (TypeError, ValueError):
+        v = 0.0
+    light = _lum(C_BG) > 0.5
+    neutral = _mix(C_PANEL, "#ffffff" if light else "#000000", 0.06)
+    t = (min(abs(v - 50.0), 50.0) / 50.0) ** 0.72
+    base = C_UP if v >= 50.0 else C_DOWN
+    fill = _mix(neutral, base, 0.14 + 0.86 * t)
+    return fill, _contrast_text(fill.name())
+
+
+def _fmt_big(v, sign=False):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    if x >= 1e12:
+        return f"{x / 1e12:.2f}万亿"
+    if x >= 1e8:
+        s = f"{x / 1e8:.2f}亿"
+        return ("+" + s) if sign and x > 0 else s
+    if x >= 1e4:
+        s = f"{x / 1e4:.1f}万"
+        return ("+" + s) if sign and x > 0 else s
+    s = f"{x:.0f}"
+    return ("+" + s) if sign and x > 0 else s
+
+
+def _squarify(nodes, x, y, w, h):
+    """Squarified treemap 布局（与 Tk 版 `_squarify` 同口径）。"""
+    items = []
+    for k, v in (nodes or []):
+        try:
+            vv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if vv > 0:
+            items.append((k, vv))
+    if not items or w <= 0 or h <= 0:
+        return []
+    items.sort(key=lambda kv: -kv[1])
+    total = sum(v for _, v in items)
+    scale = (w * h) / total
+    vals = [(k, v * scale) for k, v in items]
+    out = []
+    x0, y0, w0, h0 = float(x), float(y), float(w), float(h)
+    i, n = 0, len(vals)
+
+    def worst(row, side):
+        s = sum(v for _, v in row)
+        if s <= 0 or side <= 0:
+            return float("inf")
+        mx = max(v for _, v in row)
+        mn = min(v for _, v in row)
+        return max((side * side * mx) / (s * s),
+                   (s * s) / (side * side * mn))
+
+    while i < n and w0 > 0.01 and h0 > 0.01:
+        side = min(w0, h0)
+        row = [vals[i]]
+        i += 1
+        while i < n:
+            trial = row + [vals[i]]
+            if worst(trial, side) <= worst(row, side):
+                row = trial
+                i += 1
+            else:
+                break
+        s = sum(v for _, v in row)
+        if s <= 0:
+            break
+        if w0 >= h0:
+            rw = min(w0, s / h0) if h0 > 0 else 0.0
+            yy = y0
+            for k, v in row:
+                hh = (v / rw) if rw > 0 else 0.0
+                out.append((k, x0, yy, rw, hh))
+                yy += hh
+            x0 += rw
+            w0 -= rw
+        else:
+            rh = min(h0, s / w0) if w0 > 0 else 0.0
+            xx = x0
+            for k, v in row:
+                ww = (v / rh) if rh > 0 else 0.0
+                out.append((k, xx, y0, ww, rh))
+                xx += ww
+            y0 += rh
+            h0 -= rh
+    return out
+
+
+def _heat_stock_text(st):
+    to = st.get("turnover")
+    txt = (f"{st.get('name') or st.get('code')}({st.get('code')})  "
+           f"{float(st.get('chg') or 0):+.2f}%  价 "
+           f"{float(st.get('price') or 0):.2f}  市值 "
+           f"{_fmt_big(st.get('mktcap'))}  行业 "
+           f"{st.get('industry') or st.get('sector') or ''}")
+    if to is not None:
+        txt += f"  成交额 {_fmt_big(to)}"
+    return txt
+
+
+def _heat_sector_text(sec):
+    return (f"行业 {sec.get('name')} · {sec.get('count', 0)}只 · 等权 "
+            f"{float(sec.get('chg_eq') or 0):+.2f}% / 市值加权 "
+            f"{float(sec.get('chg_cap') or 0):+.2f}% · 涨{sec.get('up', 0)}"
+            f"/跌{sec.get('down', 0)} · 总市值 "
+            f"{_fmt_big(sec.get('mktcap'))} · 单击下钻")
 
 
 def _about_info_html():
@@ -1721,90 +1863,464 @@ if QT_AVAILABLE:
                 lx += p.fontMetrics().horizontalAdvance(txt)
 
         def _paint_drawings(self, p, v, n_slots, xs, ymap, lo, hi):
-            dates = v.get("dates") or []
-            didx = {}
-            for k, d in enumerate(dates):
-                if d and d not in didx:
-                    didx[d] = k
+            """用户 / AI / 自动画线统一绘制（v7.7.7）。
 
-            def _x(d, price, is_minute_date=False):
+            v7.7.7 修复 Qt 自动画线“不完全”：
+              ① 日期索引改用完整 disp_rows - view.off（此前只用可见
+                 slice 的 dates，导致锚点落在可视窗口外的趋势线/通道/
+                 箱体整条被丢弃）；负/超界索引经 Liang-Barsky 裁剪后
+                 仍能正确画进主图；
+              ② 对齐 Tk 的自动线语义分色（支撑跌色/压力涨色/趋势金/
+                 通道紫/区间蓝/破位金）、最近支撑压力加粗、左上角图例、
+                 区间淡填充、破位 note 引线、标签防重叠底框；
+              ③ 历史疏密过滤（近 45 根外只留箱体与大趋势线）、趋势
+                 线 extend 延伸到右边界、虚线/幽灵线样式与 Tk 一致；
+              ④ 所有元素裁剪在主图价格区，不再越界污染量图/指标区。
+            """
+            res = self.res or {}
+            g = self._geom or {}
+            if not g:
+                return
+            W, H = g["w"], g["h"]
+            L, R, T, B = g["L"], g["R"], g["T"], g["B"]
+            ph = g["price_h"]
+            xmin, xmax = float(L), float(W - R)
+            ymin, ymax = float(T), float(T + ph)
+            if xmax <= xmin or ymax <= ymin:
+                return
+
+            # 日期 → 相对当前视野的槽位索引（完整 disp_rows，含视窗外锚点）
+            didx = {}
+            disp = res.get("disp_rows") or []
+            off = int(v.get("off") or 0)
+            if disp:
+                for i, row in enumerate(disp):
+                    d = (row or {}).get("date")
+                    if d and d not in didx:
+                        didx[d] = i - off
+            else:
+                for k, d in enumerate(v.get("dates") or []):
+                    if d and d not in didx:
+                        didx[d] = k
+
+            def _xy(d, price):
                 i = didx.get(str(d))
                 if i is None:
                     return None, None
-                return xs(i), ymap(price)
+                try:
+                    return xs(i), ymap(float(price))
+                except Exception:
+                    return None, None
 
-            def draw_item(it, color, width=1.2):
-                if not isinstance(it, dict):
-                    return
-                kind = it.get("kind")
-                a = it.get("a") or {}
-                b = it.get("b") or {}
+            def _clip(x1, y1, x2, y2):
+                """Liang-Barsky 裁剪到主图价格区。"""
+                dx, dy = x2 - x1, y2 - y1
+                u1, u2 = 0.0, 1.0
+                for pp, qq in ((-dx, x1 - xmin), (dx, xmax - x1),
+                               (-dy, y1 - ymin), (dy, ymax - y1)):
+                    if pp == 0:
+                        if qq < 0:
+                            return None
+                        continue
+                    r = qq / pp
+                    if pp < 0:
+                        if r > u2:
+                            return None
+                        if r > u1:
+                            u1 = r
+                    else:
+                        if r < u1:
+                            return None
+                        if r < u2:
+                            u2 = r
+                if u1 > u2:
+                    return None
+                return (x1 + u1 * dx, y1 + u1 * dy,
+                        x1 + u2 * dx, y1 + u2 * dy)
+
+            # ---- 标签避让：深色底框 + 同色描边，不叠字不出界 ----
+            placed = []
+
+            def _free(box):
+                for q in placed:
+                    if (box.left() < q.right() and box.right() > q.left()
+                            and box.top() < q.bottom()
+                            and box.bottom() > q.top()):
+                        return False
+                return True
+
+            def _label(txt, col, x, y, anchor="w", bold=False, alt_x=None,
+                       text_color=None, shifts=None, size=8):
+                txt = str(txt)
+                f = self._font(size, bold=bold, family=self._ui_font_family)
+                p.setFont(f)
+                tw = p.fontMetrics().horizontalAdvance(txt)
+                if tw <= 0:
+                    return None
+                anchors = [(x, anchor)]
+                if alt_x is not None:
+                    anchors.append((alt_x, "w" if anchor == "e" else "e"))
+                for dy in (shifts or (0, -17, 17, -34, 34, -51, 51, -68, 68)):
+                    for ax, aa in anchors:
+                        yy = y + dy
+                        if yy - 9 < ymin + 1 or yy + 9 > ymax - 1:
+                            continue
+                        if aa == "e":
+                            xx = max(xmin + tw + 6, min(ax, xmax - 3))
+                            box = QtCore.QRectF(xx - tw - 5, yy - 9,
+                                                tw + 7, 18)
+                        else:
+                            xx = max(xmin + 2, min(ax, xmax - tw - 6))
+                            box = QtCore.QRectF(xx - 2, yy - 9,
+                                                tw + 7, 18)
+                        if not _free(box):
+                            continue
+                        placed.append(box)
+                        p.setPen(QtGui.QPen(QtGui.QColor(col), 1))
+                        p.setBrush(QtGui.QColor(C_PANEL))
+                        p.drawRect(box)
+                        p.setPen(QtGui.QColor(text_color or col))
+                        p.drawText(box, QtCore.Qt.AlignmentFlag.AlignCenter,
+                                   txt)
+                        return box
+                return None
+
+            p.save()
+            p.setClipRect(QtCore.QRectF(xmin, ymin, xmax - xmin,
+                                        ymax - ymin))
+
+            def _draw_rect_item(it, color, alpha=28, dash=True):
+                a, b = it.get("a") or {}, it.get("b") or {}
                 try:
                     pa, pb = float(a.get("price")), float(b.get("price"))
                 except Exception:
-                    return
-                xa, ya = _x(a.get("date"), pa)
-                xb, yb = _x(b.get("date"), pb)
+                    return None
+                xa, ya = _xy(a.get("date"), pa)
+                xb, yb = _xy(b.get("date"), pb)
                 if xa is None or xb is None:
-                    return
-                pen = QtGui.QPen(QtGui.QColor(color), width)
-                pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                    return None
+                x0, x1 = sorted((xa, xb))
+                y0, y1 = sorted((ya, yb))
+                x0, x1 = max(x0, xmin), min(x1, xmax)
+                y0, y1 = max(y0, ymin), min(y1, ymax)
+                if x1 - x0 < 1 or y1 - y0 < 1:
+                    return None
+                fill = QtGui.QColor(color)
+                fill.setAlpha(alpha)
+                p.fillRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0), fill)
+                pen = QtGui.QPen(QtGui.QColor(color), 1.2)
+                if dash:
+                    pen.setStyle(QtCore.Qt.PenStyle.DashLine)
                 p.setPen(pen)
-                if kind == "rect":
-                    x0, x1 = sorted((xa, xb))
-                    y0, y1 = sorted((ya, yb))
-                    p.setBrush(QtGui.QColor(color).lighter(150))
-                    p.setOpacity(0.10)
-                    p.drawRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
-                    p.setOpacity(1.0)
-                    p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                else:
-                    p.drawLine(QtCore.QPointF(xa, ya),
-                               QtCore.QPointF(xb, yb))
-                lab = it.get("label")
-                if lab:
-                    p.drawText(QtCore.QPointF(xa + 4, ya - 4), str(lab)[:16])
+                p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                p.drawRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
+                return (x0, y0, x1, y1)
 
+            def _draw_seg_item(it, color, width=1.2, default_dash=True,
+                               extend=False):
+                a, b = it.get("a") or {}, it.get("b") or {}
+                try:
+                    pa, pb = float(a.get("price")), float(b.get("price"))
+                except Exception:
+                    return None
+                xa, ya = _xy(a.get("date"), pa)
+                xb, yb = _xy(b.get("date"), pb)
+                if xa is None or xb is None:
+                    return None
+                if extend and xb != xa:
+                    t = (xmax - xa) / (xb - xa)
+                    xb, yb = xmax, ya + t * (yb - ya)
+                seg = _clip(xa, ya, xb, yb)
+                if not seg:
+                    return None
+                pen = QtGui.QPen(QtGui.QColor(color), width)
+                if it.get("dash", default_dash):
+                    pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.drawLine(QtCore.QPointF(seg[0], seg[1]),
+                           QtCore.QPointF(seg[2], seg[3]))
+                return seg
+
+            # ---- 用户手动画线（青色，方框/直线 + 端点圆点 + 价格标签）----
             for it in (self.user_lines or []):
-                draw_item(it, C_DRAW, 1.4)
-            ai = (self.res.get("ai_lines") or {}) if self.res else {}
+                if not isinstance(it, dict):
+                    continue
+                kind = it.get("kind")
+                a, b = it.get("a") or {}, it.get("b") or {}
+                try:
+                    pa, pb = float(a.get("price")), float(b.get("price"))
+                except Exception:
+                    continue
+                xa, ya = _xy(a.get("date"), pa)
+                xb, yb = _xy(b.get("date"), pb)
+                if xa is None or xb is None:
+                    continue
+                if kind == "rect":
+                    box = _draw_rect_item(it, C_DRAW, alpha=26)
+                    if box:
+                        _label(f"{min(pa, pb):.2f}~{max(pa, pb):.2f}",
+                               C_DRAW, box[0] + 4, box[1] + 9,
+                               anchor="w", shifts=(0, 17, -17))
+                else:
+                    seg = _draw_seg_item(it, C_DRAW, width=1.6,
+                                         default_dash=False)
+                    if not seg:
+                        continue
+                    p.setBrush(QtGui.QColor(C_DRAW))
+                    p.setPen(QtCore.Qt.PenStyle.NoPen)
+                    for px, py in ((xa, ya), (xb, yb)):
+                        if (xmin - 1 <= px <= xmax + 1
+                                and ymin - 1 <= py <= ymax + 1):
+                            p.drawEllipse(QtCore.QPointF(px, py), 2.4, 2.4)
+                    p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                    lx, ly, lp = ((xb, yb, pb) if xb >= xa
+                                  else (xa, ya, pa))
+                    if lx + 48 <= xmax:
+                        _label(f"{lp:.2f}", C_DRAW, lx + 6, ly - 9,
+                               anchor="w", bold=True)
+                    else:
+                        _label(f"{lp:.2f}", C_DRAW, lx - 6, ly - 9,
+                               anchor="e", bold=True)
+
+            # ---- AI 画线（金色价位 / 趋势，强调色区间）----
+            ai = res.get("ai_lines") or {}
             if self.show_ai_lines and ai:
                 for lv in ai.get("levels") or []:
                     try:
-                        pp = float(lv.get("price") or lv)
-                        yy = ymap(pp)
-                        p.setPen(QtGui.QPen(QtGui.QColor(C_GOLD), 1,
-                                            QtCore.Qt.PenStyle.DashLine))
-                        p.drawLine(int(self._geom["L"]), int(yy),
-                                   int(self._geom["w"] - self._geom["R"]),
-                                   int(yy))
-                        if lv.get("label"):
-                            p.drawText(QtCore.QPointF(
-                                self._geom["L"] + 4, yy - 3),
-                                str(lv.get("label"))[:12])
+                        pp = float(lv.get("price") if isinstance(lv, dict)
+                                   else lv)
                     except Exception:
                         continue
+                    yy = ymap(pp)
+                    if not (ymin <= yy <= ymax):
+                        continue
+                    p.setPen(QtGui.QPen(QtGui.QColor(C_GOLD), 1,
+                                        QtCore.Qt.PenStyle.DashLine))
+                    p.drawLine(QtCore.QPointF(xmin, yy),
+                               QtCore.QPointF(xmax, yy))
+                    if isinstance(lv, dict) and lv.get("label"):
+                        _label("AI·" + str(lv.get("label"))[:12], C_GOLD,
+                               xmin + 4, yy - 9, shifts=(0, -17, 17))
                 for seg in ai.get("segs") or []:
-                    draw_item(seg, C_GOLD, 1.2)
+                    _draw_seg_item(seg, C_GOLD, width=1.2,
+                                   extend=bool(seg.get("extend")))
                 for zn in ai.get("zones") or []:
-                    draw_item(zn, C_ACCENT, 1.0)
-            auto = (self.res.get("auto_lines") or {}) if self.res else {}
+                    _draw_rect_item(zn, C_ACCENT, alpha=24)
+
+            # ---- 自动画线（对齐 Tk `_draw_auto_lines`）----
+            auto = res.get("auto_lines") or {}
             if self.show_auto_lines and auto:
-                for lv in auto.get("lines") or []:
-                    try:
-                        pp = float(lv.get("price") or lv)
-                        yy = ymap(pp)
-                        p.setPen(QtGui.QPen(QtGui.QColor(C_ORANGE), 1,
-                                            QtCore.Qt.PenStyle.DashDotLine))
-                        p.drawLine(int(self._geom["L"]), int(yy),
-                                   int(self._geom["w"] - self._geom["R"]),
-                                   int(yy))
-                    except Exception:
+                col_zone = C_BLUE
+                col_trend = C_GOLD
+                col_channel = C_PURPLE
+                col_warn = C_GOLD
+                try:
+                    close = float((auto.get("meta") or {}).get("close"))
+                except (TypeError, ValueError):
+                    close = None
+                levels = auto.get("lines") or []
+                segs_all = auto.get("segs") or []
+                zones = auto.get("zones") or []
+                notes = auto.get("notes") or []
+                vis_max = int(v.get("n_real") or n_slots) - 1
+                recent_from = vis_max - 44
+
+                def _seg_vis(s):
+                    a, b = (s or {}).get("a") or {}, (s or {}).get("b") or {}
+                    ia = didx.get(a.get("date"))
+                    ib = didx.get(b.get("date"))
+                    if ia is None or ib is None:
+                        return None
+                    return (ia, ib) if ia <= ib else (ib, ia)
+
+                def _seg_recent(s):
+                    vv = _seg_vis(s)
+                    if vv is None:
+                        return False
+                    kind = (s or {}).get("kind") or "trend"
+                    lo_i, hi_i = vv
+                    if kind == "trend":
+                        return hi_i - lo_i >= 40 or lo_i >= recent_from
+                    if kind == "channel":
+                        return lo_i >= recent_from
+                    return hi_i >= recent_from
+
+                has_sup = any((lv or {}).get("kind") == "support"
+                              for lv in levels)
+                has_res = any((lv or {}).get("kind") == "resistance"
+                              for lv in levels)
+                has_trend = any((s or {}).get("kind") == "trend"
+                                and _seg_recent(s) for s in segs_all)
+                has_channel = any((s or {}).get("kind") == "channel"
+                                  and _seg_recent(s) for s in segs_all)
+                legend = []
+                if has_sup:
+                    legend.append(("支撑", C_DOWN))
+                if has_res:
+                    legend.append(("压力", C_UP))
+                if has_trend:
+                    legend.append(("趋势", col_trend))
+                if has_channel:
+                    legend.append(("通道", col_channel))
+                if zones:
+                    legend.append(("区间", col_zone))
+
+                # 左上角图例（先占位，避免标签压上去）
+                if legend:
+                    t5_on = bool(res.get("t5_pred")
+                                 and v.get("at_latest", True))
+                    ly = ymin + (27 if t5_on else 12)
+                    lx = xmin + 2
+                    f_leg = self._font(8, family=self._ui_font_family)
+                    p.setFont(f_leg)
+                    fm = p.fontMetrics()
+                    lw = fm.horizontalAdvance("自动线")
+                    for name, _c in legend:
+                        lw += 12 + fm.horizontalAdvance(name) + 6
+                    if ly + 9 < ymax - 1 and lw + 8 < xmax - xmin:
+                        placed.append(QtCore.QRectF(
+                            lx - 2, ly - 9,
+                            min(lx + lw, xmax) - (lx - 2), 18))
+                        p.setPen(QtGui.QColor(C_TITLE))
+                        p.drawText(QtCore.QPointF(lx, ly + 4), "自动线")
+                        cx = lx + fm.horizontalAdvance("自动线") + 7
+                        for name, _c in legend:
+                            p.setPen(QtGui.QPen(QtGui.QColor(_c), 2))
+                            p.drawLine(QtCore.QPointF(cx, ly),
+                                       QtCore.QPointF(cx + 8, ly))
+                            cx += 10
+                            p.setPen(QtGui.QColor(_c))
+                            p.drawText(QtCore.QPointF(cx, ly + 4), name)
+                            cx += fm.horizontalAdvance(name) + 6
+
+                # 先画全部几何（区间/水平位/趋势通道），最后统一放标签，
+                # 避免后画的趋势线压住先画的水平位标签（v7.7.7）。
+                zone_labels = []
+                for z in zones[:12]:
+                    box = _draw_rect_item(z, col_zone, alpha=24)
+                    if not box:
                         continue
-                for seg in auto.get("segs") or []:
-                    draw_item(seg, C_ORANGE, 1.0)
-                for zn in auto.get("zones") or []:
-                    draw_item(zn, C_BLUE, 1.0)
+                    zone_labels.append(
+                        (f"自动·{z.get('label') or '区间'}", col_zone,
+                         box[0] + 5, box[1] + 9))
+
+                # 水平位：支撑绿 / 压力红；最近两条加粗
+                lvls = []
+                for lv in levels[:8]:
+                    try:
+                        pv = float(lv.get("price"))
+                    except (TypeError, ValueError):
+                        continue
+                    side = lv.get("kind")
+                    if side not in ("support", "resistance"):
+                        side = "resistance"
+                    lab = str(lv.get("label")
+                              or ("支撑" if side == "support" else "压力"))
+                    lvls.append((side, pv, lab))
+                near = {}
+                if close and close > 0:
+                    for side in ("support", "resistance"):
+                        arr = [pp for s, pp, _ in lvls if s == side]
+                        if arr:
+                            near[side] = min(arr,
+                                             key=lambda pp: abs(pp - close))
+                level_labels = []
+                for side, pv, lab in lvls:
+                    yy = ymap(pv)
+                    if not (ymin <= yy <= ymax):
+                        continue
+                    col = C_DOWN if side == "support" else C_UP
+                    strong = (side in near
+                              and abs(pv - near[side]) <= 1e-6)
+                    pen = QtGui.QPen(QtGui.QColor(col),
+                                     2 if strong else 1)
+                    pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                    p.setPen(pen)
+                    p.drawLine(QtCore.QPointF(xmin, yy),
+                               QtCore.QPointF(xmax, yy))
+                    level_labels.append(
+                        (f"自动·{lab} {pv:.2f}", col, yy, strong))
+
+                # 趋势 / 通道 / 破位幽灵线
+                seg_labels = []
+                for sg_ in segs_all[:8]:
+                    try:
+                        a, b = sg_.get("a") or {}, sg_.get("b") or {}
+                        ia = didx.get(a.get("date"))
+                        ib = didx.get(b.get("date"))
+                        if ia is None or ib is None:
+                            continue
+                        x1, y1 = xs(ia), ymap(float(a["price"]))
+                        x2, y2 = xs(ib), ymap(float(b["price"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    kind = sg_.get("kind") or "trend"
+                    col = {"trend": col_trend, "channel": col_channel,
+                           "support": C_DOWN, "resistance": C_UP}.get(
+                               kind, col_trend)
+                    ghost = str(sg_.get("label") or "").startswith("破位")
+                    if not _seg_recent(sg_):
+                        continue
+                    if sg_.get("extend") and x2 != x1:
+                        t = (xmax - x1) / (x2 - x1)
+                        x2, y2 = xmax, y1 + t * (y2 - y1)
+                    seg = _clip(x1, y1, x2, y2)
+                    if not seg:
+                        continue
+                    pen = QtGui.QPen(QtGui.QColor(col),
+                                     2 if kind == "trend" else 1)
+                    if sg_.get("dash") or ghost or kind == "channel":
+                        pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                    p.setPen(pen)
+                    p.drawLine(QtCore.QPointF(seg[0], seg[1]),
+                               QtCore.QPointF(seg[2], seg[3]))
+                    lab = sg_.get("label")
+                    if lab and not ghost:
+                        seg_labels.append((f"自动·{lab}", col, seg, kind))
+
+                # 破位 / 文字标注（优先占位，虚线引线；同文去重）
+                seen_notes = set()
+                for nt in notes[:6]:
+                    try:
+                        i = didx.get(nt.get("date"))
+                        if i is None or i < recent_from:
+                            continue
+                        x, y = xs(i), ymap(float(nt["price"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    ntxt = str(nt.get("text") or "")
+                    if ntxt in seen_notes:
+                        continue
+                    seen_notes.add(ntxt)
+                    box = _label(f"自动·{ntxt}", col_warn,
+                                 x + 8, y - 12, bold=True,
+                                 text_color=C_TITLE,
+                                 shifts=(0, -17, 17, -34, 34, -51, 51))
+                    if box:
+                        tx = (box.left() if box.left() > x
+                              else box.right())
+                        ty = (box.top() + box.bottom()) / 2.0
+                        pen = QtGui.QPen(QtGui.QColor(col_warn), 1)
+                        pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+                        p.setPen(pen)
+                        p.drawLine(QtCore.QPointF(x, y),
+                                   QtCore.QPointF(tx, ty))
+
+                # 标签统一画在线条之上：水平位 > 区间 > 趋势/通道
+                for txt, col, yy, strong in level_labels:
+                    _label(txt, col, xmax - 4, yy, anchor="e",
+                           bold=strong, alt_x=xmin + 4)
+                for txt, col, lx, ly in zone_labels:
+                    _label(txt, col, lx, ly, text_color=C_TITLE,
+                           shifts=(0, -17, 17))
+                for txt, col, seg, kind in seg_labels:
+                    mx = (seg[0] + seg[2]) / 2.0
+                    my = (seg[1] + seg[3]) / 2.0
+                    _label(txt, col, mx + 4, my - 10,
+                           bold=(kind == "trend"),
+                           shifts=(0, -17, 17, -34, 34))
+
+            p.restore()
 
         def _paint_preview(self, p, d):
             a, b = d["a"], d["b"]
@@ -1891,6 +2407,10 @@ if QT_AVAILABLE:
                 return
             self.code = full
             self.ent.setText(full)
+            try:
+                self.main._session_save_later()
+            except Exception:
+                pass
             self.gen += 1
             gen = self.gen
             self.name_lbl.setText("加载中...")
@@ -1902,6 +2422,14 @@ if QT_AVAILABLE:
 
         def on_res(self, res):
             self.res = res
+            # v7.7.7：恢复会话内自动画线缓存（切股/重新分析不再丢图层）
+            try:
+                cached = (getattr(self.main, "_auto_lines", {}) or {}).get(
+                    res.get("full_code") or "")
+                if cached:
+                    res["auto_lines"] = cached
+            except Exception:
+                pass
             q = res.get("quote") or {}
             self.name_lbl.setText(
                 f"{q.get('name') or ''} {res.get('full_code') or ''}"
@@ -3222,138 +3750,1116 @@ if QT_AVAILABLE:
 
 
     class HeatmapCanvas(QtWidgets.QWidget):
+        """Squarified treemap 热力图（v7.7.7 重写）。
+
+        修复旧版水平带布局重叠：行业外层矩形按总市值 squarify 铺满，
+        行业标题条占独立高度、个股在剩余区域内二次 squarify，所有
+        文字在各自矩形内裁剪绘制；支持单击行业下钻 / 返回、等面积
+        （个股等权）模式、悬停高亮与底部发散色标图例。"""
         hoverCode = Signal(str)
         openCode = Signal(str)
+        focusChanged = Signal(str)
+
+        def __init__(self, parent=None, compact=False):
+            super().__init__(parent)
+            self.compact = bool(compact)
+            self.data = None
+            self.focus = None
+            self.equal_area = False
+            self.rects = []          # [(QRectF, meta)]
+            self._hover = None
+            self.setMouseTracking(True)
+            if self.compact:
+                self.setMinimumSize(280, 200)
+            else:
+                self.setMinimumSize(480, 320)
+
+        def set_data(self, data):
+            self.data = data
+            names = {g.get("name") for g in (data or {}).get("sectors") or []}
+            if self.focus and self.focus not in names:
+                self.focus = None
+            self._hover = None
+            self.update()
+
+        def set_focus(self, name):
+            name = name or None
+            if name == self.focus:
+                return
+            self.focus = name
+            self._hover = None
+            self.focusChanged.emit(name or "")
+            self.update()
+
+        def set_equal_area(self, val):
+            self.equal_area = bool(val)
+            self._hover = None
+            self.update()
+
+        @staticmethod
+        def _font(size, bold=False, mono=False):
+            fam = _MONO_FONT_FAMILY if mono else _UI_FONT_FAMILY
+            f = QtGui.QFont(fam, int(size))
+            if bold:
+                f.setBold(True)
+            return f
+
+        def _msg(self, p, text):
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(9))
+            p.drawText(self.rect(),
+                       QtCore.Qt.AlignmentFlag.AlignCenter
+                       | QtCore.Qt.TextFlag.TextWordWrap, text)
+
+        def _draw_legend(self, p, W, y0, period):
+            cap = {"day": 10.0, "5d": 18.0, "20d": 35.0}.get(period, 10.0)
+            f = self._font(7 if self.compact else 8)
+            p.setFont(f)
+            fm = p.fontMetrics()
+            hint = ("红涨绿跌 · 面积=市值 · 单击行业下钻 · 双击个股"
+                    if self.compact else
+                    "红涨绿跌 · 面积=市值 · 单击行业下钻 · 双击个股分析")
+            grad_w = min(190.0, max(80.0, W * 0.26))
+            x1 = W - 38.0
+            x0 = x1 - grad_w
+            hy = y0 + (10.0 if self.compact else 12.0)
+            p.setPen(QtGui.QColor(C_AXIS))
+            hint_w = max(0, int(x0 - 12))
+            if hint_w > 20:
+                p.drawText(
+                    QtCore.QRectF(6, y0, hint_w, 20),
+                    QtCore.Qt.AlignmentFlag.AlignLeft
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    fm.elidedText(hint, QtCore.Qt.TextElideMode.ElideRight,
+                                  hint_w))
+            n = 40
+            gh = 10.0 if self.compact else 14.0
+            for i in range(n):
+                chg = (i / (n - 1) * 2.0 - 1.0) * cap
+                col, _tc = _heat_color(chg, period)
+                p.fillRect(
+                    QtCore.QRectF(x0 + i * (x1 - x0) / n, hy - gh / 2,
+                                  (x1 - x0) / n + 0.7, gh), col)
+            p.setPen(QtGui.QColor(C_DOWN))
+            p.drawText(QtCore.QRectF(x0 - 34, y0, 32, 22),
+                       QtCore.Qt.AlignmentFlag.AlignRight
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       f"-{int(cap)}%")
+            p.setPen(QtGui.QColor(C_UP))
+            p.drawText(QtCore.QRectF(x1 + 2, y0, 34, 22),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       f"+{int(cap)}%")
+
+        def _draw_sector(self, p, sec, x, y, w, h, is_focus, period):
+            if w < 1 or h < 1:
+                return
+            try:
+                chg_cap = float(sec.get("chg_cap") or 0.0)
+            except (TypeError, ValueError):
+                chg_cap = 0.0
+            fill0, _t0 = _heat_color(chg_cap, period)
+            p.setPen(QtGui.QPen(QtGui.QColor(C_BG), 1.0))
+            p.setBrush(fill0)
+            p.drawRect(QtCore.QRectF(x, y, w, h))
+            smeta = {"kind": "sector", "name": sec.get("name"), "sec": sec}
+            self.rects.append((QtCore.QRectF(x, y, w, h), smeta))
+            hdr_h = 0.0
+            min_header = 24 if is_focus else 20
+            if w >= 42 and h >= min_header:
+                hdr_h = 15.0 if self.compact else 17.0
+                light = _lum(C_BG) > 0.5
+                fillh = _mix(fill0, "#ffffff" if light else "#000000", 0.22)
+                hr = QtCore.QRectF(x, y, w, hdr_h)
+                p.fillRect(hr, fillh)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_BG), 0.8))
+                p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                p.drawRect(hr)
+                p.save()
+                p.setClipRect(hr)
+                f = self._font(7 if self.compact else 8, bold=True)
+                p.setFont(f)
+                fm = p.fontMetrics()
+                label = f"{sec.get('name')} · {chg_cap:+.1f}%"
+                txt = fm.elidedText(
+                    label, QtCore.Qt.TextElideMode.ElideRight,
+                    max(0, int(w - 8)))
+                p.setPen(QtGui.QColor(_contrast_text(fillh.name())))
+                p.drawText(hr.adjusted(4, 0, -4, 0),
+                           QtCore.Qt.AlignmentFlag.AlignLeft
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter, txt)
+                p.restore()
+            if hdr_h <= 0 and w < 30:
+                return
+            ix = x + 1.0
+            iy = y + (hdr_h + 1.0 if hdr_h else 1.0)
+            iw = w - 2.0
+            ih = h - (hdr_h + 2.0 if hdr_h else 2.0)
+            if iw < 2 or ih < 2:
+                return
+            stocks = sec.get("items") or []
+            max_n = 25 if is_focus else (5 if self.compact else 10)
+            sel = stocks[:max_n]
+            if not sel:
+                return
+            if iw * ih < 40 and not is_focus:
+                return
+            nodes = []
+            for s in sel:
+                if self.equal_area:
+                    wgt = 1.0
+                else:
+                    try:
+                        wgt = float(s.get("mktcap") or 0.0)
+                    except (TypeError, ValueError):
+                        wgt = 0.0
+                nodes.append((s, max(wgt, 1.0)))
+            rects = _squarify(nodes, ix, iy, iw, ih)
+            for s, sx, sy, sw, sh in rects:
+                if sw < 1 or sh < 1:
+                    continue
+                try:
+                    chg = float(s.get("chg") or 0.0)
+                except (TypeError, ValueError):
+                    chg = 0.0
+                col, tcol = _heat_color(chg, period)
+                r = QtCore.QRectF(sx, sy, sw, sh)
+                p.fillRect(r, col)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_BG), 0.8))
+                p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                p.drawRect(r)
+                meta = {
+                    "kind": "stock", "code": s.get("code"),
+                    "name": s.get("name") or s.get("code"),
+                    "chg": chg, "price": float(s.get("price") or 0.0),
+                    "mktcap": float(s.get("mktcap") or 0.0),
+                    "turnover": s.get("turnover"),
+                    "industry": s.get("industry") or sec.get("name"),
+                    "sector": sec.get("name"), "stock": s,
+                }
+                self.rects.append((r, meta))
+                if sw >= 26 and sh >= 15:
+                    fsize = 7 if (self.compact or sw < 68) else 8
+                    nm = str(s.get("name") or s.get("code") or "")
+                    chgtxt = f"{chg:+.1f}%"
+                    p.save()
+                    p.setClipRect(r.adjusted(1, 1, -1, -1))
+                    if sh >= 32 and sw >= 44:
+                        f1 = self._font(fsize, bold=True)
+                        p.setFont(f1)
+                        fm1 = p.fontMetrics()
+                        nm_e = fm1.elidedText(
+                            nm, QtCore.Qt.TextElideMode.ElideRight,
+                            max(0, int(sw - 6)))
+                        p.setPen(QtGui.QColor(tcol))
+                        p.drawText(
+                            QtCore.QRectF(sx, sy + sh / 2 - 15, sw, 15),
+                            QtCore.Qt.AlignmentFlag.AlignCenter, nm_e)
+                        f2 = self._font(max(7, fsize - 1), bold=True,
+                                        mono=True)
+                        p.setFont(f2)
+                        fm2 = p.fontMetrics()
+                        chg_e = fm2.elidedText(
+                            chgtxt, QtCore.Qt.TextElideMode.ElideRight,
+                            max(0, int(sw - 6)))
+                        p.drawText(
+                            QtCore.QRectF(sx, sy + sh / 2 + 1, sw, 15),
+                            QtCore.Qt.AlignmentFlag.AlignCenter, chg_e)
+                    elif sw >= 70 and sh >= 18:
+                        f1 = self._font(fsize, bold=True)
+                        p.setFont(f1)
+                        fm1 = p.fontMetrics()
+                        one = nm + " " + chgtxt
+                        if fm1.horizontalAdvance(one) > sw - 4:
+                            one = nm
+                        p.setPen(QtGui.QColor(tcol))
+                        p.drawText(
+                            r,
+                            QtCore.Qt.AlignmentFlag.AlignCenter,
+                            fm1.elidedText(
+                                one, QtCore.Qt.TextElideMode.ElideRight,
+                                max(0, int(sw - 6))))
+                    else:
+                        f1 = self._font(fsize)
+                        p.setFont(f1)
+                        fm1 = p.fontMetrics()
+                        p.setPen(QtGui.QColor(tcol))
+                        p.drawText(
+                            r, QtCore.Qt.AlignmentFlag.AlignCenter,
+                            fm1.elidedText(
+                                nm, QtCore.Qt.TextElideMode.ElideRight,
+                                max(0, int(sw - 6))))
+                    p.restore()
+
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+            p.fillRect(self.rect(), QtGui.QColor(C_BG))
+            W, H = self.width(), self.height()
+            self.rects = []
+            if not self.data:
+                self._msg(p, "点击「刷新」加载热力图（当日需 Fuyao Key；"
+                             "5/20日走本地日K）")
+                p.end()
+                return
+            sectors = self.data.get("sectors") or []
+            if not sectors:
+                self._msg(p, "无数据")
+                p.end()
+                return
+            period = self.data.get("period") or "day"
+            leg_h = 18.0 if self.compact else 22.0
+            chart_h = max(40.0, H - leg_h)
+            pad = 1.5 if self.compact else 3.0
+            focus = self.focus
+            sec = None
+            if focus:
+                sec = next((g for g in sectors
+                            if g.get("name") == focus), None)
+                if sec is None:
+                    self.focus = None
+            if sec is not None:
+                self._draw_sector(p, sec, pad, pad, W - 2 * pad,
+                                  chart_h - 2 * pad, True, period)
+            else:
+                nodes = []
+                for g in sectors:
+                    if self.equal_area:
+                        cap = 1.0
+                    else:
+                        try:
+                            cap = float(g.get("mktcap") or 0.0)
+                        except (TypeError, ValueError):
+                            cap = 0.0
+                        if cap <= 0:
+                            cap = max(1.0, float(g.get("count") or 1)) * 1e9
+                    nodes.append((g.get("name"), cap))
+                rects = _squarify(nodes, pad, pad, W - 2 * pad,
+                                  chart_h - 2 * pad)
+                sec_map = {g.get("name"): g for g in sectors}
+                for name, rx, ry, rw, rh in rects:
+                    sg_ = sec_map.get(name)
+                    if sg_ and rw > 0.5 and rh > 0.5:
+                        self._draw_sector(p, sg_, rx, ry, rw, rh, False,
+                                          period)
+            # 悬停高亮描边（最后画，压在所有格子之上）
+            if self._hover:
+                hmeta = self._hover
+                for r, meta in reversed(self.rects):
+                    if meta is hmeta:
+                        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                        p.setPen(QtGui.QPen(QtGui.QColor(C_TITLE), 2))
+                        p.drawRect(r.adjusted(1, 1, -1, -1))
+                        break
+            self._draw_legend(p, W, chart_h, period)
+            p.end()
+
+        def _pick(self, pos):
+            for r, meta in reversed(self.rects):
+                if r.contains(pos):
+                    return meta
+            return None
+
+        def _meta_text(self, meta):
+            if not meta:
+                return ""
+            if meta.get("kind") == "stock":
+                return _heat_stock_text(meta.get("stock") or meta)
+            return _heat_sector_text(meta.get("sec") or {})
+
+        def mouseMoveEvent(self, e):
+            meta = self._pick(e.position())
+            if meta is not self._hover:
+                self._hover = meta
+                self.setCursor(
+                    QtCore.Qt.CursorShape.PointingHandCursor if meta
+                    else QtCore.Qt.CursorShape.ArrowCursor)
+                self.update()
+            self.hoverCode.emit(self._meta_text(meta))
+
+        def leaveEvent(self, _e):
+            self._hover = None
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            self.hoverCode.emit("")
+            self.update()
+
+        def mousePressEvent(self, e):
+            if e.button() == QtCore.Qt.MouseButton.LeftButton:
+                meta = self._pick(e.position())
+                if meta and meta.get("kind") == "sector" \
+                        and not self.focus:
+                    self.set_focus(meta.get("name"))
+            super().mousePressEvent(e)
+
+        def mouseDoubleClickEvent(self, e):
+            meta = self._pick(e.position())
+            if meta and meta.get("kind") == "stock" and meta.get("code"):
+                self.openCode.emit(str(meta.get("code")))
+                return
+            if meta and meta.get("kind") == "sector":
+                self.set_focus(meta.get("name"))
+
+    class HeatChartCanvas(QtWidgets.QWidget):
+        """热力图多图表公共基类：悬停命中、双击个股、单击行业下钻。"""
+        hoverText = Signal(str)
+        openCode = Signal(str)
+        sectorClicked = Signal(str)
 
         def __init__(self, parent=None):
             super().__init__(parent)
             self.data = None
-            self.rects = []
             self._hover = None
+            self._hits = []          # [(QRectF, meta)]
             self.setMouseTracking(True)
-            self.setMinimumSize(400, 260)
+            self.setMinimumSize(520, 320)
 
         def set_data(self, data):
             self.data = data
             self._hover = None
+            self._hits = []
             self.update()
+
+        @staticmethod
+        def _font(size, bold=False, mono=False):
+            fam = _MONO_FONT_FAMILY if mono else _UI_FONT_FAMILY
+            f = QtGui.QFont(fam, int(size))
+            if bold:
+                f.setBold(True)
+            return f
+
+        def _empty(self, p, text):
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(9))
+            p.drawText(self.rect(),
+                       QtCore.Qt.AlignmentFlag.AlignCenter
+                       | QtCore.Qt.TextFlag.TextWordWrap, text)
+
+        def _pick(self, pos):
+            for r, meta in reversed(self._hits):
+                if r.contains(pos):
+                    return meta
+            return None
+
+        def _meta_text(self, meta):
+            if not meta:
+                return ""
+            kind = meta.get("kind")
+            if kind == "stock":
+                return _heat_stock_text(meta.get("stock") or {})
+            if kind == "sector":
+                return _heat_sector_text(meta.get("sec") or {})
+            if kind == "bin":
+                cnt = int(meta.get("count") or 0)
+                tot = max(1, int(meta.get("total") or 1))
+                return (f"区间 {meta.get('lo', 0):+.1f}% ~ "
+                        f"{meta.get('hi', 0):+.1f}%：{cnt}只"
+                        f"（{cnt / tot * 100:.1f}%）")
+            return ""
+
+        def mouseMoveEvent(self, e):
+            meta = self._pick(e.position())
+            if meta is not self._hover:
+                self._hover = meta
+                self.setCursor(
+                    QtCore.Qt.CursorShape.PointingHandCursor if meta
+                    else QtCore.Qt.CursorShape.ArrowCursor)
+                self.update()
+            self.hoverText.emit(self._meta_text(meta))
+
+        def leaveEvent(self, _e):
+            self._hover = None
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            self.hoverText.emit("")
+            self.update()
+
+        def mousePressEvent(self, e):
+            if e.button() == QtCore.Qt.MouseButton.LeftButton:
+                meta = self._pick(e.position())
+                if meta and meta.get("kind") == "sector" \
+                        and meta.get("sec"):
+                    self.sectorClicked.emit(str(meta["sec"].get("name")))
+            super().mousePressEvent(e)
+
+        def mouseDoubleClickEvent(self, e):
+            meta = self._pick(e.position())
+            if meta and meta.get("kind") == "stock" and meta.get("code"):
+                self.openCode.emit(str(meta.get("code")))
+
+    class HeatDistCanvas(HeatChartCanvas):
+        """涨跌分布直方图：区间计数 + 发散色标。"""
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QtGui.QColor(C_BG))
+            W, H = self.width(), self.height()
+            self._hits = []
+            d = self.data or {}
+            items = d.get("items") or []
+            if not items:
+                self._empty(p, "加载热力图后查看涨跌分布")
+                p.end()
+                return
+            period = d.get("period") or "day"
+            cap = {"day": 10.0, "5d": 18.0, "20d": 35.0}.get(period, 10.0)
+            nb = 10
+            bw_val = 2.0 * cap / nb
+            edges = [-cap + i * bw_val for i in range(nb + 1)]
+            counts = [0] * nb
+            for it in items:
+                try:
+                    chg = float(it.get("chg") or 0.0)
+                except (TypeError, ValueError):
+                    chg = 0.0
+                idx = int((chg + cap) / bw_val)
+                idx = max(0, min(nb - 1, idx))
+                counts[idx] += 1
+            L, R, T, B = 46.0, 16.0, 38.0, 34.0
+            x0, y0 = L, T
+            pw = max(40.0, W - L - R)
+            ph = max(40.0, H - T - B)
+            mx = max(counts) or 1
+            p.setPen(QtGui.QColor(C_TITLE))
+            p.setFont(self._font(10, bold=True))
+            p.drawText(QtCore.QRectF(10, 6, W - 20, 22),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       f"涨跌分布（{len(items)}只，每柱 {bw_val:.1f}%）")
+            sm = d.get("summary") or {}
+            p.setFont(self._font(8))
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.drawText(
+                QtCore.QRectF(10, 6, W - 20, 22),
+                QtCore.Qt.AlignmentFlag.AlignRight
+                | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                f"涨{sm.get('up', 0)} 跌{sm.get('down', 0)} "
+                f"平{sm.get('flat', 0)}  涨停≈{sm.get('limit_up_approx', 0)} "
+                f"跌停≈{sm.get('limit_down_approx', 0)}")
+            # 网格与 Y 轴
+            for k in range(5):
+                val = mx * k / 4.0
+                yy = y0 + ph - ph * k / 4.0
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1))
+                p.drawLine(QtCore.QPointF(x0, yy),
+                           QtCore.QPointF(x0 + pw, yy))
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(self._font(7))
+                p.drawText(QtCore.QRectF(2, yy - 8, L - 8, 16),
+                           QtCore.Qt.AlignmentFlag.AlignRight
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                           f"{int(round(val))}")
+            gap = 3.0
+            bw = (pw - gap * (nb - 1)) / nb
+            # 0 轴
+            zx = x0 + (nb / 2.0) * (bw + gap) - gap / 2.0
+            p.setPen(QtGui.QPen(QtGui.QColor(C_AXIS), 1,
+                                QtCore.Qt.PenStyle.DashLine))
+            p.drawLine(QtCore.QPointF(zx, y0),
+                       QtCore.QPointF(zx, y0 + ph))
+            for i, cnt in enumerate(counts):
+                center = (edges[i] + edges[i + 1]) / 2.0
+                col, tcol = _heat_color(center, period)
+                bh = ph * cnt / mx if mx else 0.0
+                bx = x0 + i * (bw + gap)
+                slot = QtCore.QRectF(bx, y0, bw, ph)
+                p.fillRect(slot, QtGui.QColor(C_PANEL))
+                if bh > 0:
+                    p.fillRect(QtCore.QRectF(bx, y0 + ph - bh, bw, bh), col)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_BORDER), 0.7))
+                p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                p.drawRect(slot)
+                self._hits.append((slot, {
+                    "kind": "bin", "lo": edges[i], "hi": edges[i + 1],
+                    "count": cnt, "total": len(items)}))
+                if cnt > 0:
+                    if bh >= 16:
+                        p.setPen(QtGui.QColor(tcol))
+                        p.setFont(self._font(8, bold=True, mono=True))
+                        p.drawText(
+                            QtCore.QRectF(bx, y0 + ph - bh, bw, 16),
+                            QtCore.Qt.AlignmentFlag.AlignCenter, str(cnt))
+                    elif bw >= 24 and y0 + ph - bh > y0 + 14:
+                        p.setPen(QtGui.QColor(C_TITLE))
+                        p.setFont(self._font(8, bold=True, mono=True))
+                        p.drawText(
+                            QtCore.QRectF(bx, y0 + ph - bh - 15, bw, 14),
+                            QtCore.Qt.AlignmentFlag.AlignCenter, str(cnt))
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(self._font(7))
+                lab = (f"{edges[i]:+.0f}~{edges[i + 1]:+.0f}"
+                       if bw >= 34 else f"{center:+.0f}")
+                p.drawText(
+                    QtCore.QRectF(bx - 6, y0 + ph + 4, bw + 12, 16),
+                    QtCore.Qt.AlignmentFlag.AlignCenter, lab)
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(8))
+            p.drawText(QtCore.QRectF(x0, H - 16, pw, 14),
+                       QtCore.Qt.AlignmentFlag.AlignCenter,
+                       "涨跌幅区间（%）")
+            p.end()
+
+    class HeatMoversCanvas(HeatChartCanvas):
+        """领涨 / 领跌 Top10 横向条形图（双栏）。"""
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QtGui.QColor(C_BG))
+            W, H = self.width(), self.height()
+            self._hits = []
+            d = self.data or {}
+            items = list(d.get("items") or [])
+            if not items:
+                self._empty(p, "加载热力图后查看领涨/领跌")
+                p.end()
+                return
+            period = d.get("period") or "day"
+            items.sort(key=lambda x: -float(x.get("chg") or 0.0))
+            top = items[:10]
+            bot = sorted(items, key=lambda x: float(x.get("chg") or 0.0))[:10]
+            T = 32.0
+            gap = 14.0
+            colw = (W - 16.0 - gap) / 2.0
+            panels = [(8.0, "领涨 Top10", top, C_UP),
+                      (8.0 + colw + gap, "领跌 Top10", bot, C_DOWN)]
+            for px, title, rows, tcol in panels:
+                p.setPen(QtGui.QColor(tcol))
+                p.setFont(self._font(10, bold=True))
+                p.drawText(QtCore.QRectF(px, 6, colw, 22),
+                           QtCore.Qt.AlignmentFlag.AlignLeft
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter, title)
+                if not rows:
+                    continue
+                row_h = min(26.0, (H - T - 10.0) / max(1, len(rows)))
+                label_w = min(104.0, max(60.0, colw * 0.32))
+                bar_x = px + label_w + 4.0
+                bar_w = max(20.0, colw - label_w - 58.0)
+                maxv = max(1e-6, max(abs(float(r.get("chg") or 0.0))
+                                     for r in rows))
+                for i, st in enumerate(rows):
+                    chg = float(st.get("chg") or 0.0)
+                    ry = T + i * row_h
+                    rr = QtCore.QRectF(px, ry, colw, row_h)
+                    if i % 2 == 0:
+                        p.fillRect(rr, QtGui.QColor(C_PANEL))
+                    p.save()
+                    p.setClipRect(rr)
+                    f = self._font(8)
+                    p.setFont(f)
+                    fm = p.fontMetrics()
+                    nm = str(st.get("name") or st.get("code") or "")
+                    p.setPen(QtGui.QColor(C_TITLE))
+                    p.drawText(
+                        QtCore.QRectF(px + 3, ry, label_w - 4, row_h),
+                        QtCore.Qt.AlignmentFlag.AlignLeft
+                        | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                        fm.elidedText(nm, QtCore.Qt.TextElideMode.ElideRight,
+                                      max(10, int(label_w - 6))))
+                    col, _tc = _heat_color(chg, period)
+                    bw = bar_w * abs(chg) / maxv
+                    bh = max(4.0, row_h - 8.0)
+                    br = QtCore.QRectF(bar_x, ry + (row_h - bh) / 2,
+                                       max(1.0, bw), bh)
+                    p.fillRect(br, col)
+                    p.setPen(QtGui.QColor(C_AXIS))
+                    p.setFont(self._font(8, bold=True, mono=True))
+                    p.drawText(
+                        QtCore.QRectF(bar_x + max(1.0, bw) + 4,
+                                      ry, 54, row_h),
+                        QtCore.Qt.AlignmentFlag.AlignLeft
+                        | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                        f"{chg:+.1f}%")
+                    p.restore()
+                    self._hits.append((rr, {
+                        "kind": "stock", "code": st.get("code"),
+                        "name": st.get("name"), "stock": st}))
+            p.end()
+
+    class SectorRankCanvas(HeatChartCanvas):
+        """行业涨跌排行（市值加权 %）：中轴发散横向条形图。"""
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QtGui.QColor(C_BG))
+            W, H = self.width(), self.height()
+            self._hits = []
+            d = self.data or {}
+            sectors = list(d.get("sectors") or [])
+            if not sectors:
+                self._empty(p, "加载热力图后查看行业排行")
+                p.end()
+                return
+            sectors.sort(key=lambda g: -float(g.get("chg_cap") or 0.0))
+            if len(sectors) > 20:
+                rows = sectors[:10] + sectors[-10:]
+            else:
+                rows = sectors
+            p.setPen(QtGui.QColor(C_TITLE))
+            p.setFont(self._font(10, bold=True))
+            p.drawText(QtCore.QRectF(10, 6, W - 20, 22),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       "行业涨跌排行（市值加权 %）")
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(8))
+            p.drawText(QtCore.QRectF(10, 6, W - 20, 22),
+                       QtCore.Qt.AlignmentFlag.AlignRight
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       "单击行业在树图中下钻")
+            T = 34.0
+            row_h = min(28.0, (H - T - 8.0) / max(1, len(rows)))
+            label_w = min(128.0, max(72.0, W * 0.24))
+            x0 = label_w + 8.0
+            x1 = W - 52.0
+            zero = (x0 + x1) / 2.0
+            half = max(10.0, (x1 - x0) / 2.0)
+            maxv = max(0.5, max(abs(float(g.get("chg_cap") or 0.0))
+                                for g in rows))
+            p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1,
+                                QtCore.Qt.PenStyle.DashLine))
+            p.drawLine(QtCore.QPointF(zero, T - 2),
+                       QtCore.QPointF(zero, T + row_h * len(rows)))
+            for i, sec in enumerate(rows):
+                chg = float(sec.get("chg_cap") or 0.0)
+                ry = T + i * row_h
+                rr = QtCore.QRectF(4, ry, W - 8, row_h)
+                if i % 2 == 0:
+                    p.fillRect(rr, QtGui.QColor(C_PANEL))
+                p.save()
+                p.setClipRect(rr)
+                f = self._font(8)
+                p.setFont(f)
+                fm = p.fontMetrics()
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.drawText(
+                    QtCore.QRectF(6, ry, label_w, row_h),
+                    QtCore.Qt.AlignmentFlag.AlignLeft
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    fm.elidedText(str(sec.get("name") or ""),
+                                  QtCore.Qt.TextElideMode.ElideRight,
+                                  max(10, int(label_w - 4))))
+                col, _tc = _heat_color(chg, d.get("period") or "day")
+                bw = half * abs(chg) / maxv
+                bh = max(5.0, row_h - 9.0)
+                by = ry + (row_h - bh) / 2
+                if chg >= 0:
+                    br = QtCore.QRectF(zero, by, max(1.0, bw), bh)
+                    p.fillRect(br, col)
+                    tx = zero + max(1.0, bw) + 4
+                    align = QtCore.Qt.AlignmentFlag.AlignLeft
+                else:
+                    br = QtCore.QRectF(zero - max(1.0, bw), by,
+                                       max(1.0, bw), bh)
+                    p.fillRect(br, col)
+                    tx = zero - max(1.0, bw) - 4
+                    align = QtCore.Qt.AlignmentFlag.AlignRight
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(self._font(8, bold=True, mono=True))
+                if chg >= 0:
+                    vr = QtCore.QRectF(tx, ry, W - tx - 4, row_h)
+                else:
+                    vr = QtCore.QRectF(4, ry, max(0.0, tx - 4), row_h)
+                p.drawText(vr, align
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                           f"{chg:+.2f}%")
+                p.restore()
+                self._hits.append((rr, {"kind": "sector",
+                                        "name": sec.get("name"),
+                                        "sec": sec}))
+            p.end()
+
+    class SectorBubbleCanvas(HeatChartCanvas):
+        """行业气泡图：X=市值加权涨跌% · Y=上涨占比% · 气泡=总市值。"""
+        def paintEvent(self, _e):
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(self.rect(), QtGui.QColor(C_BG))
+            W, H = self.width(), self.height()
+            self._hits = []
+            d = self.data or {}
+            sectors = list(d.get("sectors") or [])
+            if not sectors:
+                self._empty(p, "加载热力图后查看行业气泡图")
+                p.end()
+                return
+            period = d.get("period") or "day"
+            xs = [float(g.get("chg_cap") or 0.0) for g in sectors]
+            ys = [float(g.get("breadth") or 0.0) for g in sectors]
+            xmin, xmax = min(xs), max(xs)
+            span = max(0.5, xmax - xmin)
+            xmin -= span * 0.08
+            xmax += span * 0.08
+            if xmin > 0:
+                xmin = min(0.0, xmin)
+            if xmax < 0:
+                xmax = max(0.0, xmax)
+            ymin, ymax = 0.0, 100.0
+            L, R, T, B = 50.0, 18.0, 40.0, 32.0
+            x0, y0 = L, T
+            pw = max(40.0, W - L - R)
+            ph = max(40.0, H - T - B)
+
+            def sx(v):
+                return x0 + (v - xmin) / (xmax - xmin) * pw
+
+            def sy(v):
+                return y0 + ph - (v - ymin) / (ymax - ymin) * ph
+
+            p.setPen(QtGui.QColor(C_TITLE))
+            p.setFont(self._font(10, bold=True))
+            p.drawText(QtCore.QRectF(10, 6, W - 20, 22),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       "行业气泡图：X=市值加权涨跌% · Y=上涨占比% · "
+                       "气泡=总市值")
+            # 网格
+            p.setFont(self._font(7))
+            for k in range(5):
+                yv = ymin + (ymax - ymin) * k / 4.0
+                yy = sy(yv)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1))
+                p.drawLine(QtCore.QPointF(x0, yy),
+                           QtCore.QPointF(x0 + pw, yy))
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.drawText(QtCore.QRectF(2, yy - 8, L - 8, 16),
+                           QtCore.Qt.AlignmentFlag.AlignRight
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                           f"{yv:.0f}%")
+            for k in range(5):
+                xv = xmin + (xmax - xmin) * k / 4.0
+                xx = sx(xv)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 1))
+                p.drawLine(QtCore.QPointF(xx, y0),
+                           QtCore.QPointF(xx, y0 + ph))
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.drawText(QtCore.QRectF(xx - 26, y0 + ph + 4, 52, 16),
+                           QtCore.Qt.AlignmentFlag.AlignCenter,
+                           f"{xv:+.1f}%")
+            if xmin <= 0 <= xmax:
+                xx = sx(0.0)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_AXIS), 1,
+                                    QtCore.Qt.PenStyle.DashLine))
+                p.drawLine(QtCore.QPointF(xx, y0),
+                           QtCore.QPointF(xx, y0 + ph))
+            yy = sy(50.0)
+            p.setPen(QtGui.QPen(QtGui.QColor(C_GUIDE), 1,
+                                QtCore.Qt.PenStyle.DotLine))
+            p.drawLine(QtCore.QPointF(x0, yy),
+                       QtCore.QPointF(x0 + pw, yy))
+            maxcap = max(1.0, max(float(g.get("mktcap") or 0.0)
+                                  for g in sectors))
+            order = sorted(sectors, key=lambda g: float(g.get("mktcap")
+                                                          or 0.0))
+            for g in order:
+                xv = float(g.get("chg_cap") or 0.0)
+                yv = float(g.get("breadth") or 0.0)
+                cap = float(g.get("mktcap") or 0.0)
+                rad = 4.0 + 14.0 * math.sqrt(max(0.0, cap) / maxcap)
+                cx, cy = sx(xv), sy(yv)
+                col, _tc = _heat_color(xv, period)
+                col2 = QtGui.QColor(col)
+                col2.setAlpha(205)
+                p.setBrush(col2)
+                p.setPen(QtGui.QPen(QtGui.QColor(C_TITLE), 0.8))
+                p.drawEllipse(QtCore.QPointF(cx, cy), rad, rad)
+                hit = QtCore.QRectF(cx - rad, cy - rad, rad * 2, rad * 2)
+                self._hits.append((hit, {
+                    "kind": "sector", "name": g.get("name"), "sec": g}))
+            # 市值前 6 行业标注名称（简单避让）
+            placed = []
+            top6 = sorted(sectors, key=lambda g: -float(g.get("mktcap")
+                                                         or 0.0))[:6]
+            p.setFont(self._font(8, bold=True))
+            fm = p.fontMetrics()
+            for g in top6:
+                xv = float(g.get("chg_cap") or 0.0)
+                yv = float(g.get("breadth") or 0.0)
+                cap = float(g.get("mktcap") or 0.0)
+                rad = 4.0 + 14.0 * math.sqrt(max(0.0, cap) / maxcap)
+                cx, cy = sx(xv), sy(yv)
+                nm = str(g.get("name") or "")
+                tw = fm.horizontalAdvance(nm) + 6
+                box = QtCore.QRectF(cx - tw / 2, cy - rad - 16, tw, 14)
+                if box.top() < y0 + 1 or box.left() < x0 + 1 \
+                        or box.right() > x0 + pw - 1:
+                    box.moveTop(cy + rad + 2)
+                if any(box.intersects(q) for q in placed):
+                    continue
+                placed.append(box)
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.drawText(box, QtCore.Qt.AlignmentFlag.AlignCenter, nm)
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(8))
+            p.drawText(QtCore.QRectF(x0, H - 15, pw, 14),
+                       QtCore.Qt.AlignmentFlag.AlignCenter,
+                       "市值加权涨跌幅（%）")
+            p.end()
+
+    class SectorMatrixCanvas(HeatChartCanvas):
+        """板块热力矩阵：行业 × 指标（涨跌 / 等权 / 宽度 / 市值 / 涨跌家数）。"""
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._scroll = 0
+            self._visible = 0
+
+        def set_data(self, data):
+            self._scroll = 0
+            super().set_data(data)
+
+        def wheelEvent(self, e):
+            try:
+                dy = e.angleDelta().y()
+            except Exception:
+                dy = 0
+            step = -1 if dy > 0 else 1
+            self._scroll = max(
+                0, min(max(0, self._rows_n() - self._visible),
+                       self._scroll + step))
+            self.update()
+
+        def _rows_n(self):
+            return len((self.data or {}).get("sectors") or [])
 
         def paintEvent(self, _e):
             p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
             p.fillRect(self.rect(), QtGui.QColor(C_BG))
             W, H = self.width(), self.height()
-            if not self.data:
-                p.setPen(QtGui.QColor(C_AXIS))
-                p.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
-                           "点击「刷新」加载热力图（当日需 Fuyao Key；5/20日走本地日K）")
-                p.end()
-                return
-            sectors = self.data.get("sectors") or []
-            self.rects = []
+            self._hits = []
+            d = self.data or {}
+            sectors = list(d.get("sectors") or [])
             if not sectors:
-                p.setPen(QtGui.QColor(C_AXIS))
-                p.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
-                           "无数据")
+                self._empty(p, "加载热力图后查看板块热力矩阵")
                 p.end()
                 return
-            total = sum(max(0.0, float(s.get("mktcap") or 0)) for s in sectors)
-            if total <= 0:
-                total = float(len(sectors))
-            # 简单 treemap：按市值降序，逐行铺满（squarify 简化版）
-            x, y, w, h = 4.0, 4.0, W - 8.0, H - 8.0
-            items = sorted(sectors, key=lambda s: -(s.get("mktcap") or 0))
-            vals = [max(1.0, float(s.get("mktcap") or 1.0)) for s in items]
-            # 横条分块（简单稳定且直观）：行业按市值比例切水平带，
-            # 带内个股按市值比例分列，颜色按涨跌幅。
-            remain = sum(vals)
-            for sec, val in zip(items, vals):
-                if remain <= 0:
-                    break
-                sh = max(14.0, (h * val / remain)) if len(items) > 1 else h
-                if y + sh > y + h:
-                    sh = max(10.0, h - (y - 4.0))
-                stocks = sec.get("items") or []
-                if not stocks:
-                    remain -= val
-                    continue
-                cap_sum = sum(max(1.0, float(s.get("mktcap") or 1.0))
-                              for s in stocks)
-                sx = x
-                for st in stocks:
-                    sw = max(1.0, (W - 8.0) * max(
-                        1.0, float(st.get("mktcap") or 1.0)) / cap_sum)
-                    chg = float(st.get("chg") or 0.0)
-                    if chg >= 0:
-                        col = _mix(C_BG, C_UP, min(1.0, abs(chg) / 8.0))
-                    else:
-                        col = _mix(C_BG, C_DOWN, min(1.0, abs(chg) / 8.0))
-                    r = QtCore.QRectF(sx, y, sw, sh)
-                    p.fillRect(r, col)
-                    p.setPen(QtGui.QPen(QtGui.QColor(C_BORDER), 0.5))
-                    p.drawRect(r)
-                    self.rects.append((r, st))
-                    if sw > 44 and sh > 20:
-                        p.setPen(QtGui.QColor(C_TITLE))
-                        p.setFont(QtGui.QFont("Microsoft YaHei", 7))
-                        p.drawText(r.adjusted(2, 1, -2, -1),
-                                   QtCore.Qt.AlignmentFlag.AlignLeft
-                                   | QtCore.Qt.AlignmentFlag.AlignTop,
-                                   str(st.get("name") or st.get("code"))[:6]
-                                   + f" {chg:+.1f}%")
-                    sx += sw
-                p.setPen(QtGui.QPen(QtGui.QColor(C_TITLE), 1))
-                p.drawText(QtCore.QRectF(x + 4, y + 2, 160, 14),
-                           QtCore.Qt.AlignmentFlag.AlignLeft,
-                           f"{sec.get('name')} {float(sec.get('chg_cap') or 0):+.2f}%")
-                y += sh
-                remain -= val
+            period = d.get("period") or "day"
+            p.setPen(QtGui.QColor(C_TITLE))
+            p.setFont(self._font(10, bold=True))
+            p.drawText(QtCore.QRectF(10, 5, W - 20, 20),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       "板块热力矩阵（按总市值排序，滚轮滚动，单击行业下钻）")
+            cols = [("行业", 0.28), ("涨跌%", 0.15), ("等权%", 0.15),
+                    ("宽度%", 0.14), ("市值", 0.15), ("涨/跌", 0.13)]
+            tx = 6.0
+            tw = W - 12.0
+            cw = [tw * r for _n, r in cols]
+            hdr_y = 28.0
+            hdr_h = 22.0
+            row_h = 22.0
+            vis = max(1, int((H - hdr_y - hdr_h - 22.0) / row_h))
+            self._visible = vis
+            max_scroll = max(0, len(sectors) - vis)
+            self._scroll = max(0, min(max_scroll, self._scroll))
+            # 表头
+            p.fillRect(QtCore.QRectF(tx, hdr_y, tw, hdr_h),
+                       QtGui.QColor(C_PANEL))
+            p.setFont(self._font(8, bold=True))
+            xx = tx
+            for (label, _r), w in zip(cols, cw):
+                p.setPen(QtGui.QColor(C_TITLE))
+                al = (QtCore.Qt.AlignmentFlag.AlignLeft
+                      if label == "行业" else
+                      QtCore.Qt.AlignmentFlag.AlignCenter)
+                p.drawText(QtCore.QRectF(xx + 4, hdr_y, w - 8, hdr_h),
+                           al | QtCore.Qt.AlignmentFlag.AlignVCenter, label)
+                xx += w
+            shown = sectors[self._scroll:self._scroll + vis]
+            for i, sec in enumerate(shown):
+                ry = hdr_y + hdr_h + i * row_h
+                rr = QtCore.QRectF(tx, ry, tw, row_h)
+                if i % 2 == 0:
+                    p.fillRect(rr, QtGui.QColor(C_PANEL))
+                p.setPen(QtGui.QPen(QtGui.QColor(C_GRID), 0.6))
+                p.drawLine(QtCore.QPointF(tx, ry + row_h),
+                           QtCore.QPointF(tx + tw, ry + row_h))
+                try:
+                    chg_cap = float(sec.get("chg_cap") or 0.0)
+                    chg_eq = float(sec.get("chg_eq") or 0.0)
+                    breadth = float(sec.get("breadth") or 0.0)
+                except (TypeError, ValueError):
+                    chg_cap = chg_eq = breadth = 0.0
+                c_cap, t_cap = _heat_color(chg_cap, period)
+                c_eq, t_eq = _heat_color(chg_eq, period)
+                c_br, t_br = _breadth_color(breadth)
+                xx = tx
+                p.save()
+                p.setClipRect(rr)
+                # 行业
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.setFont(self._font(8))
+                fm = p.fontMetrics()
+                p.drawText(
+                    QtCore.QRectF(xx + 5, ry, cw[0] - 8, row_h),
+                    QtCore.Qt.AlignmentFlag.AlignLeft
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    fm.elidedText(str(sec.get("name") or ""),
+                                  QtCore.Qt.TextElideMode.ElideRight,
+                                  max(10, int(cw[0] - 10))))
+                xx += cw[0]
+                for val, col, tcol, w in (
+                        (f"{chg_cap:+.2f}%", c_cap, t_cap, cw[1]),
+                        (f"{chg_eq:+.2f}%", c_eq, t_eq, cw[2]),
+                        (f"{breadth:.1f}%", c_br, t_br, cw[3])):
+                    cell = QtCore.QRectF(xx, ry + 1, w - 1, row_h - 2)
+                    p.fillRect(cell, col)
+                    p.setPen(QtGui.QColor(tcol))
+                    p.setFont(self._font(8, bold=True, mono=True))
+                    p.drawText(cell, QtCore.Qt.AlignmentFlag.AlignCenter, val)
+                    xx += w
+                p.setPen(QtGui.QColor(C_TITLE))
+                p.setFont(self._font(8, mono=True))
+                p.drawText(
+                    QtCore.QRectF(xx, ry, cw[4] - 6, row_h),
+                    QtCore.Qt.AlignmentFlag.AlignRight
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    _fmt_big(sec.get("mktcap")))
+                xx += cw[4]
+                p.setPen(QtGui.QColor(C_AXIS))
+                p.setFont(self._font(8, mono=True))
+                p.drawText(
+                    QtCore.QRectF(xx, ry, cw[5] - 2, row_h),
+                    QtCore.Qt.AlignmentFlag.AlignCenter,
+                    f"{sec.get('up', 0)}/{sec.get('down', 0)}")
+                p.restore()
+                self._hits.append((rr, {"kind": "sector",
+                                        "name": sec.get("name"),
+                                        "sec": sec}))
+            # 滚动指示 + 底部状态
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(self._font(7))
+            end_i = min(len(sectors), self._scroll + vis)
+            foot = (f"显示 {self._scroll + 1}-{end_i} / 共 {len(sectors)} "
+                    "个行业")
+            p.drawText(QtCore.QRectF(tx, H - 18, tw, 14),
+                       QtCore.Qt.AlignmentFlag.AlignLeft
+                       | QtCore.Qt.AlignmentFlag.AlignVCenter, foot)
+            if max_scroll > 0:
+                track_h = H - hdr_y - hdr_h - 24.0
+                bar_h = max(18.0, track_h * vis / len(sectors))
+                bar_y = (hdr_y + hdr_h
+                         + (track_h - bar_h) * self._scroll / max_scroll)
+                p.fillRect(QtCore.QRectF(W - 5, bar_y, 3, bar_h),
+                           QtGui.QColor(C_GUIDE))
             p.end()
-
-        def mouseMoveEvent(self, e):
-            pos = e.position()
-            for r, st in reversed(self.rects):
-                if r.contains(pos):
-                    self.hoverCode.emit(
-                        f"{st.get('name')} ({st.get('code')}) "
-                        f"现价 {st.get('price')} 涨跌 {float(st.get('chg') or 0):+.2f}%"
-                        f" 市值 {float(st.get('mktcap') or 0)/1e8:.1f}亿")
-                    return
-            self.hoverCode.emit("")
-
-        def mouseDoubleClickEvent(self, e):
-            pos = e.position()
-            for r, st in reversed(self.rects):
-                if r.contains(pos) and st.get("code"):
-                    self.openCode.emit(str(st.get("code")))
-                    return
-
 
     class HeatmapPage(ToolPage):
         def __init__(self, main):
-            super().__init__(main, "热力图",
-                             "全市场行业×个股矩形树图（面积=市值，红涨绿跌）")
+            super().__init__(
+                main, "热力图",
+                "全市场行业×个股热力图：树图 / 分布 / 领涨跌 / 排行 / "
+                "气泡 / 矩阵（面积=市值，红涨绿跌）")
+            self.data = None
+            self._busy = False
             self.period = QtWidgets.QComboBox()
             self.period.addItems(["当日", "5日", "20日"])
             self.scope = QtWidgets.QComboBox()
             self.scope.addItems(["全市场", "自选股"])
             self.btn = QtWidgets.QPushButton("刷新")
             self.btn.clicked.connect(self.refresh)
+            self.chk_eq = QtWidgets.QCheckBox("等面积（个股等权）")
+            self.chk_eq.setToolTip(
+                "树图内所有行业/个股使用相同面积（TradingView 等面积热力图口径）")
+            self.chk_eq.toggled.connect(
+                lambda v: self.treemap.set_equal_area(v))
+            self.back_btn = QtWidgets.QPushButton("← 全部行业")
+            self.back_btn.clicked.connect(
+                lambda: self.treemap.set_focus(None))
+            self.back_btn.setVisible(False)
             for w in (QtWidgets.QLabel("周期"), self.period,
-                      QtWidgets.QLabel("范围"), self.scope, self.btn):
+                      QtWidgets.QLabel("范围"), self.scope,
+                      self.btn, self.chk_eq, self.back_btn):
                 self.top.addWidget(w)
             self.summary = QtWidgets.QLabel("")
             self.summary.setStyleSheet(f"color:{C_AXIS};")
             self.top.addWidget(self.summary, 1)
-            self.canvas = HeatmapCanvas()
-            self.canvas.openCode.connect(main.open_code)
-            self.canvas.hoverCode.connect(main.status_msg)
-            self.body.addWidget(self.canvas, 1)
+            # KPI 摘要卡片
+            cards_row = QtWidgets.QHBoxLayout()
+            cards_row.setSpacing(6)
+            self._cards = {}
+            for key, title in (("ud", "上涨 / 下跌"), ("avg", "平均涨跌"),
+                               ("med", "中位涨跌"), ("amt", "成交额"),
+                               ("n", "样本")):
+                box = QtWidgets.QFrame()
+                box.setStyleSheet(
+                    f"QFrame{{background:{C_PANEL};"
+                    f"border:1px solid {C_GRID};border-radius:3px;}}")
+                vl = QtWidgets.QVBoxLayout(box)
+                vl.setContentsMargins(8, 3, 8, 3)
+                vl.setSpacing(0)
+                tl = QtWidgets.QLabel(title)
+                tl.setStyleSheet(f"color:{C_AXIS};font-size:11px;border:0;")
+                vv = QtWidgets.QLabel("-")
+                vv.setStyleSheet(
+                    f"color:{C_TITLE};font-size:15px;font-weight:bold;"
+                    "border:0;")
+                vl.addWidget(tl)
+                vl.addWidget(vv)
+                cards_row.addWidget(box, 1)
+                self._cards[key] = vv
+            self.body.addLayout(cards_row)
+            # 多图表视图
+            self.tabs = QtWidgets.QTabWidget()
+            self.treemap = HeatmapCanvas()
+            self.dist = HeatDistCanvas()
+            self.movers = HeatMoversCanvas()
+            self.rank = SectorRankCanvas()
+            self.bubble = SectorBubbleCanvas()
+            self.matrix = SectorMatrixCanvas()
+            self._canvases = [self.treemap, self.dist, self.movers,
+                              self.rank, self.bubble, self.matrix]
+            self.tabs.addTab(self.treemap, "行业树图")
+            self.tabs.addTab(self.dist, "涨跌分布")
+            self.tabs.addTab(self.movers, "领涨领跌")
+            self.tabs.addTab(self.rank, "行业排行")
+            self.tabs.addTab(self.bubble, "行业气泡")
+            self.tabs.addTab(self.matrix, "热力矩阵")
+            self.body.addWidget(self.tabs, 1)
+            self.foot = QtWidgets.QLabel(
+                "悬停查看明细 · 树图单击行业下钻 · 双击个股主界面分析 · "
+                "切换上方标签查看不同图表")
+            self.foot.setStyleSheet(
+                f"color:{C_TITLE};background:{C_PANEL};padding:3px 6px;")
+            self.body.addWidget(self.foot)
+            # 信号连接
+            self.treemap.openCode.connect(main.open_code)
+            self.treemap.hoverCode.connect(self._on_hover)
+            self.treemap.focusChanged.connect(
+                lambda n: self.back_btn.setVisible(bool(n)))
+            for cv in self._canvases[1:]:
+                cv.openCode.connect(main.open_code)
+                cv.hoverText.connect(self._on_hover)
+                cv.sectorClicked.connect(self._focus_sector)
+            self.period.currentIndexChanged.connect(
+                lambda _i: self.refresh())
+            self.scope.currentIndexChanged.connect(
+                lambda _i: self.refresh())
+
+        def _on_hover(self, text):
+            if text:
+                self.foot.setText(text)
+                self.main.status_msg(text)
+            else:
+                self.foot.setText(
+                    "悬停查看明细 · 树图单击行业下钻 · 双击个股主界面分析 · "
+                    "切换上方标签查看不同图表")
+
+        def _focus_sector(self, name):
+            if not name:
+                return
+            self.tabs.setCurrentIndex(0)
+            self.treemap.set_focus(name)
 
         def refresh(self, auto=False):
+            if self._busy:
+                return
             period = ("day", "5d", "20d")[self.period.currentIndex()]
             scope = "watch" if self.scope.currentIndex() == 1 else "all"
             codes = _load_ini_codes() if scope == "watch" else None
+            if scope == "watch" and not codes:
+                self.summary.setText("自选池（A股）为空：先在左侧添加自选股")
+                return
+            self._busy = True
             self.btn.setEnabled(False)
+            self.summary.setText("加载中…")
 
             def work(prog):
                 sg = _sg()
@@ -3362,23 +4868,50 @@ if QT_AVAILABLE:
             w = Worker(work)
             w.progress.connect(self.main.status_msg)
             w.result.connect(self._done)
-            w.error.connect(lambda e: (
-                self.summary.setText("失败: " + str(e)[:100]),
-                self.btn.setEnabled(True)))
-            w.finished.connect(lambda: self.btn.setEnabled(True))
+            w.error.connect(self._fail)
+            w.finished.connect(self._finish)
             self.main._keep_worker(w)
             w.start()
 
+        def _finish(self):
+            self._busy = False
+            self.btn.setEnabled(True)
+
+        def _fail(self, err):
+            self.summary.setText("失败: " + str(err)[:120])
+            self.foot.setText("加载失败：" + str(err)[:160])
+
         def _done(self, data):
-            self.canvas.set_data(data)
+            self.data = data
+            for cv in self._canvases:
+                cv.set_data(data)
             s = data.get("summary") or {}
+            try:
+                avg = float(s.get("avg") or 0.0)
+                med = float(s.get("median") or 0.0)
+            except (TypeError, ValueError):
+                avg = med = 0.0
+            up_n = int(s.get("up") or 0)
+            dn_n = int(s.get("down") or 0)
+            self._cards["ud"].setText(f"{up_n} / {dn_n}")
+            self._cards["ud"].setStyleSheet(
+                f"color:{C_UP};font-size:15px;font-weight:bold;border:0;")
+            for k, val in (("avg", avg), ("med", med)):
+                self._cards[k].setText(f"{val:+.2f}%")
+                self._cards[k].setStyleSheet(
+                    f"color:{C_UP if val >= 0 else C_DOWN};font-size:15px;"
+                    "font-weight:bold;border:0;")
+            amt = s.get("turnover")
+            self._cards["amt"].setText(_fmt_big(amt) if amt else "—")
+            self._cards["n"].setText(f"{int(s.get('n') or 0)} 只")
+            tag = "自选" if data.get("scope") == "watch" else "全市场"
             self.summary.setText(
-                f"{data.get('date','')} · {data.get('source','')} · "
-                f"涨{s.get('up',0)}/跌{s.get('down',0)} "
-                f"平均{float(s.get('avg') or 0):+.2f}% "
-                f"中位{float(s.get('median') or 0):+.2f}%"
-                + (f" · 成交额{float(s.get('turnover') or 0)/1e8:.0f}亿"
-                   if s.get("turnover") else ""))
+                f"{tag} · {data.get('date','')} · {data.get('source','')} · "
+                f"更新 {time.strftime('%H:%M:%S')}")
+            self.foot.setText(
+                f"涨{up_n} / 跌{dn_n} · 平均{avg:+.2f}% · 中位{med:+.2f}%"
+                + (f" · 成交额{_fmt_big(amt)}" if amt else "")
+                + " · 悬停查看明细，双击个股分析")
 
 
     class StrengthPage(ToolPage):
@@ -3852,50 +5385,754 @@ if QT_AVAILABLE:
             sub = QtWidgets.QTabWidget()
             self.body.addWidget(sub, 1)
             self.sub = sub
-            self.views = {}
-            for title, fn in (("涨停情绪", self._load_limit),
-                              ("热股雷达", self._load_hot),
-                              ("龙虎榜", self._load_dragon),
-                              ("异动监控", self._load_anomaly)):
-                w = QtWidgets.QWidget()
-                l = QtWidgets.QVBoxLayout(w)
-                h = QtWidgets.QHBoxLayout()
-                b = QtWidgets.QPushButton("刷新")
-                b.clicked.connect(fn)
-                h.addWidget(b)
-                if title == "热股雷达":
-                    self.hot_period = QtWidgets.QComboBox()
-                    self.hot_period.addItems(["24小时榜", "小时榜"])
-                    h.addWidget(self.hot_period)
-                if title == "龙虎榜":
-                    self.dt_board = QtWidgets.QComboBox()
-                    self.dt_board.addItems(["全部", "机构榜", "游资榜"])
-                    h.addWidget(self.dt_board)
-                h.addStretch(1)
-                l.addLayout(h)
-                tb = QtWidgets.QTextBrowser()
-                l.addWidget(tb, 1)
-                self.views[title] = tb
-                sub.addTab(w, title)
-            # 紧凑热力图子页（与 Tk 右侧 Fuyao 盘面一致）
+            self._loaded = set()
+            self._limit_state = {"data": None, "busy": False,
+                                 "loaded": False, "ts": 0.0}
+            self._hot_state = {"data": None, "busy": False,
+                               "loaded": False, "ts": 0.0}
+            self._dragon_state = {"data": None, "busy": False,
+                                  "loaded": False, "ts": 0.0}
+            self._anom_state = {"data": None, "busy": False,
+                                "loaded": False, "ts": 0.0}
+            self._build_limit_tab()
+            self._build_hot_tab()
+            self._build_dragon_tab()
+            self._build_anomaly_tab()
+            self._build_heat_tab()
+            sub.currentChanged.connect(self._tab_changed)
+
+        # ---------- 通用表格/状态控件 ----------
+        def _mk_label(self, text="", wrap=True):
+            lbl = QtWidgets.QLabel(text)
+            lbl.setWordWrap(wrap)
+            lbl.setStyleSheet(f"color:{C_AXIS};")
+            return lbl
+
+        def _mk_table(self, headers, widths=None, parent=None):
+            tbl = QtWidgets.QTableWidget(0, len(headers), parent)
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setEditTriggers(
+                QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setSelectionBehavior(
+                QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            tbl.setSelectionMode(
+                QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            tbl.verticalHeader().setVisible(False)
+            tbl.horizontalHeader().setStretchLastSection(True)
+            tbl.setWordWrap(False)
+            for i, w in enumerate(widths or []):
+                tbl.setColumnWidth(i, int(w))
+            tbl.cellDoubleClicked.connect(
+                lambda r, _c, t=tbl: self._open_table_row(t, r))
+            return tbl
+
+        def _open_table_row(self, tbl, row):
+            try:
+                it = tbl.item(row, 0)
+                code = (it.data(QtCore.Qt.ItemDataRole.UserRole)
+                        if it is not None else "") or ""
+                if code:
+                    self.main.open_code(code)
+            except Exception:
+                pass
+
+        def _fill_table(self, tbl, rows, headers=None):
+            """rows: [(values, code, tag)]；tag: up/down/dim。"""
+            if headers is not None:
+                if tbl.columnCount() != len(headers):
+                    tbl.setColumnCount(len(headers))
+                tbl.setHorizontalHeaderLabels(headers)
+            tbl.setRowCount(len(rows))
+            for i, ent in enumerate(rows):
+                vals, code, tag = ent
+                if tag == "up":
+                    col = C_UP
+                elif tag == "down":
+                    col = C_DOWN
+                elif tag == "dim":
+                    col = C_AXIS
+                else:
+                    col = C_TITLE
+                for j in range(tbl.columnCount()):
+                    v = vals[j] if j < len(vals) else ""
+                    item = QtWidgets.QTableWidgetItem(str(v))
+                    item.setForeground(QtGui.QColor(col))
+                    if code:
+                        item.setData(QtCore.Qt.ItemDataRole.UserRole, code)
+                    tbl.setItem(i, j, item)
+
+        def _not_ready(self):
+            return ("未配置 Fuyao API Key：设置→数据源填写并保存"
+                    "（或环境变量 FUYAO_API_KEY）")
+
+        def _tab_page(self):
+            w = QtWidgets.QWidget()
+            lay = QtWidgets.QVBoxLayout(w)
+            lay.setContentsMargins(4, 4, 4, 4)
+            lay.setSpacing(3)
+            return w, lay
+
+        # ---------- 涨停情绪 ----------
+        def _build_limit_tab(self):
+            w, lay = self._tab_page()
+            top = QtWidgets.QHBoxLayout()
+            top.addWidget(QtWidgets.QLabel("视图"))
+            self.limit_view = QtWidgets.QComboBox()
+            self.limit_view.addItems(["涨停池", "炸板池", "跌停池", "连板天梯"])
+            top.addWidget(self.limit_view)
+            b = QtWidgets.QPushButton("刷新")
+            b.clicked.connect(lambda: self._load_limit(force=True))
+            top.addWidget(b)
+            top.addStretch(1)
+            lay.addLayout(top)
+            self.limit_stat = self._mk_label("首次打开自动加载 · 数据源 Fuyao")
+            lay.addWidget(self.limit_stat)
+            self.limit_sum = self._mk_label("")
+            lay.addWidget(self.limit_sum)
+            self.limit_tbl = self._mk_table(
+                ["代码", "名称", "连板", "涨停时间", "封单额",
+                 "开板", "涨停原因"],
+                [62, 84, 52, 66, 74, 42, 200])
+            lay.addWidget(self.limit_tbl, 1)
+            self.limit_view.currentIndexChanged.connect(
+                lambda _i: self._render_limit())
+            self.sub.addTab(w, "涨停情绪")
+
+        def _load_limit(self, force=False):
+            st = self._limit_state
+            if st["busy"]:
+                return
+            if (not force and st["loaded"]
+                    and time.time() - st["ts"] < 60):
+                return
+            sg = _sg()
+            if not sg._fuyao_ready():
+                self.limit_stat.setText(self._not_ready())
+                return
+            st["busy"] = True
+            self.limit_stat.setText("加载中…")
+
+            def work(prog):
+                return sg.fetch_fuyao_limit_overview()
+
+            wrk = Worker(work)
+
+            def done(data):
+                st["busy"] = False
+                st.update(data=data, loaded=True, ts=time.time())
+                try:
+                    self._render_limit()
+                except Exception as e:
+                    self.limit_stat.setText("渲染失败: " + str(e)[:120])
+
+            def fail(err):
+                st["busy"] = False
+                self.limit_stat.setText("加载失败: " + str(err)[:160])
+
+            wrk.result.connect(done)
+            wrk.error.connect(fail)
+            self.main._keep_worker(wrk)
+            wrk.start()
+
+        def _render_limit(self):
+            st = self._limit_state
+            d = st.get("data") or {}
+            if not st.get("loaded") and not d:
+                return
+            sg = _sg()
+            v = self.limit_view.currentText()
+            cols_map = {
+                "涨停池": [("代码", 62, "w"), ("名称", 84, "w"),
+                            ("连板", 52, "e"), ("涨停时间", 66, "center"),
+                            ("封单额", 74, "e"), ("开板", 42, "center"),
+                            ("涨停原因", 200, "w")],
+                "炸板池": [("代码", 62, "w"), ("名称", 84, "w"),
+                            ("涨幅%", 58, "e"), ("开板次数", 60, "center"),
+                            ("首封", 66, "center"), ("末封", 60, "center"),
+                            ("换手% / 成交额", 200, "w")],
+                "跌停池": [("代码", 62, "w"), ("名称", 84, "w"),
+                            ("跌幅%", 58, "e"), ("最后跌停", 66, "center"),
+                            ("换手%", 72, "e"), ("首次跌停", 60, "center"),
+                            ("", 200, "w")],
+                "连板天梯": [("日期", 70, "center"), ("2板", 90, "w"),
+                              ("3板", 90, "w"), ("4板", 90, "w"),
+                              ("5板", 90, "w"), ("6板", 90, "w"),
+                              ("7板+", 90, "w")],
+            }
+            cols = cols_map.get(v, cols_map["涨停池"])
+            headers = [c[0] for c in cols]
+            for i, c in enumerate(cols):
+                self.limit_tbl.setColumnWidth(i, int(c[1]))
+            stats = d.get("stats") or {}
+            seal = stats.get("seal_rate")
+            try:
+                seal_txt = (f"{float(seal) * 100:.1f}%"
+                            if seal is not None else "-")
+            except (TypeError, ValueError):
+                seal_txt = "-"
+            exact = stats.get("exact_boards") or []
+            try:
+                max_board = max((int(x.get("board_num") or 0)
+                                 for x in exact), default=0)
+            except Exception:
+                max_board = 0
+            pg = {str(x.get("board_level")): x
+                  for x in (stats.get("page_boards") or [])}
+
+            def _pb(level):
+                x = pg.get(level) or {}
+                cnt = x.get("stock_count")
+                pr = x.get("promotion_rate")
+                if cnt is None:
+                    return "-"
+                try:
+                    return (f"{int(cnt)}只(晋{float(pr) * 100:.0f}%)"
+                            if pr is not None else f"{int(cnt)}只")
+                except (TypeError, ValueError):
+                    return f"{cnt}只"
+
+            self.limit_sum.setText(
+                f"交易日 {stats.get('trade_date') or d.get('trade_date') or '-'}"
+                f" · 涨停 {stats.get('limit_up_stock_count', '-')} 只"
+                f" · 开板 {stats.get('open_stock_count', '-')} 只"
+                f" · 封板率 {seal_txt}"
+                f" · 触及涨停 {stats.get('touched_limit_up_stock_count', '-')}"
+                f" · 最高 {max_board or '-'} 连板\n"
+                f"晋级：2板 {_pb('two')} · 3板 {_pb('three')} · "
+                f"4板 {_pb('four')} · 5板+ {_pb('five_plus')}")
+            rows = []
+            if v == "涨停池":
+                for it in ((d.get("up") or {}).get("item") or []):
+                    th = str(it.get("thscode") or "")
+                    code = sg._fuyao_code_from_thscode(th) or th
+                    rows.append(((
+                        it.get("ticker") or code,
+                        it.get("name") or "",
+                        it.get("continue_day_text")
+                        or str(it.get("continue_day_cnt") or "-"),
+                        it.get("limit_up_time") or "-",
+                        sg._fuyao_fmt_money(it.get("seal_money")),
+                        "-" if it.get("open_times") is None
+                        else str(it.get("open_times")),
+                        it.get("limit_up_reason") or "-"), code, "up"))
+            elif v == "炸板池":
+                for it in ((d.get("break") or {}).get("item") or []):
+                    th = str(it.get("thscode") or "")
+                    code = sg._fuyao_code_from_thscode(th) or th
+                    chg = it.get("price_change_ratio_pct")
+                    c_txt = f"{float(chg):+.2f}%" if chg is not None else "-"
+                    tr = it.get("turnover_ratio_pct")
+                    rows.append(((
+                        it.get("ticker") or code,
+                        it.get("name") or "",
+                        c_txt,
+                        str(it.get("open_times") or "-"),
+                        it.get("first_seal_time") or "-",
+                        it.get("last_seal_time") or "-",
+                        (f"{float(tr):.2f}% · " if tr is not None else "")
+                        + sg._fuyao_fmt_money(it.get("turnover"))),
+                        code, "up"))
+            elif v == "跌停池":
+                for it in ((d.get("down") or {}).get("item") or []):
+                    th = str(it.get("thscode") or "")
+                    code = sg._fuyao_code_from_thscode(th) or th
+                    chg = it.get("price_change_ratio_pct")
+                    c_txt = f"{float(chg):+.2f}%" if chg is not None else "-"
+                    tr = it.get("turnover_ratio_pct")
+                    rows.append(((
+                        it.get("ticker") or code,
+                        it.get("name") or "",
+                        c_txt,
+                        it.get("last_limit_time") or "-",
+                        f"{float(tr):.2f}%" if tr is not None else "-",
+                        it.get("first_limit_time") or "-", ""),
+                        code, "down"))
+            else:
+                ladder = (d.get("ladder") or {}).get("item") or []
+                for day in ladder:
+                    boards = day.get("boards") or {}
+
+                    def _b(key):
+                        arr = boards.get(key) or []
+                        if not arr:
+                            return "-"
+                        names = [str(x.get("name") or x.get("ticker") or "")
+                                 for x in arr[:5]]
+                        more = f" +{len(arr) - 5}" if len(arr) > 5 else ""
+                        return f"{len(arr)}只: " + ",".join(names) + more
+
+                    rows.append(((day.get("date") or "-",
+                                  _b("two_board"), _b("three_board"),
+                                  _b("four_board"), _b("five_board"),
+                                  _b("six_board"), _b("seven_over")),
+                                 "", ""))
+            real_n = len(rows)
+            if not rows:
+                rows.append((("暂无数据",) + ("",) * (len(headers) - 1),
+                             "", "dim"))
+            self._fill_table(self.limit_tbl, rows, headers)
+            errs = [f"{k}={d.get(k + '_err')}" for k in
+                    ("up", "break", "down", "ladder") if d.get(k + "_err")]
+            self.limit_stat.setText(
+                f"视图 {v} · {real_n} 条 · 更新 {time.strftime('%H:%M:%S')}"
+                + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
+
+        # ---------- 热股雷达 ----------
+        def _build_hot_tab(self):
+            w, lay = self._tab_page()
+            top = QtWidgets.QHBoxLayout()
+            top.addWidget(QtWidgets.QLabel("周期"))
+            self.hot_period = QtWidgets.QComboBox()
+            self.hot_period.addItems(["24小时榜", "小时榜"])
+            top.addWidget(self.hot_period)
+            b = QtWidgets.QPushButton("刷新")
+            b.clicked.connect(lambda: self._load_hot(force=True))
+            top.addWidget(b)
+            top.addStretch(1)
+            lay.addLayout(top)
+            self.hot_stat = self._mk_label("首次打开自动加载 · 数据源 Fuyao")
+            lay.addWidget(self.hot_stat)
+            sp = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+            headers = ["排", "代码", "名称", "热度", "变动"]
+            widths = [28, 56, 74, 56, 44]
+            box1 = QtWidgets.QGroupBox("热股榜")
+            l1 = QtWidgets.QVBoxLayout(box1)
+            l1.setContentsMargins(3, 8, 3, 3)
+            self.hot_tbl_hot = self._mk_table(headers, widths)
+            l1.addWidget(self.hot_tbl_hot)
+            sp.addWidget(box1)
+            box2 = QtWidgets.QGroupBox("飙升榜")
+            l2 = QtWidgets.QVBoxLayout(box2)
+            l2.setContentsMargins(3, 8, 3, 3)
+            self.hot_tbl_sky = self._mk_table(headers, widths)
+            l2.addWidget(self.hot_tbl_sky)
+            sp.addWidget(box2)
+            lay.addWidget(sp, 1)
+            self.hot_period.currentIndexChanged.connect(
+                lambda _i: self._load_hot(force=True))
+            self.sub.addTab(w, "热股雷达")
+
+        def _load_hot(self, force=False):
+            st = self._hot_state
+            if st["busy"]:
+                return
+            if (not force and st["loaded"]
+                    and time.time() - st["ts"] < 60):
+                return
+            sg = _sg()
+            if not sg._fuyao_ready():
+                self.hot_stat.setText(self._not_ready())
+                return
+            per = "hour" if self.hot_period.currentIndex() == 1 else "day"
+            st["busy"] = True
+            self.hot_stat.setText("加载中…")
+
+            def work(prog):
+                return sg.fetch_fuyao_hot_radar(per, 30)
+
+            wrk = Worker(work)
+
+            def done(data):
+                st["busy"] = False
+                st.update(data=data, loaded=True, ts=time.time())
+                try:
+                    self._render_hot()
+                except Exception as e:
+                    self.hot_stat.setText("渲染失败: " + str(e)[:120])
+
+            def fail(err):
+                st["busy"] = False
+                self.hot_stat.setText("加载失败: " + str(err)[:160])
+
+            wrk.result.connect(done)
+            wrk.error.connect(fail)
+            self.main._keep_worker(wrk)
+            wrk.start()
+
+        def _render_hot(self):
+            st = self._hot_state
+            d = st.get("data") or {}
+            if not st.get("loaded") and not d:
+                return
+            sg = _sg()
+
+            def fill(tbl, items):
+                rows = []
+                for it in items or []:
+                    th = str(it.get("thscode") or "").upper()
+                    code = sg._fuyao_code_from_thscode(th) or th
+                    rc = it.get("rank_change")
+                    try:
+                        rcn = int(rc) if rc is not None else None
+                    except (TypeError, ValueError):
+                        rcn = None
+                    if rcn is None:
+                        chg = "-"
+                    elif rcn > 0:
+                        chg = f"↑{rcn}"
+                    elif rcn < 0:
+                        chg = f"↓{-rcn}"
+                    else:
+                        chg = "—"
+                    tag = ("up" if rcn > 0 else
+                           ("down" if rcn < 0 else ""))
+                    rows.append(((
+                        it.get("rank") if it.get("rank") is not None else "-",
+                        it.get("ticker") or code[2:],
+                        it.get("name") or "",
+                        it.get("heat") or "-", chg), code, tag))
+                self._fill_table(tbl, rows)
+
+            fill(self.hot_tbl_hot, (d.get("hot") or {}).get("item"))
+            fill(self.hot_tbl_sky, (d.get("skyrocket") or {}).get("item"))
+            errs = [f"{k}={d.get(k + '_err')}" for k in
+                    ("hot", "skyrocket") if d.get(k + "_err")]
+            per = "24小时榜" if d.get("period") == "day" else "小时榜"
+            nh = len((d.get("hot") or {}).get("item") or [])
+            ns = len((d.get("skyrocket") or {}).get("item") or [])
+            self.hot_stat.setText(
+                f"{per} · 热股 {nh} / 飙升 {ns} · 更新 {time.strftime('%H:%M:%S')}"
+                + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
+
+        # ---------- 龙虎榜 ----------
+        def _build_dragon_tab(self):
+            w, lay = self._tab_page()
+            top = QtWidgets.QHBoxLayout()
+            top.addWidget(QtWidgets.QLabel("榜单"))
+            self.dt_board = QtWidgets.QComboBox()
+            self.dt_board.addItems(["全部", "机构榜", "游资榜"])
+            top.addWidget(self.dt_board)
+            b = QtWidgets.QPushButton("刷新")
+            b.clicked.connect(lambda: self._load_dragon(force=True))
+            top.addWidget(b)
+            top.addStretch(1)
+            lay.addLayout(top)
+            self.dragon_stat = self._mk_label("首次打开自动加载 · 数据源 Fuyao")
+            lay.addWidget(self.dragon_stat)
+            self.dragon_stack = QtWidgets.QStackedWidget()
+            self.dragon_tbl_stock = self._mk_table(
+                ["代码", "名称", "涨跌%", "净买入", "净占比",
+                 "机构净买", "游资净买", "区间", "上榜原因 / 概念"],
+                [50, 66, 54, 68, 54, 68, 68, 38, 220])
+            self.dragon_tbl_hm = self._mk_table(
+                ["游资", "净买入", "关联股票"],
+                [82, 78, 320])
+            self.dragon_stack.addWidget(self.dragon_tbl_stock)
+            self.dragon_stack.addWidget(self.dragon_tbl_hm)
+            lay.addWidget(self.dragon_stack, 1)
+            self.dt_board.currentIndexChanged.connect(
+                lambda _i: self._load_dragon(force=True))
+            self.sub.addTab(w, "龙虎榜")
+
+        def _load_dragon(self, force=False):
+            st = self._dragon_state
+            if st["busy"]:
+                return
+            if (not force and st["loaded"]
+                    and time.time() - st["ts"] < 60):
+                return
+            sg = _sg()
+            if not sg._fuyao_ready():
+                self.dragon_stat.setText(self._not_ready())
+                return
+            bt = ("all", "org", "hot_money")[self.dt_board.currentIndex()]
+            st["busy"] = True
+            self.dragon_stat.setText("加载中…")
+
+            def work(prog):
+                return sg.fetch_fuyao_dragon_tiger(bt)
+
+            wrk = Worker(work)
+
+            def done(data):
+                st["busy"] = False
+                st.update(data=data, loaded=True, ts=time.time())
+                try:
+                    self._render_dragon()
+                except Exception as e:
+                    self.dragon_stat.setText("渲染失败: " + str(e)[:120])
+
+            def fail(err):
+                st["busy"] = False
+                self.dragon_stat.setText("加载失败: " + str(err)[:160])
+
+            wrk.result.connect(done)
+            wrk.error.connect(fail)
+            self.main._keep_worker(wrk)
+            wrk.start()
+
+        def _render_dragon(self):
+            st = self._dragon_state
+            d = st.get("data") or {}
+            if not st.get("loaded") and not d:
+                return
+            sg = _sg()
+            bt = d.get("board_type") or "all"
+
+            def _pct(v, mult=True):
+                if v is None:
+                    return "-"
+                try:
+                    x = float(v) * (100 if mult else 1)
+                    return f"{x:+.2f}%"
+                except (TypeError, ValueError):
+                    return "-"
+
+            if bt == "hot_money":
+                self.dragon_stack.setCurrentIndex(1)
+                items = d.get("hot_money_items") or []
+                rows = []
+                for it in items:
+                    rec = it.get("rows") or []
+                    names = "、".join(
+                        f"{r.get('name') or r.get('ticker') or ''}"
+                        f"({r.get('ticker') or ''})" for r in rec[:12])
+                    if len(rec) > 12:
+                        names += f" …+{len(rec) - 12}"
+                    rows.append(((
+                        it.get("name") or "-",
+                        sg._fuyao_fmt_money(it.get("buying")),
+                        names or "-"), "", ""))
+                if not rows:
+                    rows.append((("暂无数据", "", ""), "", "dim"))
+                self._fill_table(self.dragon_tbl_hm, rows)
+                cnt = f"{len(items)} 游资 / {d.get('stock_count', '-')} 股"
+            else:
+                self.dragon_stack.setCurrentIndex(0)
+                items = d.get("stock_items") or []
+                rows = []
+                for it in items:
+                    th = str(it.get("thscode") or "")
+                    code = sg._fuyao_code_from_thscode(th) or th
+                    chg = it.get("change")
+                    try:
+                        chgn = float(chg) if chg is not None else 0.0
+                    except (TypeError, ValueError):
+                        chgn = 0.0
+                    tag = ("up" if chgn > 0 else
+                           ("down" if chgn < 0 else ""))
+                    reasons = []
+                    lr = it.get("limit_reason")
+                    if lr:
+                        reasons.append(str(lr))
+                    cl = [str(x.get("name")) for x in
+                          (it.get("concept_list") or [])
+                          if isinstance(x, dict) and x.get("name")]
+                    if cl:
+                        reasons.append("概念:" + ",".join(cl[:4]))
+                    rd = it.get("range_days")
+                    rows.append(((
+                        it.get("ticker") or code[2:],
+                        it.get("name") or "",
+                        _pct(chg),
+                        sg._fuyao_fmt_money(it.get("net_value")),
+                        _pct(it.get("net_rate")),
+                        sg._fuyao_fmt_money(it.get("org_net_value")),
+                        sg._fuyao_fmt_money(it.get("hot_money_net_value")),
+                        f"{rd}日" if rd else "-",
+                        "；".join(reasons) or "-"), code, tag))
+                if not rows:
+                    rows.append((("暂无数据",) + ("",) * 8, "", "dim"))
+                self._fill_table(self.dragon_tbl_stock, rows)
+                cnt = f"股票 {d.get('stock_count', '-')} 只"
+            self.dragon_stat.setText(
+                f"{d.get('trade_date') or '-'} · {self.dt_board.currentText()}"
+                f" · {cnt} · 记录 {d.get('count', '-')}"
+                f" · 更新 {time.strftime('%H:%M:%S')}")
+
+        # ---------- 异动监控 ----------
+        def _build_anomaly_tab(self):
+            w, lay = self._tab_page()
+            top = QtWidgets.QHBoxLayout()
+            b = QtWidgets.QPushButton("刷新")
+            b.clicked.connect(lambda: self._load_anomaly(force=True))
+            top.addWidget(b)
+            self.anom_only = QtWidgets.QCheckBox("仅看有异动")
+            self.anom_only.toggled.connect(lambda _v: self._render_anomaly())
+            top.addWidget(self.anom_only)
+            top.addStretch(1)
+            lay.addLayout(top)
+            self.anom_stat = self._mk_label("首次打开自动加载 · 数据源 Fuyao")
+            lay.addWidget(self.anom_stat)
+            self.anom_tbl_watch = self._mk_table(
+                ["代码", "名称", "现价", "涨跌%", "异动标签",
+                 "异动解读", "关键词"],
+                [48, 58, 48, 52, 80, 170, 80])
+            lay.addWidget(self.anom_tbl_watch, 3)
+            ttl = QtWidgets.QLabel("当前严重异动 / 重点监控")
+            ttl.setStyleSheet(f"color:{C_TITLE};")
+            lay.addWidget(ttl)
+            self.anom_tbl_mon = self._mk_table(
+                ["代码", "名称", "类型", "开始", "结束"],
+                [58, 76, 84, 68, 68])
+            lay.addWidget(self.anom_tbl_mon, 1)
+            self.sub.addTab(w, "异动监控")
+
+        def _load_anomaly(self, force=False):
+            st = self._anom_state
+            if st["busy"]:
+                return
+            if (not force and st["loaded"]
+                    and time.time() - st["ts"] < 60):
+                return
+            sg = _sg()
+            if not sg._fuyao_ready():
+                self.anom_stat.setText(self._not_ready()[:120])
+                return
+            codes = list(_load_ini_codes("cn") or [])
+            if not codes:
+                self.anom_stat.setText(
+                    "自选池（A股）为空：请先在左侧添加自选股后刷新")
+                return
+            st["busy"] = True
+            self.anom_stat.setText("加载中…")
+
+            def work(prog):
+                return sg.fetch_fuyao_watchlist_anomaly(codes)
+
+            wrk = Worker(work)
+
+            def done(data):
+                st["busy"] = False
+                st.update(data=data, loaded=True, ts=time.time())
+                try:
+                    self._render_anomaly()
+                except Exception as e:
+                    self.anom_stat.setText("渲染失败: " + str(e)[:120])
+
+            def fail(err):
+                st["busy"] = False
+                self.anom_stat.setText("加载失败: " + str(err)[:140])
+
+            wrk.result.connect(done)
+            wrk.error.connect(fail)
+            self.main._keep_worker(wrk)
+            wrk.start()
+
+        def _render_anomaly(self):
+            st = self._anom_state
+            d = st.get("data") or {}
+            if not st.get("loaded") and not d:
+                return
+            sg = _sg()
+            quotes = d.get("quotes") or {}
+            anoms = d.get("anomalies") or []
+            by_th = {}
+            for it in anoms:
+                th = str(it.get("thscode") or "").upper()
+                if not th:
+                    continue
+                rec = by_th.setdefault(th, {"tags": [], "content": [],
+                                            "kw": []})
+                tg = it.get("tag_name")
+                if tg and tg not in rec["tags"]:
+                    rec["tags"].append(tg)
+                ct = it.get("analysis_content")
+                if ct and ct not in rec["content"]:
+                    rec["content"].append(ct)
+                for k in (it.get("keyword_list") or []):
+                    if k and k not in rec["kw"]:
+                        rec["kw"].append(k)
+            codes = list(_load_ini_codes("cn") or [])
+            rows_w = []
+            for c in codes:
+                s = str(c).strip().lower()
+                th = (sg._fuyao_thscode(s) or "").upper()
+                q = quotes.get(s) or quotes.get(c) or {}
+                rec = by_th.get(th) or {}
+                has_anom = bool(rec.get("tags") or rec.get("content")
+                                or rec.get("kw"))
+                if self.anom_only.isChecked() and not has_anom:
+                    continue
+                px = q.get("price")
+                try:
+                    pxn = float(px) if px is not None else 0.0
+                except (TypeError, ValueError):
+                    pxn = 0.0
+                prev = q.get("prev_close")
+                try:
+                    prevn = float(prev) if prev is not None else 0.0
+                except (TypeError, ValueError):
+                    prevn = 0.0
+                chg = q.get("chg")
+                if chg is None and pxn > 0 and prevn > 0:
+                    chg = (pxn / prevn - 1) * 100
+                try:
+                    chgn = float(chg) if chg is not None else 0.0
+                except (TypeError, ValueError):
+                    chgn = 0.0
+                tag = ("up" if chgn > 0 else
+                       ("down" if chgn < 0 else ""))
+                tags = "、".join(rec.get("tags") or []) or (
+                    "今日无异动" if by_th else "-")
+                content = "；".join(rec.get("content") or []) or "-"
+                kw = "、".join(rec.get("kw") or []) or "-"
+                disp = s[2:] if len(s) == 8 and s[:2] in (
+                    "sh", "sz", "bj") else s
+                rows_w.append(((
+                    disp, q.get("name") or "-",
+                    f"{pxn:.2f}" if pxn > 0 else "-",
+                    f"{chgn:+.2f}%" if (pxn > 0 or chg is not None) else "-",
+                    tags, content, kw), th or s, tag))
+            if not rows_w:
+                rows_w.append((("暂无自选股/符合条件记录",) + ("",) * 6,
+                               "", "dim"))
+            self._fill_table(self.anom_tbl_watch, rows_w)
+            mon = (d.get("monitor") or {}).get("item") or []
+
+            def _dstr(ms):
+                try:
+                    if not ms:
+                        return "-"
+                    return sg._fuyao_dt(ms).strftime("%Y-%m-%d")
+                except Exception:
+                    return "-"
+
+            rows_m = []
+            for it in mon:
+                th = str(it.get("thscode") or "").upper()
+                code = sg._fuyao_code_from_thscode(th) or ""
+                disp = code[2:] if len(code) == 8 else (
+                    th.split(".")[0] if th else "-")
+                rows_m.append(((
+                    disp or "-", it.get("name") or "-",
+                    it.get("monitor_label") or "-",
+                    _dstr(it.get("start_date_ms")),
+                    _dstr(it.get("end_date_ms"))), code or th, ""))
+            if not rows_m:
+                rows_m.append((("暂无记录",) + ("",) * 4, "", "dim"))
+            self._fill_table(self.anom_tbl_mon, rows_m)
+            errs = [f"{k}={v}" for k, v in
+                    (d.get("errors") or {}).items()]
+            self.anom_stat.setText(
+                f"自选A股 {len(codes)} 只 · 异动 {len(by_th)} 只"
+                f" · 监控 {len(mon)} 条 · {time.strftime('%H:%M:%S')}"
+                + ((" · 部分失败 " + "; ".join(errs)) if errs else ""))
+
+        # ---------- 热力图 ----------
+        def _build_heat_tab(self):
             w_heat = QtWidgets.QWidget()
             lh = QtWidgets.QVBoxLayout(w_heat)
             hh = QtWidgets.QHBoxLayout()
             bh = QtWidgets.QPushButton("刷新")
             bh.clicked.connect(self._load_fy_heat)
+            self.fy_heat_back = QtWidgets.QPushButton("← 全部")
+            self.fy_heat_back.setVisible(False)
+            self.fy_heat_back.clicked.connect(
+                lambda: self.fy_heat_canvas.set_focus(None))
             self.fy_heat_lbl = QtWidgets.QLabel("当日全市场热力图")
             self.fy_heat_lbl.setStyleSheet(f"color:{C_AXIS};")
             hh.addWidget(bh)
+            hh.addWidget(self.fy_heat_back)
             hh.addWidget(self.fy_heat_lbl, 1)
             lh.addLayout(hh)
-            self.fy_heat_canvas = HeatmapCanvas()
-            self.fy_heat_canvas.openCode.connect(main.open_code)
-            self.fy_heat_canvas.hoverCode.connect(main.status_msg)
+            self.fy_heat_canvas = HeatmapCanvas(compact=True)
+            self.fy_heat_canvas.openCode.connect(self.main.open_code)
+            self.fy_heat_canvas.hoverCode.connect(self.main.status_msg)
+            self.fy_heat_canvas.focusChanged.connect(
+                lambda n: self.fy_heat_back.setVisible(bool(n)))
             lh.addWidget(self.fy_heat_canvas, 1)
-            sub.addTab(w_heat, "热力图")
-            self.views["热力图"] = QtWidgets.QTextBrowser()
-            self._loaded = set()
-            sub.currentChanged.connect(self._tab_changed)
+            self.sub.addTab(w_heat, "热力图")
 
         def _tab_changed(self, idx):
             title = self.sub.tabText(idx)
@@ -3908,18 +6145,10 @@ if QT_AVAILABLE:
                       "热力图": self._load_fy_heat}.get(title)
                 if fn:
                     fn()
-
-        def _run(self, title, fn, fmt):
-            tb = self.views[title]
-
-            def work(prog):
-                return fn()
-
-            w = Worker(work)
-            w.result.connect(lambda r: tb.setPlainText(fmt(r)))
-            w.error.connect(lambda e: tb.setPlainText("获取失败: " + str(e)))
-            self.main._keep_worker(w)
-            w.start()
+            try:
+                self.main._session_save_later()
+            except Exception:
+                pass
 
         def _load_fy_heat(self):
             if not _sg()._fuyao_ready():
@@ -3940,41 +6169,6 @@ if QT_AVAILABLE:
                 "失败: " + str(e)[:60]))
             self.main._keep_worker(w)
             w.start()
-
-        def _load_limit(self):
-            def fmt(lo):
-                sg = _sg()
-                b = sg._ai_fy_limit_brief(lo, limit=20, pool="all")
-                import json
-                return json.dumps(b, ensure_ascii=False, indent=1)
-            self._run("涨停情绪", lambda: _sg().fetch_fuyao_limit_overview(),
-                      fmt)
-
-        def _load_hot(self):
-            per = "hour" if self.hot_period.currentIndex() == 1 else "day"
-
-            def fmt(d):
-                import json
-                return json.dumps(d, ensure_ascii=False, indent=1)[:12000]
-            self._run("热股雷达", lambda: _sg().fetch_fuyao_hot_radar(per, 30),
-                      fmt)
-
-        def _load_dragon(self):
-            bt = ("all", "org", "hot_money")[self.dt_board.currentIndex()]
-
-            def fmt(d):
-                import json
-                return json.dumps(d, ensure_ascii=False, indent=1)[:12000]
-            self._run("龙虎榜", lambda: _sg().fetch_fuyao_dragon_tiger(bt), fmt)
-
-        def _load_anomaly(self):
-            codes = _load_ini_codes()
-
-            def fmt(d):
-                import json
-                return json.dumps(d, ensure_ascii=False, indent=1)[:12000]
-            self._run("异动监控",
-                      lambda: _sg().fetch_fuyao_watchlist_anomaly(codes), fmt)
 
 
     # ---------------- 右侧栏内置插件（Qt 原生，与 Tk 插件数据文件互通） ----------------
@@ -6987,8 +9181,13 @@ if QT_AVAILABLE:
             super().__init__()
             self.res = None
             self._workers = []
+            self._auto_lines = {}       # {full_code: auto_lines dict} 会话缓存
+            self._auto_busy = False
+            self._auto_gen = 0
             self.ai_text = ""
             self._last_chart_page = None
+            self._restoring_session = False
+            self._session_timer = None
             self._status_holder = QtWidgets.QLabel("就绪")
             cp = _read_ini()
             _mk = (cp.get("ui", "market", fallback="cn") or "cn").strip().lower()
@@ -7016,13 +9215,20 @@ if QT_AVAILABLE:
             self._sector_timer.timeout.connect(self._refresh_sectors)
             self._sector_timer.start()
             self._refresh_sectors()
-            # 启动时打开首页或恢复自选首只
-            codes = _load_ini_codes(self._market_key)
-            if codes:
-                self.code_edit.setText(codes[0])
-                self._new_chart_tab(codes[0])
-            else:
-                self.open_home_tab()
+            # 启动时恢复上次会话（标签页/右侧面板/龙虎榜子页），
+            # 无会话记录时回退：打开自选首只或首页
+            restored = False
+            try:
+                restored = self._restore_qt_session()
+            except Exception:
+                restored = False
+            if not restored:
+                codes = _load_ini_codes(self._market_key)
+                if codes:
+                    self.code_edit.setText(codes[0])
+                    self._new_chart_tab(codes[0])
+                else:
+                    self.open_home_tab()
 
         def _apply_style(self):
             # v7.7.3：对齐 Tk 高对比「交易所 / 同花顺 Win 版」观感——
@@ -7227,6 +9433,15 @@ QTabBar::tab:selected {
 }
 QTabBar::tab:hover { background:%(hover)s; color:%(title)s; }
 QTabBar::close-button { subcontrol-position:right; }
+QPushButton#tabPlus {
+    background:transparent; color:%(title)s;
+    border:1px solid transparent; padding:0px;
+    min-height:0px; font-size:13px; font-weight:bold;
+}
+QPushButton#tabPlus:hover {
+    background:%(hover)s; border:1px solid %(border)s;
+}
+QPushButton#tabPlus:pressed { background:%(field)s; }
 QSplitter::handle { background:#1e1e1e; }
 QSplitter::handle:horizontal { width:4px; }
 QSplitter::handle:vertical { height:4px; }
@@ -7715,11 +9930,22 @@ QToolTip {
             self.tabs.tabBar().customContextMenuRequested.connect(
                 self._tab_ctx_menu)
             self.tabs.tabBar().installEventFilter(self)
-            plus = QtWidgets.QPushButton("+")
-            plus.setFixedWidth(28)
+            try:
+                self.tabs.tabBar().tabMoved.connect(
+                    lambda *_: (self._place_tab_plus(),
+                                self._session_save_later()))
+            except Exception:
+                pass
+            # v7.7.8：Chrome 风格“+”紧贴最后一个标签右侧（不再放右上角）
+            plus = QtWidgets.QPushButton("+", self.tabs.tabBar())
+            plus.setObjectName("tabPlus")
+            plus.setFixedSize(24, 20)
             plus.setToolTip("新建标签页（新标签页 / 超图表）")
+            plus.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            plus.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
             plus.clicked.connect(self.open_home_tab)
-            self.tabs.setCornerWidget(plus, QtCore.Qt.Corner.TopRightCorner)
+            self._tab_plus = plus
+            plus.show()
             body.addWidget(self.tabs)
             self._tab_meta = {}
             self._tool_widgets = {}
@@ -8749,7 +10975,8 @@ QToolTip {
                     self._refresh_chart_tab_title(pg)
                     return
 
-        def _add_tab(self, widget, title, kind, meta=None, replace_home=False):
+        def _add_tab(self, widget, title, kind, meta=None, replace_home=False,
+                     select=True):
             if replace_home:
                 i = self.tabs.currentIndex()
                 cur = self.tabs.widget(i)
@@ -8759,8 +10986,190 @@ QToolTip {
                     cur.deleteLater()
             idx = self.tabs.addTab(widget, title)
             self._tab_meta[id(widget)] = {"kind": kind, **(meta or {})}
-            self.tabs.setCurrentIndex(idx)
+            if select:
+                self.tabs.setCurrentIndex(idx)
+            QtCore.QTimer.singleShot(0, self._place_tab_plus)
+            self._session_save_later()
             return idx
+
+        # ---------------- Qt 会话持久化（v7.7.9） ----------------
+        def _session_save_later(self):
+            if getattr(self, "_restoring_session", False):
+                return
+            try:
+                if getattr(self, "_session_timer", None) is None:
+                    self._session_timer = QtCore.QTimer(self)
+                    self._session_timer.setSingleShot(True)
+                    self._session_timer.setInterval(350)
+                    self._session_timer.timeout.connect(
+                        self._save_qt_session)
+                self._session_timer.start()
+            except Exception:
+                pass
+
+        def _save_qt_session(self):
+            if getattr(self, "_restoring_session", False):
+                return
+            try:
+                cp = _read_ini()
+                if not cp.has_section("ui"):
+                    cp.add_section("ui")
+                tabs = []
+                for i in range(self.tabs.count()):
+                    w = self.tabs.widget(i)
+                    meta = self._tab_meta.get(id(w)) or {}
+                    kind = meta.get("kind")
+                    if kind == "chart":
+                        page = w
+                        tabs.append({
+                            "kind": "chart",
+                            "name": str(getattr(page, "name", "布局")),
+                            "split": int(getattr(page, "split", 1) or 1),
+                            "active": int(getattr(page, "active_idx", 0) or 0),
+                            "symbols": [getattr(p, "code", "") or ""
+                                        for p in (getattr(page, "panes", []) or [])],
+                        })
+                    elif kind == "tool":
+                        key = meta.get("key") or ""
+                        if key:
+                            tabs.append({"kind": "tool", "key": key})
+                    elif kind == "home":
+                        tabs.append({"kind": "home"})
+                cp.set("ui", "qt_tabs", json.dumps(tabs, ensure_ascii=False))
+                cp.set("ui", "qt_tab_active", str(self.tabs.currentIndex()))
+                cp.set("ui", "qt_rt_panel", self.rt_combo.currentText())
+                fy = getattr(self, "panel_fy", None)
+                if fy is not None:
+                    cp.set("ui", "qt_fy_tab",
+                           fy.sub.tabText(fy.sub.currentIndex()))
+                _write_ini_atomic(cp)
+            except Exception:
+                pass
+
+        def _restore_qt_session(self):
+            cp = _read_ini()
+            raw = cp.get("ui", "qt_tabs", fallback="")
+            self._restoring_session = True
+            restored = False
+            try:
+                tabs = []
+                if raw:
+                    try:
+                        tabs = json.loads(raw)
+                    except Exception:
+                        tabs = []
+                if isinstance(tabs, list):
+                    for ent in tabs:
+                        if not isinstance(ent, dict):
+                            continue
+                        kind = ent.get("kind")
+                        if kind == "chart":
+                            try:
+                                syms = [str(x or "") for x in
+                                        (ent.get("symbols") or [])]
+                                split = int(ent.get("split") or 1)
+                            except Exception:
+                                syms, split = [], 1
+                            if split not in (1, 2, 4):
+                                split = 1
+                            name = str(ent.get("name")
+                                       or f"布局{len(self._chart_pages) + 1}")
+                            page = ChartTabPage(self, name=name,
+                                                split=split, symbols=syms)
+                            self._chart_pages.append(page)
+                            self._last_chart_page = page
+                            self._add_tab(page, name, "chart",
+                                          {"page": page}, select=False)
+                            page.update_style()
+                            try:
+                                ai = int(ent.get("active") or 0)
+                                ai = max(0, min(ai, len(page.panes) - 1))
+                                page.active_idx = ai
+                                page._focus(page.panes[ai])
+                            except Exception:
+                                pass
+                            self._refresh_chart_tab_title(page)
+                            restored = True
+                        elif kind == "tool":
+                            key = str(ent.get("key") or "")
+                            if key:
+                                w = self._make_tool_page(key)
+                                if w is not None:
+                                    self._tool_widgets[key] = w
+                                    self._add_tab(w, key, "tool",
+                                                  {"key": key},
+                                                  replace_home=False,
+                                                  select=False)
+                                    self._schedule_tool_refresh(key, w)
+                                    restored = True
+                        elif kind == "home":
+                            page = HomePage()
+                            page.openTool.connect(self.open_tool_tab)
+                            page.openChart.connect(
+                                lambda mode: self._new_chart_tab(
+                                    symbol=self._current_symbol(),
+                                    replace_home=True)
+                                if mode == "home" else self._new_chart_tab())
+                            self._add_tab(page, "新标签页", "home",
+                                          select=False)
+                            restored = True
+                # 右侧面板与 Fuyao 子页（含龙虎榜）
+                fy = getattr(self, "panel_fy", None)
+                fy_name = (cp.get("ui", "qt_fy_tab", fallback="")
+                           or "").strip()
+                if fy is not None and fy_name:
+                    for i in range(fy.sub.count()):
+                        if fy.sub.tabText(i).strip() == fy_name:
+                            fy.sub.setCurrentIndex(i)
+                            break
+                rt_name = (cp.get("ui", "qt_rt_panel", fallback="")
+                           or "").strip()
+                if rt_name and rt_name in self.rt_names:
+                    self._switch_rt(rt_name)
+                if restored:
+                    try:
+                        ai = int(cp.get("ui", "qt_tab_active",
+                                        fallback="0") or 0)
+                    except Exception:
+                        ai = 0
+                    if 0 <= ai < self.tabs.count():
+                        self.tabs.setCurrentIndex(ai)
+                    elif self.tabs.count():
+                        self.tabs.setCurrentIndex(0)
+                    cur = self.tabs.currentWidget()
+                    if self._tab_kind(cur) == "chart":
+                        self._last_chart_page = cur
+                    p = self.current_pane()
+                    if p and p.code:
+                        self.code_edit.setText(p.code)
+            finally:
+                self._restoring_session = False
+            return restored
+
+        def _place_tab_plus(self):
+            """把“+”按钮定位到最后一个标签右侧（Chrome 风格，v7.7.8）。"""
+            btn = getattr(self, "_tab_plus", None)
+            if btn is None:
+                return
+            try:
+                bar = self.tabs.tabBar()
+                bh = max(1, bar.height())
+                n = bar.count()
+                if n > 0:
+                    r = bar.tabRect(n - 1)
+                    x = r.right() + 4
+                    h = max(14, min(btn.height() or 20, bh - 2))
+                    y = max(0, r.top() + max(0, (r.height() - h) // 2))
+                else:
+                    x, y, h = 4, 2, max(14, bh - 4)
+                w = 24
+                x = min(max(0, x), max(0, bar.width() - w - 2))
+                y = min(max(0, y), max(0, bh - h - 1))
+                btn.setGeometry(int(x), int(y), int(w), int(h))
+                btn.raise_()
+                btn.show()
+            except Exception:
+                pass
 
         def _tab_kind(self, widget=None):
             w = widget if widget is not None else self.tabs.currentWidget()
@@ -8840,6 +11249,18 @@ QToolTip {
                 return MultiChartPage(self)
             return ToolPage(self, key)
 
+        def _schedule_tool_refresh(self, key, w):
+            if key in ("热力图", "行业强度", "多股同屏"):
+                QtCore.QTimer.singleShot(80, w.refresh)
+            elif key == "信号胜率":
+                QtCore.QTimer.singleShot(100, w.auto_run)
+            elif key == "基本面":
+                try:
+                    if w.code.text().strip():
+                        QtCore.QTimer.singleShot(100, w.fetch)
+                except Exception:
+                    pass
+
         def open_tool_tab(self, key):
             w = self._tool_widgets.get(key)
             if w is not None:
@@ -8851,17 +11272,7 @@ QToolTip {
             self._tool_widgets[key] = w
             self._add_tab(w, key, "tool", {"key": key},
                           replace_home=True)
-            if key == "热力图":
-                QtCore.QTimer.singleShot(80, w.refresh)
-            elif key == "行业强度":
-                QtCore.QTimer.singleShot(80, w.refresh)
-            elif key == "多股同屏":
-                QtCore.QTimer.singleShot(80, w.refresh)
-            elif key == "信号胜率":
-                QtCore.QTimer.singleShot(100, w.auto_run)
-            elif key == "基本面":
-                if w.code.text().strip():
-                    QtCore.QTimer.singleShot(100, w.fetch)
+            self._schedule_tool_refresh(key, w)
             return w
 
         def _open_tools_menu(self):
@@ -8911,6 +11322,8 @@ QToolTip {
                 QtCore.QPoint(0, self.tools_menu_btn.height())))
 
         def _tab_changed(self, idx):
+            QtCore.QTimer.singleShot(0, self._place_tab_plus)
+            self._session_save_later()
             w = self.tabs.widget(idx)
             if w is None:
                 return
@@ -9020,6 +11433,8 @@ QToolTip {
             self.tabs.removeTab(idx)
             self._tab_meta.pop(id(w), None)
             w.deleteLater()
+            QtCore.QTimer.singleShot(0, self._place_tab_plus)
+            self._session_save_later()
             if self._last_chart_page is None:
                 for i in range(self.tabs.count()):
                     x = self.tabs.widget(i)
@@ -9046,6 +11461,7 @@ QToolTip {
             if ok and name.strip():
                 w.name = name.strip()[:12]
                 self._refresh_chart_tab_title(w)
+                self._session_save_later()
 
         def _rename_current_tab(self):
             self._rename_tab(self.tabs.currentIndex())
@@ -9093,6 +11509,12 @@ QToolTip {
         def eventFilter(self, obj, event):
             try:
                 et = event.type()
+                if obj is self.tabs.tabBar() and et in (
+                        QtCore.QEvent.Type.Resize,
+                        QtCore.QEvent.Type.LayoutRequest,
+                        QtCore.QEvent.Type.Show):
+                    QtCore.QTimer.singleShot(0, self._place_tab_plus)
+                    QtCore.QTimer.singleShot(60, self._place_tab_plus)
                 if obj is self.tabs.tabBar() and et == \
                         QtCore.QEvent.Type.MouseButtonDblClick:
                     idx = obj.tabAt(event.position().toPoint())
@@ -9363,6 +11785,7 @@ QToolTip {
                 return
             page.set_split(n, watch_codes=_load_ini_codes(
                 getattr(self, "_market_key", "cn")))
+            self._session_save_later()
 
         def _arm_draw(self, kind, btn):
             btns = dict(getattr(self, "_draw_btns", {}) or {})
@@ -9420,6 +11843,7 @@ QToolTip {
                 self.panel_clock.refresh()
             elif name == "仓位计算":
                 self.panel_pos.fill_px()
+            self._session_save_later()
 
         def _ob_tick(self):
             if self.rt_combo.currentText() == "盘口":
@@ -9637,43 +12061,113 @@ QToolTip {
             if not p or not p.res:
                 self.status_msg("先分析一只股票再自动画线")
                 return
+            if getattr(self, "_auto_busy", False):
+                self.status_msg("自动画线进行中，请稍候")
+                return
             rows = list(p.res.get("disp_rows") or [])
-            if len(rows) < 40:
+            code = p.res.get("full_code") or ""
+            if len(rows) < 40 or not code:
                 self.status_msg("K线不足，无法自动画线")
                 return
+            try:
+                n_view = int(p.chart.show_n)
+            except Exception:
+                n_view = 60
+            n_auto = max(400, min(600, n_view * 2))
+            bars_in = rows[-n_auto:]
+            self._auto_busy = True
+            self._auto_gen = getattr(self, "_auto_gen", 0) + 1
+            gen = self._auto_gen
             self.btn_auto.setEnabled(False)
-            self.status_msg("自动画线计算中（多轮精修）...")
+            self.status_msg(
+                f"自动画线：快速预览计算中（{len(bars_in)}根日K）…")
 
-            def work(prog):
+            def work_preview(prog):
                 import auto_lines
-                bars_in = rows[-400:]
-                return auto_lines.auto_draw(bars_in, rounds=3, max_bars=400)
+                return auto_lines.auto_draw(bars_in, rounds=1,
+                                            max_bars=n_auto)
 
-            w = Worker(work)
-            w.result.connect(lambda out: self._auto_draw_done(p, out))
-            w.error.connect(lambda e: self.status_msg("自动画线失败: " + e))
+            w = Worker(work_preview)
+            w.progress.connect(self.status_msg)
+            w.result.connect(
+                lambda out, c=code, g=gen, b=bars_in, n=n_auto:
+                self._auto_draw_preview(c, g, out, b, n))
+            w.error.connect(lambda e, g=gen: self._auto_draw_fail(g, e))
             w.finished.connect(lambda: self.btn_auto.setEnabled(True))
             self._keep_worker(w)
             w.start()
 
-        def _auto_draw_done(self, pane, out):
-            if not out or not pane.res:
-                self.status_msg("自动画线无结果")
+        def _auto_draw_preview(self, code, gen, out, bars_in, n_auto):
+            if gen != getattr(self, "_auto_gen", 0):
                 return
-            pane.res["auto_lines"] = out
-            pane.chart.show_auto_lines = True
-            try:
-                self.btn_auto_eye.blockSignals(True)
-                self.btn_auto_eye.setChecked(True)
-                self.btn_auto_eye.blockSignals(False)
-            except Exception:
-                pass
-            pane.chart._cache_key = None
-            pane.chart.update()
-            self.log(
-                f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
-                f"{len(out.get('segs') or [])}趋势通道 / "
-                f"{len(out.get('zones') or [])}区间")
+            if out:
+                self._apply_auto_lines(code, out, "preview")
+                self.status_msg(
+                    "自动画线预览已显示，正在多轮精修（完成后擦除重绘）…")
+            else:
+                self.status_msg("自动画线预览失败，继续多轮精修…")
+
+            def work_final(prog):
+                import auto_lines
+                return auto_lines.auto_draw(bars_in, rounds=3,
+                                            max_bars=n_auto)
+
+            w = Worker(work_final)
+            w.progress.connect(self.status_msg)
+            w.result.connect(lambda res, c=code, g=gen:
+                             self._apply_auto_lines(c, res, "final"))
+            w.error.connect(lambda e, g=gen: self._auto_draw_fail(g, e))
+            w.finished.connect(lambda: self.btn_auto.setEnabled(True))
+            self._keep_worker(w)
+            w.start()
+
+        def _auto_draw_fail(self, gen, err):
+            if gen != getattr(self, "_auto_gen", 0):
+                return
+            self._auto_busy = False
+            self.btn_auto.setEnabled(True)
+            if self._auto_lines:
+                self.status_msg(
+                    "自动画线精修失败，保留快速预览: " + str(err or "无结果"))
+            else:
+                self.status_msg("自动画线失败: " + str(err or "无结果"))
+
+        def _apply_auto_lines(self, code, out, stage="final"):
+            if not out:
+                if stage == "final":
+                    self._auto_draw_fail(getattr(self, "_auto_gen", 0),
+                                         "无结果")
+                return
+            self._auto_lines[code] = out
+            for page in getattr(self, "_chart_pages", []):
+                for pane in page.panes:
+                    if (pane.res or {}).get("full_code") == code:
+                        pane.res["auto_lines"] = out
+                        pane.chart.show_auto_lines = True
+                        pane.chart._cache_key = None
+                        pane.chart.update()
+            p = self.current_pane()
+            if p and (p.res or {}).get("full_code") == code:
+                try:
+                    self.btn_auto_eye.blockSignals(True)
+                    self.btn_auto_eye.setChecked(True)
+                    self.btn_auto_eye.blockSignals(False)
+                except Exception:
+                    pass
+            if stage == "final":
+                self._auto_busy = False
+                self.btn_auto.setEnabled(True)
+                meta = out.get("meta") or {}
+                self.log(
+                    f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
+                    f"{len(out.get('segs') or [])}趋势通道 / "
+                    f"{len(out.get('zones') or [])}区间"
+                    f"（{meta.get('bars', '')}根，"
+                    f"{meta.get('elapsed_sec', 0):.2f}s，3轮精修重绘）")
+                self.status_msg(
+                    f"自动画线完成：{len(out.get('lines') or [])}水平线 / "
+                    f"{len(out.get('segs') or [])}趋势通道 / "
+                    f"{len(out.get('zones') or [])}区间")
 
         def copy_report(self):
             res = self.current_res()
@@ -9793,7 +12287,19 @@ QToolTip {
             except Exception:
                 self.status_msg(msg)
 
+        def showEvent(self, e):
+            super().showEvent(e)
+            # 窗口首次显示后标签栏才完成最终布局，延后重排“+”确保贴紧末标签
+            QtCore.QTimer.singleShot(0, self._place_tab_plus)
+            QtCore.QTimer.singleShot(60, self._place_tab_plus)
+
         def closeEvent(self, e):
+            try:
+                if getattr(self, "_session_timer", None) is not None:
+                    self._session_timer.stop()
+                self._save_qt_session()
+            except Exception:
+                pass
             try:
                 self._wiz_end()
                 if getattr(self, "_app", None) is not None:
@@ -9835,6 +12341,14 @@ def run(argv=None):
         return False
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(
         argv or sys.argv)
+    # v7.7.8：固定 Wayland app_id / X11 WM_CLASS 为 stock-predict，
+    # 与桌面 .desktop（stock-predict.desktop）对齐，dock 不再把窗口当独立应用。
+    try:
+        app.setApplicationName("stock-predict")
+        app.setOrganizationName("stock-predict")
+        app.setDesktopFileName("stock-predict")
+    except Exception:
+        pass
     try:
         app.setStyle("Fusion")
     except Exception:

@@ -1,4 +1,4 @@
-# stock-analyzer · v7.7.6
+# stock-analyzer · v7.8.0
 
 **多市场统计研究工具（A股 / 港股 / 美股 / 期货 / 加密）**：历史形态相似度匹配 +
 sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本地桌面 GUI 与命令行两种
@@ -308,6 +308,21 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   KDJ N/M1/M2、RSI 短/长、BOLL 周期/倍数、**ADX 周期/平滑/趋势阈值**，
   带范围钳制与「恢复默认指标参数」；默认值与原硬编码一致，保存后重新分析生效；
   分析页标签（RSI/BOLL/ADX）随参数动态显示；作者信息移至「关于」页最下方；
+- **Qt 大版本 v7.7.7 ~ v7.8.0（PySide6 / PyQt6 完整界面）**：
+  **Chrome 风格标签栏（v7.7.8）**：`+` 按钮紧贴最后一个标签右侧 4px，随新增/
+  关闭/拖拽/缩放自动重排；独立启动路由 `stock_launcher.py`（按 `--renderer` /
+  `STOCK_RENDERER` / ini `[ui] renderer` 直接分发 Qt 或 Tk，不再先启动
+  `stock_gui.py` 再转 Qt），Qt 设置 `desktopFileName/applicationName =
+  stock-predict` 对齐 `.desktop` 的 `StartupWMClass`，dock 启动后窗口正确归组、
+  不再显示为独立窗口（v7.7.8）。**会话恢复（v7.7.9）**：重启后自动恢复已打开的
+  标签页（图表布局/分屏/标的、工具页、首页）、右侧当前面板与 Fuyao 子页（含
+  龙虎榜），关闭窗口强制落盘、平时 350ms 防抖。**自动画线 + 热力图多图表
+  （v7.7.7）**：Qt 自动画线对齐 Tk（完整日期索引、语义分色、最近支撑压力加粗、
+  图例、标签避让、历史疏密过滤、两段式预览、切股缓存）；热力图重写为
+  squarified 树图并新增涨跌分布直方图、领涨/领跌横向条形、行业排行发散条形、
+  行业气泡图、板块热力矩阵。**Fuyao 盘面表格化（v7.8.0）**：右侧盘面的涨停情绪/
+  热股雷达/龙虎榜/异动监控由原始 JSON 改为结构化表格（榜单与视图切换、统计
+  摘要、双击代码打开主图），配合会话恢复重启后仍停留在上次查看的页面。
 - **渲染模式：Tkinter 兼容（默认，旧版全功能界面）/ PySide6 完整 GUI（可选，功能/信息对齐旧版，配色同步旧版主题）（v7.7.1）**：
   默认启动 **Tkinter 旧版全功能界面**；如需 Qt 界面（首次使用
   `pip install -r requirements-client.txt` 安装 PySide6；本地缺省也兼容同 API
@@ -346,13 +361,27 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   **v7.7.6 键盘精灵/标签补全**：Qt 补齐 Tk 同款键盘精灵（任意处直接输入代码/
   名称弹出候选，↑↓循环选择、Enter分析、Esc关闭、可点击），图表标签显示
   「布局名 · 代码 名称」（如 `布局1 · sz002456 欧菲光`）并随加载/分析刷新。
-  **dock 快捷方式切 Qt**：桌面 `.desktop` 的 `Exec` 请显式带
-  `--renderer=pyside6`（GUI 内设置/ini 亦可切）；若点击 dock 仍是 Tk，
-  先关闭正在运行的旧 Tk 窗口，再重新固定图标（GNOME 会缓存旧 Exec）。
+  **v7.7.7 自动画线/热力图**：Qt 自动画线补全全部线型（支撑压力/趋势/通道/
+  箱体/破位标注，图例+标签避让+两段式预览+切股缓存）；热力图重写为
+  squarified 树图并新增涨跌分布/领涨领跌/行业排行/行业气泡/热力矩阵多图表。
+  **v7.7.8 启动路由/标签栏**：新增 `stock_launcher.py` 作为 dock/桌面统一
+  启动路由（直接分发 Qt/Tk），修复 dock 启动显示为独立窗口；新建标签页 `+`
+  紧贴最后一个标签右侧。
+  **v7.7.9 会话恢复**：Qt 自动保存/恢复已打开的标签页（图表布局/分屏/标的、
+  工具页、首页）、右侧面板与 Fuyao 子页（含龙虎榜），重启后工作区不再重置。
+  **v7.8.0 Fuyao 盘面表格**：右侧 Fuyao 盘面的涨停情绪/热股雷达/龙虎榜/
+  异动监控四页改为结构化表格（榜单与视图切换、统计摘要、双击代码打开主图），
+  不再显示原始 JSON。
+  **v7.7.8 独立启动路由 / dock 归组**：桌面 `.desktop` 改为指向
+  `stock_launcher.py --renderer=pyside6`（按 `--renderer` / 环境变量 / ini
+  直接路由到 Qt 或 Tk，不再先启动 `stock_gui.py` 再转 Qt），并设置
+  `StartupWMClass=stock-predict` 与 Qt `desktopFileName=stock-predict`，
+  GNOME dock 把窗口归到同一应用图标，不再显示为独立窗口；标签栏 `+` 改为
+  紧贴最后一个标签右侧（Chrome 风格），随标签增删/拖拽自动重排。
   Tkinter 是默认渲染模式；Qt 界面可通过 设置→外观→渲染模式或菜单切换（重启
-  生效），也可用 `python stock_gui.py --renderer pyside6|tk` 或环境变量
-  `STOCK_RENDERER` / ini `[ui] renderer` 指定；两套渲染共用 `stock_gui.py`
-  唯一算法源与缓存层。
+  生效），也可用 `python stock_launcher.py --renderer pyside6|tk`、
+  `python stock_gui.py --renderer pyside6|tk` 或环境变量 `STOCK_RENDERER` /
+  ini `[ui] renderer` 指定；两套渲染共用 `stock_gui.py` 唯一算法源与缓存层。
 - **K线缩放与未来留白（v7.5.95）**：日K显示根数范围 **10~800**（原 20~250），
   滚轮/键盘缩放步长随根数自适应，最大缩放更宽容；最新交易日（T 日）及预测
   幽灵K线右侧可继续拖拽出空白未来区域（Shift+滚轮/←→/拖拽均可，双击回到
@@ -382,7 +411,8 @@ sm701 多市场模型直出 + 三档组合策略（A股）+ 全量回测。本�
   行业强度 / 多股同屏** 7 个子标签页。新增图表面板：**热力图**（全市场行业×个股矩形
   树图，面积=市值、红涨绿跌；当日走 Fuyao 全市场实时快照，5日/20日走本地全市场完整
   日K；悬停明细、单击行业下钻、双击个股主界面分析；右侧栏 Fuyao 盘面也有紧凑版，
-  点「大图」直达工具页热力图标签）、**行业强度**（20日相对超额×5日强度变化气泡散点 +
+  点「大图」直达工具页热力图标签；Qt 版 v7.7.7 起同页提供行业树图/涨跌分布/领涨领跌/
+  行业排行/行业气泡/热力矩阵 6 种视图与 KPI 摘要卡）、**行业强度**（20日相对超额×5日强度变化气泡散点 +
   近20交易日横截面 z-score 热力带 + 选中行业相对走势与 Top20 成分股）、**多股同屏**
   （1/2/4 屏自选A股日K蜡烛 + MA5/20 + 成交量，滚轮缩放、悬停十字光标/OHLC读数、分页、
   主图打开）。Fuyao 盘面原有 4 页同步优化：列头点击排序、热股雷达选中股近20日排名
@@ -1514,6 +1544,8 @@ python auto_lines.py --csv bars.csv --days 240
 | `CHANGELOG.md` | 版本摘要与历史变更（本 README 不再堆变更流水） |
 | `stock_gui.py` | 本地 GUI + **三档组合引擎/信号源权威实现**（`tier_*`、`_sig_*`、`pick_ablation_multi`）+ AI 客户端 + AI Agent Web 服务 |
 | `stock_predict.py` | CLI 生成物（`build_cli.py` 从 GUI 自动抽取）：`--tiers` / `--tiers-backtest` / `--picks-backtest` / `--ai-tier` / `--universe` |
+| `stock_launcher.py` | 桌面/dock 统一启动路由（v7.7.8）：按 `--renderer` / `STOCK_RENDERER` / ini `[ui] renderer` 直接启动 Qt 或 Tkinter，Qt 异常自动回退 Tk |
+| `stock_qt.py` | PySide6/PyQt6 完整界面（可选渲染）：主窗口/图表/标签页/工具页/右侧栏/设置/画线/热力图多图表/自动画线/会话恢复/Fuyao 盘面表格 |
 | `studio_strategies/` | 从股票策略工坊导入的自定义策略 JSON 副本（v6.6.0；设置→外部策略维护，启用后替代单股消融并改用止损/止盈/最长持有参数） |
 | `backtests/backtest_v61.py` | **标准回测**（**四口径** × 四类产品，每次运行建 `research/backtest_v<版本>_<时间戳>_<区间>/` 版本化产物目录，并在 `research/` 根保留 `v61_report.*` 最新副本；跑完自动出图+刷新网页仪表盘，支持 `--charts-only` / `--compare all` 版本对比） |
 | `backtests/v61_charts.py` | 回测图表模块（**纯标准库 SVG**，箱线图/分组柱状图；相位年化·逐笔收益·跨版本对比，写入回测目录 `charts/`） |
@@ -1609,6 +1641,12 @@ python auto_lines.py --csv bars.csv --days 240
     研究对照——样本窗口短（2025-01 ~ 2026-10）、股票池 80~400 只、未计 ST 历史状态
     （库中不可得，存在少量幸存者偏差）；sm701 臂的超额（+0.24%）与 walk-forward
     验证段超额（+1.66%）**不构成策略期望**，更不代表未来收益。
+17. **Qt 版与 Tk 版的边界（v7.7.x / v7.8.0）**：Qt 界面与 Tk 共用 `stock_gui.py`
+    唯一算法源、ini 配置与本地缓存，但多图表视图（涨跌分布/领涨领跌/行业排行/
+    行业气泡/热力矩阵）目前仅在 Qt 工具页提供；Tk 版右侧热力图保留原树图；
+    Qt 会话持久化使用 `[ui] qt_tabs / qt_tab_active / qt_rt_panel / qt_fy_tab`，
+    删除这几个键即可回到「自选首只 / 首页」默认启动；自动画线依赖
+    `auto_lines.py`（已随客户端包分发）。
 
 ---
 
