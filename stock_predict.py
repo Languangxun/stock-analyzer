@@ -271,11 +271,25 @@ except Exception:
 
 # Fuyao（同花顺金融数据 API）可选行情源（v7.5.81）：
 # 兼容该源但不内置任何 Key，留空不启用、不改默认源行为。运行时有效 Key
-# 优先级：环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key；基址可配
-# ini [data] fuyao_base_url（填 none/off/0 停用，留空用默认域名）。
+# 优先级：环境变量 FUYAO_API_KEY(S) > ini [data] fuyao_api_keys / fuyao_api_key；
+# 基址可配 ini [data] fuyao_base_url（填 none/off/0 停用，留空用默认域名）。
+# v7.8.1 修订：支持逗号/空格分隔的多把 Key（备选池），请求失败/限流自动
+# 轮换到下一把，失败方短冷却，成功方粘性优先。
 FUYAO_DEFAULT_BASE = "https://fuyao.aicubes.cn"
 FUYAO_BASE_URL = FUYAO_DEFAULT_BASE
-FUYAO_API_KEY = ""                 # 仅 ini 值；有效 Key 由 _fuyao_key() 合并 env
+FUYAO_API_KEY = ""                 # 仅 ini 值（主 Key/设置页单格）；池由 _fuyao_keys() 合并
+FUYAO_API_KEYS = []                # 备选 Key 池（ini fuyao_api_keys）
+
+def _split_keys(s):
+    """逗号/空白分隔的 Key 串 → 去重有序列表。"""
+    out, seen = [], set()
+    for k in re.split(r"[,\s]+", str(s or "")):
+        k = (k or "").strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
 try:
     _f_cp = configparser.ConfigParser()
     _f_cp.read(INI_PATH, encoding="utf-8")
@@ -286,6 +300,8 @@ try:
         FUYAO_BASE_URL = _f_base.rstrip("/")
     FUYAO_API_KEY = _f_cp.get("data", "fuyao_api_key",
                               fallback="").strip()
+    FUYAO_API_KEYS = _split_keys(
+        _f_cp.get("data", "fuyao_api_keys", fallback=""))
     del _f_base
 except Exception:
     pass
@@ -3253,11 +3269,61 @@ _FUYAO_MAX_WORKERS = 4
 _FUYAO_SNAP_CHUNK_STOCK = 400
 _FUYAO_SNAP_CHUNK_INDEX = 400
 _FUYAO_SNAP_CHUNK_FUND = 100
+# v7.8.1 修订：备选 Key 池——失败/限流自动换下一把，冷却随连败倍增，成功粘性
+_FUYAO_KEY_COOLDOWN = 60.0
+_FUYAO_KEY_STATE = {}             # {key: {"fail_until": float, "fails": int}}
+_FUYAO_ACTIVE_KEY = ""            # 最近一次成功使用的 Key（粘性优先）
+
+
+def _fuyao_keys():
+    """有效 Key 池：env FUYAO_API_KEY(S) > ini fuyao_api_keys / fuyao_api_key。
+
+    顺序：最近成功的 Key（粘性）最前，其余按配置顺序。"""
+    seen, out = set(), []
+    env_keys = _split_keys(os.environ.get("FUYAO_API_KEYS", ""))
+    env_keys += _split_keys(os.environ.get("FUYAO_API_KEY", ""))
+    cfg_keys = list(FUYAO_API_KEYS) + ([FUYAO_API_KEY] if FUYAO_API_KEY else [])
+    for k in env_keys + cfg_keys:
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    if _FUYAO_ACTIVE_KEY in seen:
+        out.remove(_FUYAO_ACTIVE_KEY)
+        out.insert(0, _FUYAO_ACTIVE_KEY)
+    return out
+
 
 def _fuyao_key():
-    """运行时有效 API Key：环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key。"""
-    return ((os.environ.get("FUYAO_API_KEY") or "").strip()
-            or (FUYAO_API_KEY or "").strip())
+    """兼容旧调用：返回优先 Key（冷却中的排后；全冷却时仍返回首把）。"""
+    ks = _fuyao_keys()
+    now = time.time()
+    for k in ks:
+        if (_FUYAO_KEY_STATE.get(k) or {}).get("fail_until", 0) <= now:
+            return k
+    return ks[0] if ks else ""
+
+
+def _fuyao_key_fail(key, err=None):
+    st = _FUYAO_KEY_STATE.setdefault(key, {"fail_until": 0.0, "fails": 0})
+    st["fails"] = int(st.get("fails", 0)) + 1
+    st["fail_until"] = time.time() + _FUYAO_KEY_COOLDOWN * min(st["fails"], 6)
+    try:
+        log.info("Fuyao Key …%s 失败(%s)，冷却 %.0fs 后可复用",
+                 str(key)[-8:], err, _FUYAO_KEY_COOLDOWN * min(st["fails"], 6))
+    except Exception:
+        pass
+
+
+def _fuyao_key_ok(key):
+    global _FUYAO_ACTIVE_KEY
+    prev = _FUYAO_ACTIVE_KEY
+    _FUYAO_KEY_STATE[key] = {"fail_until": 0.0, "fails": 0}
+    _FUYAO_ACTIVE_KEY = key
+    if prev and prev != key:
+        try:
+            log.info("Fuyao 切换备选 Key …%s 成功", str(key)[-8:])
+        except Exception:
+            pass
 
 
 def _fuyao_base():
@@ -3269,9 +3335,15 @@ def _fuyao_ready():
 
 
 def _fuyao_set_cfg(key, base):
-    """设置页保存：更新内存配置并重建源链（ini 由调用方统一落盘）。"""
-    global FUYAO_API_KEY, FUYAO_BASE_URL
-    FUYAO_API_KEY = (key or "").strip()
+    """设置页保存：更新内存配置并重建源链（ini 由调用方统一落盘）。
+
+    key 支持逗号/空格分隔的多把 Key：第一把为主 Key，其余进备选池。"""
+    global FUYAO_API_KEY, FUYAO_API_KEYS, _FUYAO_KEY_STATE, _FUYAO_ACTIVE_KEY
+    ks = _split_keys(key)
+    FUYAO_API_KEY = ks[0] if ks else ""
+    FUYAO_API_KEYS = ks[1:]
+    _FUYAO_KEY_STATE = {}
+    _FUYAO_ACTIVE_KEY = ""
     b = (base or "").strip().rstrip("/")
     if b.lower() in ("none", "off", "0"):
         b = ""
@@ -3285,34 +3357,54 @@ def _fuyao_get(path, params=None, base=None, timeout=15, retries=2):
     """调用 Fuyao REST（统一 ApiResponse 信封 + X-api-key）。
 
     返回 data 容器；业务错误按码转异常（3001/3002/3004 视为空数据软失败，
-    4001 视为限流）。不向熔断器上报（调用方统一记录源级成败，避免一次
+    4001 视为限流）。网络/限流错误自动切换备选 Key 重试（v7.8.1 修订），
+    失败方进入短冷却；不向熔断器上报（调用方统一记录源级成败，避免一次
     业务错误先重置成功计数）。"""
     b = (base or _fuyao_base() or "").rstrip("/")
-    key = _fuyao_key()
+    keys = _fuyao_keys()
     if not b:
         raise RuntimeError("Fuyao源已停用（空数据）")
-    if not key:
+    if not keys:
         raise RuntimeError("Fuyao未配置API Key（空数据）")
     url = b + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    txt = _http_get(url, retries=retries, timeout=timeout,
-                    headers={"X-api-key": key,
-                             "Accept": "application/json"},
-                    min_interval=_FUYAO_MIN_INTERVAL)
-    try:
-        d = json.loads(txt)
-    except Exception as e:
-        raise RuntimeError(f"Fuyao响应解析失败: {e}") from e
-    code = d.get("code")
-    if code != 0:
-        msg = str(d.get("message") or "")
-        if code in (3001, 3002, 3004, 1002):
-            raise RuntimeError(f"Fuyao空数据 code={code}: {msg}")
-        if code == 4001:
-            raise RuntimeError(f"Fuyao限流 code=4001: {msg}")
-        raise RuntimeError(f"Fuyao API错误 code={code}: {msg}")
-    return d.get("data") or {}
+    now = time.time()
+    ready = [k for k in keys
+             if (_FUYAO_KEY_STATE.get(k) or {}).get("fail_until", 0) <= now]
+    order = ready + [k for k in keys if k not in ready]
+    last_err = None
+    for i, key in enumerate(order):
+        try:
+            txt = _http_get(url, retries=(retries if i == 0 else 1),
+                            timeout=timeout,
+                            headers={"X-api-key": key,
+                                     "Accept": "application/json"},
+                            min_interval=_FUYAO_MIN_INTERVAL)
+        except Exception as e:
+            _fuyao_key_fail(key, e)
+            last_err = e
+            continue
+        try:
+            d = json.loads(txt)
+        except Exception as e:
+            raise RuntimeError(f"Fuyao响应解析失败: {e}") from e
+        code = d.get("code")
+        if code != 0:
+            msg = str(d.get("message") or "")
+            if code in (3001, 3002, 3004, 1002):
+                raise RuntimeError(f"Fuyao空数据 code={code}: {msg}")
+            if code == 4001:
+                # 限流：该 Key 冷却并尝试下一把；全失败时抛最后一次限流错误
+                _fuyao_key_fail(key, RuntimeError(f"限流 code=4001: {msg}"))
+                last_err = RuntimeError(f"Fuyao限流 code=4001: {msg}")
+                continue
+            raise RuntimeError(f"Fuyao API错误 code={code}: {msg}")
+        _fuyao_key_ok(key)
+        return d.get("data") or {}
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("Fuyao未配置API Key（空数据）")
 
 
 def _fuyao_thscode(full):

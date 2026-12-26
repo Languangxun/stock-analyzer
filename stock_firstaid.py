@@ -200,11 +200,31 @@ def v_ths(base):
     return build, check
 
 
+def _split_keys(s):
+    """逗号/空白分隔的 Key 串 → 去重有序列表（与 stock_gui 口径一致）。"""
+    out, seen = [], set()
+    for k in re.split(r"[,\s]+", str(s or "")):
+        k = (k or "").strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
 def _fuyao_conf():
-    """可选源 Fuyao 配置（环境变量 FUYAO_API_KEY > ini [data] fuyao_api_key）。"""
+    """可选源 Fuyao 配置（env FUYAO_API_KEY(S) > ini fuyao_api_keys/fuyao_api_key，
+    多把 Key 取第一把做体检）。"""
     cp = _load_ini()
-    key = ((os.environ.get("FUYAO_API_KEY") or "").strip()
-           or cp.get("data", "fuyao_api_key", fallback="").strip())
+    keys = _split_keys(os.environ.get("FUYAO_API_KEYS", ""))
+    keys += _split_keys(os.environ.get("FUYAO_API_KEY", ""))
+    keys += _split_keys(cp.get("data", "fuyao_api_keys", fallback=""))
+    keys += _split_keys(cp.get("data", "fuyao_api_key", fallback=""))
+    seen, uniq = set(), []
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            uniq.append(k)
+    key = uniq[0] if uniq else ""
     if not key:
         return "", ""
     base = cp.get("data", "fuyao_base_url", fallback="").strip()

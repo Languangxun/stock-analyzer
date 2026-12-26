@@ -5,6 +5,27 @@
 
 ## 版本历史
 
+> **v7.8.1 修订：Fuyao 多 Key 备选池（2026-12-26）**：`[data] fuyao_api_keys`
+> 支持逗号分隔多把 Key（设置→数据源同一输入框可填多把），`_fuyao_keys()` 合并
+> env `FUYAO_API_KEY(S)` 与 ini 池；`_fuyao_get()` 网络/限流(429/4001)失败自动
+> 切换下一把 Key（失败方短冷却 60s×连败倍增，成功方粘性优先），空数据类业务
+> 码（3001/3002/3004/1002）不触发轮换；`stock_firstaid.py --check` 同口径取
+> 首把 Key 体检。`APP_VERSION` 不变，`stock_predict.py` 由 `build_cli.py`
+> 重新生成。
+
+> **v7.8.1 修订：Qt 纯黑传统交易所风格 + 启动窗不置顶（2026-12-25）**：
+> `stock_qt.py` 保持纯黑画布/背景，在其上用深灰分层面板 + 细钢灰边线 +
+> 琥珀高亮补齐传统交易所终端层次（工具栏/表头/分组标题带轻微立体层次，替代
+> 原先刺眼的纯白边框），涨跌/均线/BOLL/预测色仍从 ini 同步；`_apply_style()`
+> QSS 重写并统一日志边框。`StartupSplash` 去掉 `SplashScreen` 置顶窗口类型与
+> `showFullScreen()`，改为 400×250 居中普通窗口（纯黑底 + 细钢灰边框/标题条 +
+> 琥珀进度条，保留淡入淡出），`run()` 启动前先同步色板。
+
+> **v7.8.1 修订：Qt 标签栏「+」不再跑进标签内（2026-12-25）**：图表标签随代码/名称刷新而变宽时，
+> 原「+」只在标签栏 Resize/LayoutRequest/Show 后重排，滞留在旧右边缘并落入末标签内（关闭按钮左侧）。
+> 新增 `_tab_plus_geometry()` 统一计算目标位置，`_refresh_chart_tab_title()` 后延迟重排，
+> eventFilter 以 Paint 兜底且几何未变即返回，避免重绘循环；仅改 `stock_qt.py`，算法未改。
+
 > **v7.8.1：一键依赖修复脚本（Windows / Linux / macOS 通用）（2026-12-20）**：
 > 新增 `setup_deps.py`（纯标准库，跨平台核心）+ `setup_deps.sh`（Linux/macOS 包装，
 > 自动找 python3）+ `setup_deps.bat`（Windows 包装，`py -3`/`python` 查找 + 暂停看结果）。

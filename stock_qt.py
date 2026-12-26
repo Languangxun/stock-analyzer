@@ -63,25 +63,29 @@ MARKET_LABELS = {"cn": "A股", "hk": "港股", "us": "美股",
                  "futures": "期货", "crypto": "加密"}
 MINUTE_VIEWS = ("日K", "分时", "1分K", "5分K", "15分K", "30分K", "60分K")
 
-# 旧版配色（v7.6.1：与 Tk 主题 THEMES/ini 完全同步；默认高对比纯黑）
+# Qt 端「纯黑传统交易所」终端色板（v7.8.1 修订）：
+# 纯黑画布 + 深灰分层面板 + 细钢灰边线 + 琥珀高亮；行情语义色
+# （涨跌/均线/BOLL/预测）仍由 ini/Tk 主题同步，不改用户自定义配色。
 C_BG = "#000000"
-C_PANEL = "#0a0a0a"
-C_FIELD = "#111111"
-C_GRID = "#3a3a3a"
-C_GUIDE = "#6b6b6b"
-C_BORDER = "#ffffff"
-C_HOVER = "#2a2a2a"
-C_AXIS = "#ffffff"
-C_TITLE = "#ffffff"
+C_PANEL = "#080808"
+C_FIELD = "#101010"
+C_HEADER = "#151515"
+C_EDGE = "#5c5c5c"
+C_GRID = "#2e2e2e"
+C_GUIDE = "#5a5a5a"
+C_BORDER = "#3a3a3a"
+C_HOVER = "#242424"
+C_AXIS = "#b8b8b8"
+C_TITLE = "#f2f2f2"
 C_CROSS = "#ffff00"
 C_UP = "#ff2d2d"
 C_DOWN = "#00e676"
-C_ACCENT = "#ffee00"
+C_ACCENT = "#f0c419"
 C_GOLD = "#ffee00"
 C_PRED = "#40c4ff"
 C_GHOST = "#ffffff"
 C_DRAW = "#00ffff"
-C_SEL = "#555500"
+C_SEL = "#35350a"
 C_LOG = "#000000"
 C_ORANGE = "#ffb000"
 C_BLUE = "#00b7ff"
@@ -92,10 +96,10 @@ C_BOLL = {"up": "#ffee00", "mid": "#ff7ae0", "low": "#ffee00"}
 
 def load_palette_from_ini():
     """按旧版 Tk 主题/自定义色（stock_gui.ini [ui]）同步 Qt 全局配色。"""
-    global C_BG, C_PANEL, C_FIELD, C_GRID, C_GUIDE, C_BORDER, C_HOVER
-    global C_AXIS, C_TITLE, C_CROSS, C_UP, C_DOWN, C_ACCENT, C_GOLD
-    global C_PRED, C_GHOST, C_DRAW, C_SEL, C_LOG, C_ORANGE, C_BLUE
-    global C_PURPLE, C_MA, C_BOLL
+    global C_BG, C_PANEL, C_FIELD, C_HEADER, C_EDGE, C_GRID, C_GUIDE
+    global C_BORDER, C_HOVER, C_AXIS, C_TITLE, C_CROSS, C_UP, C_DOWN
+    global C_ACCENT, C_GOLD, C_PRED, C_GHOST, C_DRAW, C_SEL, C_LOG
+    global C_ORANGE, C_BLUE, C_PURPLE, C_MA, C_BOLL
     try:
         cp = _read_ini()
         theme = (cp.get("ui", "theme", fallback="contrast") or "contrast")
@@ -127,6 +131,27 @@ def load_palette_from_ini():
         C_ORANGE = t.get("C_ORANGE", "#ffb000")
         C_BLUE = t.get("C_BLUE", "#00b7ff")
         C_PURPLE = t.get("C_PURPLE", "#ff7ae0")
+        # 深色主题下 Qt 终端外壳保持纯黑底，仅用深灰分层 + 细钢灰边线 +
+        # 琥珀高亮做出传统交易所层次（保留上方从 ini 同步的涨跌/均线/
+        # BOLL/十字光标等行情语义色）；显式浅色主题仍沿用原浅色配色。
+        if theme != "light":
+            C_BG = "#000000"
+            C_PANEL = "#080808"
+            C_FIELD = "#101010"
+            C_HEADER = "#151515"
+            C_EDGE = "#5c5c5c"
+            C_GRID = "#2e2e2e"
+            C_GUIDE = "#5a5a5a"
+            C_BORDER = "#3a3a3a"
+            C_HOVER = "#242424"
+            C_AXIS = "#b8b8b8"
+            C_TITLE = "#f2f2f2"
+            C_ACCENT = "#f0c419"
+            C_SEL = "#35350a"
+            C_LOG = "#000000"
+        else:
+            C_HEADER = C_PANEL
+            C_EDGE = C_BORDER
         mc = dict(t.get("MA_COLORS") or {})
         C_MA = {5: mc.get(5, "#ffb000"), 10: mc.get(10, "#00d4ff"),
                 20: mc.get(20, "#ff7ae0"), 60: mc.get(60, "#ffee00")}
@@ -452,12 +477,20 @@ def _sm_brand_pixmap(width=520):
 
 if QT_AVAILABLE:
     class StartupSplash(QtWidgets.QWidget):
-        """纯黑全屏启动页：居中圆角 Logo + 克制细进度条 + 淡入淡出。"""
+        """交易所终端启动窗：普通居中窗口（不全屏、不置顶）+ 圆角 Logo + 细进度条。"""
         def __init__(self):
-            super().__init__(None, QtCore.Qt.WindowType.FramelessWindowHint
-                             | QtCore.Qt.WindowType.SplashScreen)
-            self.setStyleSheet("background:#000000;")
+            super().__init__(None, QtCore.Qt.WindowType.FramelessWindowHint)
+            self.setFixedSize(400, 250)
+            self.setStyleSheet(f"background:{C_BG};")
             self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            try:
+                scr = QtGui.QGuiApplication.primaryScreen()
+                if scr is not None:
+                    g = scr.availableGeometry()
+                    self.move(int(g.x() + (g.width() - self.width()) / 2),
+                              int(g.y() + (g.height() - self.height()) / 2))
+            except Exception:
+                pass
             self._logo = None
             self._progress = 0.0
             self._fade_done = None
@@ -489,7 +522,7 @@ if QT_AVAILABLE:
                     pm = QtGui.QPixmap(path)
                     if pm.isNull():
                         continue
-                    sz = 164
+                    sz = 84
                     pm = pm.scaled(sz, sz,
                                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                                    QtCore.Qt.TransformationMode.SmoothTransformation)
@@ -548,32 +581,37 @@ if QT_AVAILABLE:
         def paintEvent(self, _e):
             p = QtGui.QPainter(self)
             W, H = self.width(), self.height()
-            p.fillRect(0, 0, W, H, QtGui.QColor("#000000"))
-            cx, cy = W // 2, H // 2 - 30
+            p.fillRect(0, 0, W, H, QtGui.QColor(C_BG))
+            # 交易所终端细钢灰边框 + 顶部标题条
+            p.setPen(QtGui.QPen(QtGui.QColor(C_EDGE), 1))
+            p.drawRect(0, 0, W - 1, H - 1)
+            p.fillRect(1, 1, W - 2, 22, QtGui.QColor(C_HEADER))
+            p.setPen(QtGui.QPen(QtGui.QColor(C_BORDER), 1))
+            p.drawLine(0, 23, W - 1, 23)
+            p.setPen(QtGui.QColor(C_AXIS))
+            p.setFont(QtGui.QFont("Microsoft YaHei", 8))
+            p.drawText(QtCore.QRectF(8, 1, W - 16, 22),
+                       QtCore.Qt.AlignmentFlag.AlignVCenter,
+                       "股票形态相似度预测工具 · 增强版")
+            cx, cy = W // 2, H // 2 - 16
             if self._logo is not None:
                 lw, lh = self._logo.width(), self._logo.height()
                 p.drawPixmap(int(cx - lw / 2), int(cy - lh / 2), self._logo)
             else:
-                p.setPen(QtGui.QColor("#f0b90b"))
-                p.setFont(QtGui.QFont("Microsoft YaHei", 30,
+                p.setPen(QtGui.QColor(C_ACCENT))
+                p.setFont(QtGui.QFont("Microsoft YaHei", 26,
                                       QtGui.QFont.Weight.Bold))
-                p.drawText(QtCore.QRectF(0, cy - 40, W, 80),
+                p.drawText(QtCore.QRectF(0, cy - 32, W, 64),
                            QtCore.Qt.AlignmentFlag.AlignCenter, "S")
-            # 克制标题：一行细字，无光效
-            p.setPen(QtGui.QColor("#f5f5f5"))
-            p.setFont(QtGui.QFont("Microsoft YaHei", 12))
-            p.drawText(QtCore.QRectF(0, cy + 106, W, 24),
-                       QtCore.Qt.AlignmentFlag.AlignCenter,
-                       "股票形态相似度预测工具")
-            # 细进度条（200px × 2px）
-            bw, bh = 200, 2
-            bx, by = cx - bw // 2, cy + 146
-            p.fillRect(bx, by, bw, bh, QtGui.QColor("#242424"))
+            # 细进度条（200px × 3px，琥珀色）
+            bw, bh = 200, 3
+            bx, by = cx - bw // 2, cy + 62
+            p.fillRect(bx, by, bw, bh, QtGui.QColor(C_GRID))
             p.fillRect(bx, by, int(bw * self._progress), bh,
-                       QtGui.QColor("#e8e8e8"))
-            p.setPen(QtGui.QColor("#777777"))
+                       QtGui.QColor(C_ACCENT))
+            p.setPen(QtGui.QColor(C_AXIS))
             p.setFont(QtGui.QFont("Microsoft YaHei", 8))
-            p.drawText(QtCore.QRectF(0, by + 14, W, 18),
+            p.drawText(QtCore.QRectF(0, by + 12, W, 18),
                        QtCore.Qt.AlignmentFlag.AlignCenter,
                        "正在加载行情、K线与预测引擎…")
             p.end()
@@ -9267,42 +9305,53 @@ if QT_AVAILABLE:
                 chk_qss = chk_path.replace("\\", "/")
             except Exception:
                 chk_qss = ""
+            # 纯黑传统交易所终端风格：纯黑画布 + 深灰分层面板 + 细钢灰边线 +
+            # 琥珀高亮，控件直角紧凑、工具栏/表头/分组标题带轻微立体层次。
+            btn_top = _mix(C_PANEL, "#ffffff", 0.09).name()
+            btn_bot = _mix(C_PANEL, "#000000", 0.18).name()
+            hdr_top = _mix(C_HEADER, "#ffffff", 0.06).name()
+            hdr_bot = _mix(C_HEADER, "#000000", 0.18).name()
+            scroll = _mix(C_EDGE, C_PANEL, 0.35).name()
             qss = """
 QMainWindow, QWidget {
     background:%(bg)s; color:%(title)s;
     font-family:"%(fam)s"; font-size:8pt;
 }
-QMainWindow::separator { background:%(bg)s; width:1px; height:1px; }
+QMainWindow::separator { background:%(edge)s; width:1px; height:1px; }
 QMenuBar {
-    background:%(bg)s; color:%(title)s;
-    border-bottom:1px solid %(border)s;
+    background:%(header)s; color:%(title)s;
+    border-bottom:1px solid %(edge)s;
 }
 QMenuBar::item { background:transparent; padding:4px 10px; }
-QMenuBar::item:selected { background:%(hover)s; }
+QMenuBar::item:selected { background:%(hover)s; color:%(accent)s; }
 QMenu {
     background:%(panel)s; color:%(title)s;
-    border:1px solid %(border)s; padding:2px;
+    border:1px solid %(edge)s; padding:2px;
 }
 QMenu::item { padding:5px 26px 5px 18px; }
 QMenu::item:selected { background:%(hover)s; color:%(accent)s; }
 QMenu::item:disabled { color:%(axis)s; }
 QMenu::separator { height:1px; background:%(border)s; margin:4px 6px; }
 QToolBar {
-    background:%(bg)s; border:0; spacing:2px; padding:3px 5px;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(hdr_top)s,stop:1 %(hdr_bot)s);
+    border:0; border-bottom:1px solid %(border)s;
+    spacing:2px; padding:3px 6px;
 }
 QToolBar#infoBar {
-    border:0; border-top:1px solid %(border)s;
-    spacing:5px; padding:1px 6px;
+    background:%(header)s; border:0;
+    border-top:1px solid %(edge)s; border-bottom:1px solid %(border)s;
+    spacing:6px; padding:2px 8px;
 }
 QToolBar::separator {
-    background:#666666; width:1px; margin:3px 3px;
+    background:%(edge)s; width:1px; margin:3px 4px;
 }
 QToolBar QLabel {
     background:transparent; color:%(title)s; padding:0 2px;
 }
 QToolBar QLineEdit, QToolBar QComboBox, QToolBar QSpinBox {
     background:%(field)s; color:%(title)s;
-    border:1px solid #c8c8c8; padding:2px 5px;
+    border:1px solid %(edge)s; padding:2px 5px;
     min-height:17px; font-weight:bold;
 }
 QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTextEdit, QTextBrowser {
@@ -9320,28 +9369,33 @@ QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {
 QComboBox { padding:2px 5px; min-height:16px; }
 QComboBox::drop-down {
     subcontrol-origin:padding; subcontrol-position:top right;
-    width:18px; border:0; border-left:1px solid #444444;
-    background:%(panel)s;
+    width:18px; border:0; border-left:1px solid %(border)s;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(btn_top)s,stop:1 %(btn_bot)s);
 }
 QComboBox QAbstractItemView {
     background:%(panel)s; color:%(title)s;
-    border:1px solid %(border)s; outline:0;
+    border:1px solid %(edge)s; outline:0;
     selection-background-color:%(sel)s; selection-color:%(title)s;
 }
 QPushButton {
-    background:%(panel)s; color:%(title)s;
-    border:1px solid %(border)s; padding:2px 7px;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(btn_top)s,stop:1 %(btn_bot)s);
+    color:%(title)s;
+    border:1px solid %(edge)s; padding:2px 7px;
     min-height:16px;
 }
 QPushButton:hover { background:%(hover)s; border-color:%(accent)s; }
-QPushButton:pressed { background:%(field)s; }
+QPushButton:pressed { background:%(field)s; border-color:%(accent)s; }
 QPushButton:checked {
     background:%(field)s; color:%(accent)s;
     border-color:%(accent)s; font-weight:bold;
 }
-QPushButton:disabled { color:%(axis)s; border-color:#444444; }
+QPushButton:disabled { color:%(axis)s; border-color:%(border)s; }
 QToolBar QPushButton {
-    background:%(panel)s; border:1px solid #c8c8c8;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(btn_top)s,stop:1 %(btn_bot)s);
+    border:1px solid %(edge)s;
     color:%(title)s; padding:3px 8px; min-height:17px;
     font-weight:bold;
 }
@@ -9352,7 +9406,7 @@ QToolButton {
     background:transparent; color:%(title)s;
     border:1px solid transparent; padding:1px;
 }
-QToolButton:hover { background:%(hover)s; border:1px solid %(border)s; }
+QToolButton:hover { background:%(hover)s; border:1px solid %(edge)s; }
 QToolButton:pressed { background:%(field)s; }
 QToolButton:checked {
     background:%(field)s; border:1px solid %(accent)s;
@@ -9364,7 +9418,7 @@ QCheckBox {
 }
 QCheckBox::indicator {
     width:12px; height:12px;
-    border:1px solid #cfcfcf; background:%(field)s;
+    border:1px solid %(edge)s; background:%(field)s;
 }
 QCheckBox::indicator:hover { border-color:%(accent)s; }
 QCheckBox::indicator:checked {
@@ -9372,29 +9426,31 @@ QCheckBox::indicator:checked {
     image:url(%(chk)s);
 }
 QCheckBox::indicator:disabled {
-    border-color:#444444; background:%(panel)s;
+    border-color:%(border)s; background:%(panel)s;
 }
 QRadioButton { color:%(title)s; spacing:5px; background:transparent; }
 QRadioButton::indicator {
     width:12px; height:12px; border-radius:6px;
-    border:1px solid #cfcfcf; background:%(field)s;
+    border:1px solid %(edge)s; background:%(field)s;
 }
 QRadioButton::indicator:checked {
     background:%(accent)s; border:1px solid %(accent)s;
 }
 QGroupBox {
-    background:%(bg)s; color:%(title)s;
-    border:1px solid %(border)s; margin-top:6px;
-    padding-top:4px; font-weight:bold;
+    background:%(panel)s; color:%(title)s;
+    border:1px solid %(border)s; margin-top:10px;
+    padding:8px 4px 4px 4px; font-weight:bold;
 }
 QGroupBox::title {
     subcontrol-origin:margin; subcontrol-position:top left;
-    left:9px; padding:0 4px; background:%(bg)s; color:%(title)s;
+    left:6px; top:0px; padding:1px 8px;
+    background:%(header)s; color:%(title)s;
+    border:1px solid %(edge)s; border-bottom:0;
 }
 QTableWidget, QTableView, QListWidget, QTreeWidget, QTreeView {
-    background:%(panel)s; alternate-background-color:%(field)s;
-    color:%(title)s; border:1px solid #3c3c3c;
-    gridline-color:#2a2a2a; outline:0;
+    background:%(field)s; alternate-background-color:%(panel)s;
+    color:%(title)s; border:1px solid %(border)s;
+    gridline-color:%(grid)s; outline:0;
     selection-background-color:%(sel)s; selection-color:%(title)s;
     font-size:8pt;
 }
@@ -9404,31 +9460,37 @@ QListWidget::item:selected, QTableWidget::item:selected,
 QTreeWidget::item:selected {
     background:%(sel)s; color:%(title)s;
 }
-QHeaderView { background:%(field)s; }
+QHeaderView { background:%(header)s; }
 QHeaderView::section {
-    background:%(field)s; color:%(title)s;
-    border:0; border-right:1px solid #333333;
-    border-bottom:1px solid #666666;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(hdr_top)s,stop:1 %(hdr_bot)s);
+    color:%(title)s;
+    border:0; border-right:1px solid %(border)s;
+    border-bottom:1px solid %(edge)s;
     padding:2px 4px; font-weight:bold;
 }
 QHeaderView::section:hover { background:%(hover)s; }
 QTableCornerButton::section {
-    background:%(field)s; border:0;
-    border-right:1px solid #333333; border-bottom:1px solid #666666;
+    background:%(header)s; border:0;
+    border-right:1px solid %(border)s; border-bottom:1px solid %(edge)s;
 }
 QTabWidget::pane {
-    border:1px solid #333333; background:%(bg)s; top:-1px;
+    border:1px solid %(border)s; background:%(bg)s; top:-1px;
 }
 QTabWidget::tab-bar { left:0px; }
-QTabBar { background:%(bg)s; }
+QTabBar {
+    background:%(header)s; border-bottom:1px solid %(border)s;
+}
 QTabBar::tab {
-    background:%(panel)s; color:%(axis)s;
-    border:1px solid #444444; border-bottom:2px solid transparent;
-    padding:3px 10px; margin:0 2px 0 0; min-width:54px;
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 %(btn_top)s,stop:1 %(btn_bot)s);
+    color:%(axis)s;
+    border:1px solid %(border)s; border-bottom:0;
+    padding:3px 10px; margin:2px 1px 0 0; min-width:54px;
 }
 QTabBar::tab:selected {
     background:%(bg)s; color:%(title)s;
-    border:1px solid %(border)s; border-bottom:2px solid %(accent)s;
+    border:1px solid %(edge)s; border-bottom:2px solid %(accent)s;
     font-weight:bold;
 }
 QTabBar::tab:hover { background:%(hover)s; color:%(title)s; }
@@ -9439,43 +9501,48 @@ QPushButton#tabPlus {
     min-height:0px; font-size:13px; font-weight:bold;
 }
 QPushButton#tabPlus:hover {
-    background:%(hover)s; border:1px solid %(border)s;
+    background:%(hover)s; border:1px solid %(edge)s;
 }
 QPushButton#tabPlus:pressed { background:%(field)s; }
-QSplitter::handle { background:#1e1e1e; }
+QSplitter::handle {
+    background:%(header)s; border:1px solid %(border)s;
+}
 QSplitter::handle:horizontal { width:4px; }
 QSplitter::handle:vertical { height:4px; }
 QSplitter::handle:hover { background:%(accent)s; }
 QScrollBar:vertical {
     background:%(bg)s; width:12px; margin:0;
-    border-left:1px solid #333333;
+    border-left:1px solid %(border)s;
 }
 QScrollBar::handle:vertical {
-    background:#4a4a4a; min-height:24px;
-    border:1px solid #666666;
+    background:%(scroll)s; min-height:24px;
+    border:1px solid %(edge)s;
 }
-QScrollBar::handle:vertical:hover { background:#6a6a6a; }
+QScrollBar::handle:vertical:hover { background:%(accent)s; }
 QScrollBar:horizontal {
     background:%(bg)s; height:12px; margin:0;
-    border-top:1px solid #333333;
+    border-top:1px solid %(border)s;
 }
 QScrollBar::handle:horizontal {
-    background:#4a4a4a; min-width:24px;
-    border:1px solid #666666;
+    background:%(scroll)s; min-width:24px;
+    border:1px solid %(edge)s;
 }
-QScrollBar::handle:horizontal:hover { background:#6a6a6a; }
+QScrollBar::handle:horizontal:hover { background:%(accent)s; }
 QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }
 QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }
-QStatusBar { background:%(bg)s; color:%(axis)s; }
+QStatusBar { background:%(header)s; color:%(axis)s; }
 QStatusBar::item { border:0; }
 QToolTip {
     background:%(panel)s; color:%(title)s;
-    border:1px solid %(border)s; padding:2px 4px;
+    border:1px solid %(edge)s; padding:2px 4px;
 }
 """ % {
                 "bg": C_BG, "panel": C_PANEL, "field": C_FIELD,
+                "header": C_HEADER, "edge": C_EDGE, "grid": C_GRID,
                 "title": C_TITLE, "axis": C_AXIS, "accent": C_ACCENT,
                 "border": C_BORDER, "hover": C_HOVER, "sel": C_SEL,
+                "btn_top": btn_top, "btn_bot": btn_bot,
+                "hdr_top": hdr_top, "hdr_bot": hdr_bot, "scroll": scroll,
                 "fam": fam, "chk": chk_qss,
             }
             self.setStyleSheet(qss)
@@ -10009,7 +10076,7 @@ QToolTip {
                 QtGui.QFont(self._mono_font_family, 8))
             self.log_view.setStyleSheet(
                 f"QPlainTextEdit{{background:{C_LOG};color:{C_TITLE};"
-                f"border:1px solid #333333;padding:2px 4px;}}")
+                f"border:1px solid {C_BORDER};padding:2px 4px;}}")
             llog.addWidget(self.log_view)
             outer.addWidget(log_wrap)
             outer.setStretchFactor(0, 1)
@@ -10968,6 +11035,8 @@ QToolTip {
                     txt = self._chart_tab_display_text(pg)
                     self.tabs.setTabText(idx, txt)
                     self.tabs.setTabToolTip(idx, txt)
+            # 标签文本变化会改变末标签宽度，需把“+”重新贴到其右侧
+            QtCore.QTimer.singleShot(0, self._place_tab_plus)
 
         def _refresh_tab_title_for_pane(self, pane):
             for pg in self._chart_pages:
@@ -11146,26 +11215,36 @@ QToolTip {
                 self._restoring_session = False
             return restored
 
+        def _tab_plus_geometry(self):
+            """计算“+”按钮目标矩形：最后一个标签右侧 4px（Chrome 风格）。"""
+            bar = self.tabs.tabBar()
+            btn = getattr(self, "_tab_plus", None)
+            if btn is None:
+                return None
+            bh = max(1, bar.height())
+            n = bar.count()
+            if n > 0:
+                r = bar.tabRect(n - 1)
+                x = r.right() + 4
+                h = max(14, min(btn.height() or 20, bh - 2))
+                y = max(0, r.top() + max(0, (r.height() - h) // 2))
+            else:
+                x, y, h = 4, 2, max(14, bh - 4)
+            w = 24
+            x = min(max(0, x), max(0, bar.width() - w - 2))
+            y = min(max(0, y), max(0, bh - h - 1))
+            return QtCore.QRect(int(x), int(y), int(w), int(h))
+
         def _place_tab_plus(self):
-            """把“+”按钮定位到最后一个标签右侧（Chrome 风格，v7.7.8）。"""
+            """把“+”按钮定位到最后一个标签右侧；几何未变时直接返回避免重绘循环。"""
             btn = getattr(self, "_tab_plus", None)
             if btn is None:
                 return
             try:
-                bar = self.tabs.tabBar()
-                bh = max(1, bar.height())
-                n = bar.count()
-                if n > 0:
-                    r = bar.tabRect(n - 1)
-                    x = r.right() + 4
-                    h = max(14, min(btn.height() or 20, bh - 2))
-                    y = max(0, r.top() + max(0, (r.height() - h) // 2))
-                else:
-                    x, y, h = 4, 2, max(14, bh - 4)
-                w = 24
-                x = min(max(0, x), max(0, bar.width() - w - 2))
-                y = min(max(0, y), max(0, bh - h - 1))
-                btn.setGeometry(int(x), int(y), int(w), int(h))
+                rect = self._tab_plus_geometry()
+                if rect is None or btn.geometry() == rect:
+                    return
+                btn.setGeometry(rect)
                 btn.raise_()
                 btn.show()
             except Exception:
@@ -11515,6 +11594,13 @@ QToolTip {
                         QtCore.QEvent.Type.Show):
                     QtCore.QTimer.singleShot(0, self._place_tab_plus)
                     QtCore.QTimer.singleShot(60, self._place_tab_plus)
+                if obj is self.tabs.tabBar() and \
+                        et == QtCore.QEvent.Type.Paint:
+                    # 标签文本/图标等仅触发重绘时也会改变 tabRect，兜底重排
+                    btn = getattr(self, "_tab_plus", None)
+                    if btn is not None and \
+                            self._tab_plus_geometry() != btn.geometry():
+                        QtCore.QTimer.singleShot(0, self._place_tab_plus)
                 if obj is self.tabs.tabBar() and et == \
                         QtCore.QEvent.Type.MouseButtonDblClick:
                     idx = obj.tabAt(event.position().toPoint())
@@ -12336,7 +12422,7 @@ QToolTip {
 
 
 def run(argv=None):
-    """启动 Qt 渲染模式：纯黑全屏启动页（圆角Logo/克制进度）+ 主窗最大化。"""
+    """启动 Qt 渲染模式：普通居中启动窗（不全屏/不置顶）+ 交易所终端主窗。"""
     if not QT_AVAILABLE:
         return False
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(
@@ -12354,9 +12440,10 @@ def run(argv=None):
     except Exception:
         pass
     t0 = time.time()
+    load_palette_from_ini()
     splash = StartupSplash()
     try:
-        splash.showFullScreen()
+        splash.show()
         app.processEvents()
     except Exception:
         pass

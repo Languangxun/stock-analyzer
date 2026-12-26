@@ -228,7 +228,8 @@ Tailscale 内网 quant 机（`<quant-host>`，达事实测五市场日K全新鲜
 
 **Fuyao（同花顺金融数据 API）可选源（v7.5.81/82，`_fetch_fuyao` / `_fuyao_get`）**：
 兼容 `https://fuyao.aicubes.cn` 的 REST 行情能力，**不内置任何 Key、不默认接入**。
-有效 Key 优先级：环境变量 `FUYAO_API_KEY` > ini `[data] fuyao_api_key`；基址
+有效 Key 优先级：环境变量 `FUYAO_API_KEY(S)` > ini `[data] fuyao_api_keys` /
+`[data] fuyao_api_key`；基址
 `ini [data] fuyao_base_url`（留空默认域名，`none/off/0` 停用）。**v7.5.84 起为
 A股首选源**：配置 Key 后「Fuyao」在 `_kline_builtin_defs` 链首（未配置 Key 时
 `_reload_kline_srcs` 直接跳过、不发起任何请求；旧 `kline_srcs` 由迁移
@@ -247,7 +248,12 @@ A股首选源**：配置 Key 后「Fuyao」在 `_kline_builtin_defs` 链首（�
 （缺失回落代码），时间按 A 股时段合成（盘中当前/休市上一交易日 15:00）；统一处理 `ApiResponse.code` 业务错误码
 （3001/3002/3004/1002 软失败为空数据，4001 限流）。`aicubes.cn` 已纳入
 `_DOMESTIC_SUFFIX` 直连优先；`stock_firstaid.py --check` 在配置 Key 时追加
-Fuyao 快照/历史体检套件。**v7.5.82 提速**：`_http_get` 增加可选 `min_interval`
+Fuyao 快照/历史体检套件。**v7.8.1 修订多 Key 备选池**：`[data] fuyao_api_keys`
+（逗号/空格分隔）与 `fuyao_api_key`、env `FUYAO_API_KEY(S)` 合并为有序 Key 池
+（`_fuyao_keys()`，最近成功的 Key 粘性排首）；`_fuyao_get()` 遇网络错误/429/4001
+自动换下一把 Key 重试，失败方短冷却（60s×连败倍增，上限 6 倍），空数据类业务
+码不触发轮换；设置→数据源同一输入框可填多把 Key（保存写 `fuyao_api_key` 首把
++ `fuyao_api_keys` 全量），firstaid 体检取首把 Key。**v7.5.82 提速**：`_http_get` 增加可选 `min_interval`
 （Fuyao 起始间隔 0.06s，默认仍 0.16s）；快照按证券类型/大分片（A股/指数
 400 代码、ETF 100 代码）用 `ThreadPoolExecutor` 最多 4 并发拉取，混合自选
 3 端口并行；A股历史请求与新浪因子请求并行发出。实测 4 只跨 3 类 487→289ms、
@@ -2191,6 +2197,23 @@ dock/桌面 `.desktop` 的 `Exec` 统一显式加 `--renderer=pyside6`，绕过 
 未配置 Key 提示；表格首列 `UserRole` 存代码，双击行调用 `main.open_code`。
 热力图子页仍用 `HeatmapCanvas(compact=True)`。
 
+### 3.33 Qt 纯黑传统交易所风格与普通启动窗（v7.8.1 修订）
+
+`stock_qt.py` 的 Qt 终端外壳在**纯黑底**上构建传统交易所层次（独立于 Tk 主题）：
+`C_BG=#000000`（K线/主画布纯黑）、`C_PANEL=#080808`、`C_FIELD=#101010`、
+`C_HEADER=#151515`、`C_BORDER=#3a3a3a`、`C_EDGE=#5c5c5c`、`C_ACCENT=#f0c419`
+（琥珀高亮）、`C_AXIS=#b8b8b8`、`C_TITLE=#f2f2f2`。`load_palette_from_ini()` 在深色
+主题下覆盖界面/画布色，但保留从 ini 同步的涨跌、MA、BOLL、十字光标、预测等行情
+语义色；显式浅色主题沿用原浅色配色。`_apply_style()` 重写 QSS：工具栏/表头/按钮
+使用 `_mix()` 派生的轻微深灰垂直渐变，分组标题带独立标题条，表格交替行与细钢灰
+网格，标签栏选中态琥珀下划线，直角紧凑控件替代原先刺眼的纯白边框。
+
+`StartupSplash` 不再使用 `Qt.WindowType.SplashScreen` 与 `showFullScreen()`，
+仅保留 `FramelessWindowHint` 的 400×250 普通顶层窗口并居中于
+`primaryScreen().availableGeometry()`，不设 `WindowStaysOnTopHint`、不强制压在
+其他窗口上方；绘制为纯黑底 + 钢灰细框/标题条 + 琥珀细进度条，`run()` 在
+创建启动窗前先调用 `load_palette_from_ini()` 同步色板。
+
 ### 3.32 Qt 会话持久化（v7.7.9）
 
 `MainWindow` 在 `[ui]` 持久化 Qt 会话：`qt_tabs`（JSON 列表，按标签顺序记录
@@ -2203,8 +2226,12 @@ dock/桌面 `.desktop` 的 `Exec` 统一显式加 `--renderer=pyside6`，绕过 
 保护下重建各标签页（`_add_tab(..., select=False)` 避免逐页触发加载，最后恢复
 活动标签）、恢复 Fuyao 子标签与右侧面板（`_switch_rt`），并回填 `code_edit`
 与 `_last_chart_page`；无 `qt_tabs` 记录时回退原来的「自选首只 / 首页」逻辑。
-`+` 按钮 `_place_tab_plus()` 在标签高度内垂直居中，并在 `showEvent` 与标签栏
-`Resize/LayoutRequest/Show` 后延迟 60ms 重排，确保标签宽度最终确定后仍紧贴末标签。
+`+` 按钮由 `_tab_plus_geometry()` 计算目标几何（末标签 `tabRect().right() + 4`、
+标签高度内垂直居中、限制在标签栏内），`_place_tab_plus()` 仅在几何变化时更新以
+避免重绘循环；除 `showEvent` 与标签栏 `Resize/LayoutRequest/Show` 后延迟 60ms
+重排外，在 `_refresh_chart_tab_title()` 改标签文本后以及标签栏 `Paint` 兜底
+（仅当目标位置与按钮当前几何不一致时）触发延迟重排，修复标签随代码/名称变宽后
+「+」滞留在旧右边缘、落入末标签内的问题。
 
 ### 3.31 独立启动路由、dock 窗口归组与 Chrome 标签“+”（v7.7.8）
 
@@ -2496,6 +2523,9 @@ ai-quant 实盘候选默认按市值前 120 只扫描，与该结论一致；
 
 | 版本 | 主要变更 |
 |---|---|
+| **v7.8.1 修订 · Fuyao 多 Key**<br>（2026-12-26） | **Fuyao 备选 Key 池**：`[data] fuyao_api_keys` 多把 Key（env `FUYAO_API_KEY(S)` 合并），网络/429/4001 失败自动轮换（失败冷却、成功粘性），空数据码不轮换；设置同框多 Key、firstaid 取首把；CLI 重新生成 |
+| **v7.8.1 修订 · 终端风格**<br>（2026-12-25） | **Qt 纯黑传统交易所风格 + 启动窗不置顶**：纯黑画布上做深灰分层/细钢灰边线/琥珀高亮 QSS（保留 ini 行情语义色）；`StartupSplash` 改 400×250 居中普通窗口，去掉全屏与置顶窗口类型 |
+| **v7.8.1 修订 · 标签“+”**<br>（2026-12-25） | **Qt 标签“+”重排修复**：`_tab_plus_geometry()` 统一计算末标签右侧位置；标签文本刷新（`_refresh_chart_tab_title`）与标签栏 `Paint` 兜底触发重排，几何未变不重绘，修复「+」落入末标签内（`stock_qt.py`） |
 | **v7.8.1**<br>（2026-12-20） | **一键依赖修复脚本**：新增 `setup_deps.py` + `setup_deps.sh` + `setup_deps.bat`（Win/Linux/macOS），创建/复用 `.venv` → pip 安装 `requirements-client.txt` → 镜像轮换重试 → import 自检，`--check/--skip-qt/--system/--venv`；随客户端包分发；`APP_VERSION=7.8.1`，CLI 重新生成 |
 | **v7.8.0**<br>（2026-12-20） | **Qt Fuyao 盘面表格化**：涨停情绪/热股雷达/龙虎榜/异动监控四页由原始 JSON 改为结构化 QTableWidget（视图/榜单切换、统计摘要、双表/双页、双击打开主图、60s 缓存）；`APP_VERSION=7.8.0`，CLI 重新生成 |
 | **v7.7.9**<br>（2026-12-20） | **Qt 会话持久化**：`[ui] qt_tabs/qt_tab_active/qt_rt_panel/qt_fy_tab` 保存并恢复标签页（图表布局/分屏/标的、工具页、首页）、右侧面板与 Fuyao 子页（含龙虎榜）；350ms 防抖 + closeEvent 落盘；`+` 垂直居中；`APP_VERSION=7.7.9`，CLI 重新生成 |
